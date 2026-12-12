@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && zig run tools/tidy.zig -- --hook",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}
