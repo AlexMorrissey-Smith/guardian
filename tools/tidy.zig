@@ -49,6 +49,16 @@ const builtins_reflection = [_][]const u8{ "@typeInfo", "@Type", "@field", "@cIm
 const debt_markers = [_][]const u8{ "TODO", "FIXME", "XXX" };
 /// S6 skips calls whose name contains one of these: their `.{}` is an empty argument list.
 const format_functions = [_][]const u8{ "print", "report", "format", "log", "panic", "warn" };
+/// S6 skips these too: their `.{}` is a tuple of arguments for another function.
+const argument_tuple_functions = [_][]const u8{"checkAllAllocationFailures"};
+/// R3: allocators in globals, which reach memory without being passed in.
+const global_allocators = [_][]const u8{
+    "page_allocator", "c_allocator", "raw_c_allocator", "smp_allocator",
+};
+/// R7: a proof of `unreachable` needs at least this many words; "Can't happen." proves nothing.
+const proof_words_min = 4;
+/// The Bash hook stays quiet when its report is the same as last time.
+const bash_hook_state_path = ".zig-cache/tidy-bash-hook.txt";
 /// S9: words that are abbreviations of a clearer word.
 const abbreviations = [_][]const u8{
     "idx", "cnt", "src", "dst", "dest", "buf", "tmp", "val", "num", "arr", "str", "res", "ret",
@@ -187,7 +197,9 @@ pub fn main(init: std.process.Init) !void {
         const file_totals = try renderFile(&output.writer, file, &baseline, .rules);
         totals.shown += file_totals.shown;
         totals.improved = totals.improved or file_totals.improved;
-        if (options.advice) _ = try renderFile(&output.writer, file, &baseline, .suggestions);
+        if (options.advice and showsSuggestions(file.path, options.paths)) {
+            _ = try renderFile(&output.writer, file, &baseline, .suggestions);
+        }
     }
     std.debug.print("{s}", .{output.written()});
     if (totals.improved) {
@@ -201,6 +213,16 @@ pub fn main(init: std.process.Init) !void {
         });
         std.process.exit(1);
     }
+}
+
+/// Suggestions for the template's own tools are noise in a project's advice, so files under
+/// `tools/` get them only when named on the command line.
+fn showsSuggestions(path: []const u8, named: []const []const u8) bool {
+    if (!std.mem.startsWith(u8, path, "tools/")) return true;
+    for (named) |name| {
+        if (std.mem.eql(u8, name, path)) return true;
+    }
+    return false;
 }
 
 fn parseOptions(arena: std.mem.Allocator, args: []const [:0]const u8) !?Options {
@@ -509,10 +531,14 @@ fn runHook(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ
     var stdin = Io.File.stdin().readerStreaming(io, &input_buffer);
     const limit: Io.Limit = .limited(hook_input_bytes_max);
     const input = try stdin.interface.allocRemaining(arena, limit);
-    const HookInput = struct { tool_input: struct { file_path: ?[]const u8 = null } = .{} };
+    const HookInput = struct {
+        tool_name: []const u8 = "",
+        tool_input: struct { file_path: ?[]const u8 = null } = .{},
+    };
     const parsed = std.json.parseFromSliceLeaky(HookInput, arena, input, .{
         .ignore_unknown_fields = true,
-    }) catch return; // Not a file-tool event; nothing to lint.
+    }) catch return; // Not a tool event; nothing to lint.
+    if (std.mem.eql(u8, parsed.tool_name, "Bash")) return runBashHook(arena, io);
     const file_path = parsed.tool_input.file_path orelse return;
     if (!isLintedFile(file_path)) return;
     const project = environ.get("CLAUDE_PROJECT_DIR") orelse ".";
@@ -543,6 +569,43 @@ fn runHook(arena: std.mem.Allocator, io: Io, environ: *const std.process.Environ
     var stdout = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     try stdout.interface.writeAll(try std.json.Stringify.valueAlloc(arena, output, .{}));
     try stdout.interface.flush();
+}
+
+/// After a shell command, which may have edited files any way it liked: the rules on every
+/// line changed since HEAD. It reports only when the report differs from the last one, so an
+/// unrelated command doesn't repeat it; the Stop hook and the pre-commit hook still enforce it.
+fn runBashHook(arena: std.mem.Allocator, io: Io) !void {
+    var files: std.ArrayList(FileFindings) = .empty;
+    var roots: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "src", "tools" }) |root| {
+        Io.Dir.cwd().access(io, root, .{}) catch continue;
+        try roots.append(arena, root);
+    }
+    if (roots.items.len == 0) return;
+    // Outside a git repository, or before git can answer, there is nothing to compare against.
+    collectChanged(arena, io, "HEAD", roots.items, &files) catch return;
+    var report: Io.Writer.Allocating = .init(arena);
+    const empty: Baseline = .empty;
+    for (files.items) |file| _ = try renderFile(&report.writer, file, &empty, .rules);
+
+    const cwd = Io.Dir.cwd();
+    const limit: Io.Limit = .limited(file_bytes_max);
+    const previous = cwd.readFileAlloc(io, bash_hook_state_path, arena, limit) catch "";
+    if (std.mem.eql(u8, previous, report.written())) return;
+    saveBashHookState(io, report.written()) catch |err| {
+        // Without the state the hook still works; it just repeats itself.
+        std.debug.print("tidy: could not save {s} ({t})\n", .{ bash_hook_state_path, err });
+    };
+    if (report.written().len == 0) return;
+    std.debug.print("{s}tidy: a command changed code that breaks these rules (AGENTS.md); " ++
+        "fix them before going on.\n", .{report.written()});
+    std.process.exit(2);
+}
+
+fn saveBashHookState(io: Io, report: []const u8) !void {
+    const cwd = Io.Dir.cwd();
+    try cwd.createDirPath(io, std.fs.path.dirname(bash_hook_state_path).?);
+    try cwd.writeFile(io, .{ .sub_path = bash_hook_state_path, .data = report });
 }
 
 fn isLintedFile(path: []const u8) bool {
@@ -590,6 +653,101 @@ pub fn lintSource(
     return findings;
 }
 
+/// Token ranges of test code: `test` blocks, functions named `test*`, fuzz harnesses,
+/// declarations named `test*` or `Test*` (fixtures and test-only structs), and the whole file
+/// when it has tests but declares nothing `pub`, since then only its tests can use it.
+fn collectTestRanges(arena: std.mem.Allocator, tree: *const Ast) ![]const Range {
+    assert(tree.tokens.len > 0);
+    const whole: Range = .{ .first = 0, .last = @intCast(tree.tokens.len - 1) };
+    const harnesses = try fuzzHarnesses(arena, tree);
+    var ranges: std.ArrayList(Range) = .empty;
+    var has_test = false;
+    for (0..tree.nodes.len) |index| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
+        const is_test = switch (tree.nodeTag(node)) {
+            .test_decl => true,
+            .fn_decl => isTestFunction(tree, node, harnesses),
+            else => if (tree.fullVarDecl(node)) |variable|
+                isTestName(tree.tokenSlice(variable.ast.mut_token + 1))
+            else
+                false,
+        };
+        if (tree.nodeTag(node) == .test_decl) has_test = true;
+        if (!is_test) continue;
+        try ranges.append(arena, .{ .first = tree.firstToken(node), .last = tree.lastToken(node) });
+    }
+    if (has_test and !hasPublicDeclaration(tree)) return arena.dupe(Range, &.{whole});
+    return ranges.items;
+}
+
+fn hasPublicDeclaration(tree: *const Ast) bool {
+    for (tree.rootDecls()) |declaration| {
+        const first = tree.firstToken(declaration);
+        if (tree.tokenTag(first) == .keyword_pub) return true;
+        if (first > 0 and tree.tokenTag(first - 1) == .keyword_pub) return true;
+    }
+    return false;
+}
+
+fn isTestName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "test") or std.mem.startsWith(u8, name, "Test");
+}
+
+fn isTestFunction(tree: *const Ast, node: Ast.Node.Index, harnesses: []const []const u8) bool {
+    assert(tree.nodeTag(node) == .fn_decl);
+    var buffer: [1]Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, tree.nodeData(node).node_and_node[0]).?;
+    const name = tree.tokenSlice(proto.name_token orelse return false);
+    if (std.mem.startsWith(u8, name, "test")) return true;
+    for (harnesses) |harness| {
+        if (std.mem.eql(u8, name, harness)) return true;
+    }
+    return false;
+}
+
+/// Names of the functions passed to `fuzz(context, harness, options)`: the last identifier of
+/// the second argument.
+fn fuzzHarnesses(arena: std.mem.Allocator, tree: *const Ast) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    if (tree.tokens.len < 2) return names.items;
+    for (0..tree.tokens.len - 1) |index| {
+        const token: Ast.TokenIndex = @intCast(index);
+        const is_fuzz = tree.tokenTag(token) == .identifier and
+            std.mem.eql(u8, tree.tokenSlice(token), "fuzz") and
+            tree.tokenTag(token + 1) == .l_paren;
+        if (!is_fuzz) continue;
+        if (secondArgumentName(tree, token + 1)) |name| try names.append(arena, name);
+    }
+    return names.items;
+}
+
+/// The last identifier in the second argument of the call whose `(` is at `open`.
+fn secondArgumentName(tree: *const Ast, open: Ast.TokenIndex) ?[]const u8 {
+    assert(tree.tokenTag(open) == .l_paren);
+    var depth: u32 = 0;
+    var argument: u32 = 0;
+    var name: ?[]const u8 = null;
+    for (open..tree.tokens.len) |index| {
+        const token: Ast.TokenIndex = @intCast(index);
+        switch (tree.tokenTag(token)) {
+            .l_paren, .l_brace, .l_bracket => depth += 1,
+            .r_paren, .r_brace, .r_bracket => {
+                depth -= 1;
+                if (depth == 0) return name;
+            },
+            .comma => if (depth == 1) {
+                argument += 1;
+                if (argument == 2) return name;
+            },
+            .identifier => if (argument == 1) {
+                name = tree.tokenSlice(token);
+            },
+            else => {},
+        }
+    }
+    return name;
+}
+
 const Function = struct {
     name: []const u8,
     line_first: u32,
@@ -628,7 +786,7 @@ const Linter = struct {
     source: []const u8,
     lines: []const []const u8,
     line_starts: []const u32,
-    /// Token ranges of `test` blocks.
+    /// Token ranges of test code: see `collectTestRanges`.
     tests: []const Range,
     findings: std.ArrayList(Finding),
 
@@ -647,22 +805,14 @@ const Linter = struct {
         } else unreachable;
         assert(lines.items.len == line_starts.items.len);
 
-        var tests: std.ArrayList(Range) = .empty;
-        for (0..tree.nodes.len) |index| {
-            const node: Ast.Node.Index = @fromBackingInt(@intCast(index));
-            if (tree.nodeTag(node) != .test_decl) continue;
-            try tests.append(arena, .{
-                .first = tree.firstToken(node),
-                .last = tree.lastToken(node),
-            });
-        }
+        const tests = try collectTestRanges(arena, tree);
         return .{
             .arena = arena,
             .tree = tree,
             .source = source,
             .lines = lines.items,
             .line_starts = line_starts.items,
-            .tests = tests.items,
+            .tests = tests,
             .findings = .empty,
         };
     }
@@ -765,6 +915,39 @@ const Linter = struct {
         return std.mem.startsWith(u8, above, "//");
     }
 
+    /// True when a comment on the line, or the comment block directly above it, is long
+    /// enough to be a reason: `proof_words_min` words or more.
+    fn hasProof(l: *const Linter, line: u32) bool {
+        assert(line < l.lines.len);
+        if (std.mem.find(u8, l.lines[line], "//")) |at| {
+            if (wordCount(l.lines[line][at + 2 ..]) >= proof_words_min) return true;
+        }
+        var words: u32 = 0;
+        var above = line;
+        for (0..line) |_| {
+            above -= 1;
+            const trimmed = std.mem.trimStart(u8, l.lines[above], " \t");
+            if (!std.mem.startsWith(u8, trimmed, "//")) break;
+            words += wordCount(trimmed[2..]);
+        }
+        return words >= proof_words_min;
+    }
+
+    fn wordCount(text: []const u8) u32 {
+        var count: u32 = 0;
+        var words = std.mem.tokenizeAny(u8, text, " \t/!");
+        for (0..text.len + 1) |_| {
+            const word = words.next() orelse break;
+            for (word) |character| {
+                if (std.ascii.isAlphabetic(character)) {
+                    count += 1;
+                    break;
+                }
+            }
+        } else unreachable;
+        return count;
+    }
+
     fn tokenIs(l: *const Linter, token: Ast.TokenIndex, tag: std.zig.Token.Tag) bool {
         return token < l.tree.tokens.len and l.tree.tokenTag(token) == tag;
     }
@@ -801,16 +984,33 @@ const Linter = struct {
         }
     }
 
+    /// Markers count only as whole words, so `\\uXXXX` and "TODOs" aren't markers.
     fn checkDebt(l: *Linter, start: u32, end: u32) !void {
         assert(start <= end);
         const text = l.source[start..end];
         if (std.mem.find(u8, text, "//") == null) return;
         for (debt_markers) |marker| {
-            const found = std.mem.find(u8, text, marker) orelse continue;
-            const line = l.lineOfOffset(@intCast(start + found));
-            const message = "{s} comment: finish the work or report it, don't leave it";
-            try l.report(.R20, line, message, .{marker});
+            var position: usize = 0;
+            for (0..text.len + 1) |_| {
+                const found = std.mem.findPos(u8, text, position, marker) orelse break;
+                position = found + marker.len;
+                if (!isWholeWord(text, found, marker.len)) continue;
+                const line = l.lineOfOffset(@intCast(start + found));
+                const message = "{s} comment: finish the work or report it, don't leave it";
+                try l.report(.R20, line, message, .{marker});
+            } else unreachable;
         }
+    }
+
+    fn isWholeWord(text: []const u8, start: usize, size: usize) bool {
+        assert(start + size <= text.len);
+        const end = start + size;
+        if (start > 0 and isWordByte(text[start - 1])) return false;
+        return end == text.len or !isWordByte(text[end]);
+    }
+
+    fn isWordByte(byte: u8) bool {
+        return std.ascii.isAlphanumeric(byte) or byte == '_';
     }
 
     /// Runs the token-level checks and returns how many assertions the file contains.
@@ -829,8 +1029,9 @@ const Linter = struct {
                 .period => try l.checkDefaultOptions(token),
                 .identifier => {
                     if (l.isAssertCall(token)) {
-                        assertions += 1;
                         try l.checkCompoundAssert(token);
+                        const empty = try l.checkTautology(token);
+                        if (!empty and !l.inTest(token)) assertions += 1;
                     }
                     try l.checkDebugPrint(token);
                 },
@@ -855,9 +1056,11 @@ const Linter = struct {
             try l.report(.R7, line, "`catch {{}}` silently drops the error", .{});
         }
         const unreachable_line = l.lineOf(token + 1);
-        const proven = l.hasComment(line) or l.hasComment(unreachable_line);
+        const proven = l.hasProof(line) or l.hasProof(unreachable_line);
         if (l.tokenIs(token + 1, .keyword_unreachable) and !proven) {
-            try l.report(.R7, line, "`catch unreachable` needs a comment proving it", .{});
+            const message = "`catch unreachable` needs a comment proving it: a sentence of " ++
+                "{d}+ words on why the error can't happen";
+            try l.report(.R7, line, message, .{proof_words_min});
         }
         // S12: `catch |err| return err` is `try` written the long way.
         const rethrows = l.tokenIs(token + 1, .pipe) and l.tokenIs(token + 3, .pipe) and
@@ -922,6 +1125,9 @@ const Linter = struct {
         const callee = l.calleeOfArgument(token) orelse return;
         for (format_functions) |name| {
             if (std.ascii.findIgnoreCase(callee, name) != null) return;
+        }
+        for (argument_tuple_functions) |name| {
+            if (std.mem.eql(u8, callee, name)) return;
         }
         const message = "call passes `.{{}}`; spell out the options it relies on";
         try l.report(.S6, l.lineOf(token), message, .{});
@@ -988,13 +1194,87 @@ const Linter = struct {
         }
     }
 
+    /// R5: an assertion that can't fail checks nothing, so it is reported and isn't counted.
+    /// Returns whether `assert(` at `token` is one.
+    fn checkTautology(l: *Linter, token: Ast.TokenIndex) !bool {
+        const open = token + 1;
+        const close = l.closingParen(open);
+        if (close <= open + 1) return false;
+        const reason = l.tautology(open + 1, close - 1) orelse return false;
+        try l.report(.R5, l.lineOf(token), "assertion checks nothing: {s}", .{reason});
+        return true;
+    }
+
+    /// Why the expression from `first` to `last` can't be false, or null.
+    fn tautology(l: *const Linter, first: Ast.TokenIndex, last: Ast.TokenIndex) ?[]const u8 {
+        assert(first <= last);
+        if (first == last and l.tokenTextIs(first, "true")) return "it is `true`";
+        var depth: u32 = 0;
+        for (first..last + 1) |index| {
+            const token: Ast.TokenIndex = @intCast(index);
+            const tag = l.tree.tokenTag(token);
+            switch (tag) {
+                .l_paren, .l_bracket, .l_brace => depth += 1,
+                .r_paren, .r_bracket, .r_brace => depth -|= 1,
+                .keyword_or => if (depth == 0) {
+                    const true_side = l.tokenTextIs(token - 1, "true") or
+                        l.tokenTextIs(token + 1, "true");
+                    if (true_side) return "`or true` is always true";
+                },
+                .equal_equal, .angle_bracket_left_equal, .angle_bracket_right_equal => {
+                    if (depth > 0 or token == first or token == last) continue;
+                    if (l.sameTokens(.{ .first = first, .last = token - 1 }, .{
+                        .first = token + 1,
+                        .last = last,
+                    })) return "both sides are the same expression";
+                    const at_least_zero = tag == .angle_bracket_right_equal and
+                        token + 1 == last and l.tokenTextIs(last, "0");
+                    if (at_least_zero and l.tokenTextIs(token - 1, "len")) {
+                        return "a length is never negative";
+                    }
+                },
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    fn sameTokens(l: *const Linter, a: Range, b: Range) bool {
+        assert(a.first <= a.last);
+        assert(b.first <= b.last);
+        if (a.last - a.first != b.last - b.first) return false;
+        for (a.first..a.last + 1, b.first..b.last + 1) |left, right| {
+            const left_text = l.tree.tokenSlice(@intCast(left));
+            if (!std.mem.eql(u8, left_text, l.tree.tokenSlice(@intCast(right)))) return false;
+        }
+        return true;
+    }
+
+    /// The `)` that closes the `(` at `open`, or the last token if the file ends first.
+    fn closingParen(l: *const Linter, open: Ast.TokenIndex) Ast.TokenIndex {
+        assert(l.tokenIs(open, .l_paren));
+        var depth: u32 = 0;
+        for (open..l.tree.tokens.len) |index| {
+            switch (l.tree.tokenTag(@intCast(index))) {
+                .l_paren => depth += 1,
+                .r_paren => {
+                    depth -= 1;
+                    if (depth == 0) return @intCast(index);
+                },
+                else => {},
+            }
+        }
+        return @intCast(l.tree.tokens.len - 1);
+    }
+
     fn checkFunctions(l: *Linter, assertions: u32) !void {
         const functions = try l.collectFunctions();
         var counted: u32 = 0;
         for (functions) |function| {
             assert(function.line_first <= function.line_last);
             const lines = function.line_last - function.line_first + 1;
-            if (lines > function_lines_trivial) {
+            // Test helpers check with `expect`; R5 is about the code under test.
+            if (lines > function_lines_trivial and !l.inTest(function.body_token_first)) {
                 counted += 1;
                 try l.checkFunctionAssertions(function);
             }
@@ -1018,6 +1298,48 @@ const Linter = struct {
             });
         }
         try l.checkRecursion(functions);
+        try l.checkGlobalAllocators(functions);
+    }
+
+    /// R3: memory reached without an allocator parameter: a global allocator
+    /// (`std.heap.page_allocator`), or one made on the spot (`state.allocator()`). Only the
+    /// functions that may take an allocator, and tests, may do this.
+    fn checkGlobalAllocators(l: *Linter, functions: []const Function) !void {
+        const tree = l.tree;
+        for (1..tree.tokens.len) |index| {
+            const token: Ast.TokenIndex = @intCast(index);
+            if (tree.tokenTag(token) != .identifier) continue;
+            if (tree.tokenTag(token - 1) != .period) continue;
+            const name = tree.tokenSlice(token);
+            const is_made = std.mem.eql(u8, name, "allocator") and
+                l.tokenIs(token + 1, .l_paren) and l.tokenIs(token + 2, .r_paren);
+            if (!is_made and !isGlobalAllocator(name)) continue;
+            if (l.inTest(token)) continue;
+            if (enclosingFunction(functions, token)) |function| {
+                if (isAllocatorFunction(function.name)) continue;
+            }
+            const message = "`{s}` gets memory outside init; reserve it in an init function";
+            try l.report(.R3, l.lineOf(token), message, .{name});
+        }
+    }
+
+    fn isGlobalAllocator(name: []const u8) bool {
+        for (global_allocators) |global| {
+            if (std.mem.eql(u8, name, global)) return true;
+        }
+        return false;
+    }
+
+    /// The innermost function whose body holds `token`.
+    fn enclosingFunction(functions: []const Function, token: Ast.TokenIndex) ?Function {
+        var best: ?Function = null;
+        for (functions) |function| {
+            if (token < function.body_token_first or token > function.body_token_last) continue;
+            if (best == null or function.body_token_first > best.?.body_token_first) {
+                best = function;
+            }
+        }
+        return best;
     }
 
     /// S2: the file average can pass while one function checks nothing.
@@ -1339,7 +1661,7 @@ const Linter = struct {
                     const message = "error switch `else => {{}}` drops every other error";
                     try l.report(.R7, line, message, .{});
                 },
-                .else_unreachable => if (!l.hasComment(line)) {
+                .else_unreachable => if (!l.hasProof(line)) {
                     const message = "error switch `else => unreachable` needs a proof comment";
                     try l.report(.R7, line, message, .{});
                 },
@@ -1674,4 +1996,110 @@ test "diffs map files to changed lines" {
     try std.testing.expectEqual(@as(usize, 1), changed.count());
     const ranges = changed.get("src/a.zig").?.ranges.items;
     try std.testing.expectEqualSlices([2]u32, &.{.{ 2, 3 }}, ranges);
+}
+
+test "debt markers count only as whole words" {
+    try expectRules(
+        \\/// Decodes `\\uXXXX`, and reports any TODOs left by others.
+        \\const a = 1;
+        \\// XXX: this is a marker.
+        \\const b = 2;
+    , &.{.R20});
+}
+
+// Goal: assertions that can't fail are reported and don't count. Method: four kinds of
+// tautology in one function, which then has no real assertion left.
+test "assertions that check nothing" {
+    try expectRules(
+        \\fn f(n: u32, s: []const u8) void {
+        \\    assert(true);
+        \\    assert(n == n);
+        \\    assert(n > 0 or true);
+        \\    assert(s.len >= 0);
+        \\    g(n);
+        \\}
+    , &.{ .R5, .R5, .R5, .R5, .R5 });
+}
+
+test "allocating through a global or a fresh allocator outside init" {
+    try expectRules(
+        \\//! R5 exception: fixture.
+        \\fn grow(n: u32) ![]u8 { return std.heap.page_allocator.alloc(u8, n); }
+        \\fn run(state: *State) void { use(state.arena.allocator()); }
+        \\fn init(state: *State) !void { state.gpa = std.heap.page_allocator; }
+        \\pub fn main() void { use(std.heap.smp_allocator); }
+        \\const global = std.heap.c_allocator;
+        \\test { use(std.heap.page_allocator); }
+    , &.{ .R3, .R3, .R3 });
+}
+
+test "an unreachable needs a reason, not a word" {
+    try expectRules(
+        \\//! R5 exception: fixture.
+        \\fn f() void {
+        \\    // Fine.
+        \\    g() catch unreachable;
+        \\    g() catch unreachable; // Can't happen.
+        \\    // The buffer is sized at comptime, so this can't fail.
+        \\    g() catch unreachable;
+        \\    g() catch unreachable; // `g` only fails on empty input, and n > 0.
+        \\}
+    , &.{ .R7, .R7 });
+}
+
+// Goal: test code isn't held to R5 or S2. Method: a test-only file (tests, nothing `pub`), and
+// in a normal file a `test*` helper, a fuzz harness and a `Test*` struct, none asserting.
+test "test helpers, harnesses and test-only files" {
+    const test_only =
+        \\fn expectSorted(items: []const u32) !void {
+        \\    for (items[1..], 0..) |item, index| {
+        \\        try expect(items[index] <= item);
+        \\    }
+        \\    std.debug.print("ok\n", .{});
+        \\}
+        \\test { try expectSorted(&.{ 1, 2 }); }
+    ;
+    try expectRules(test_only, &.{});
+    try expectSuggestions(test_only, &.{});
+    const mixed =
+        \\pub fn one() u32 { return 1; }
+        \\fn testHelper(a: u32) !void {
+        \\    try expect(a > 0);
+        \\    try expect(a < 9);
+        \\    try expect(a != 3);
+        \\    try expect(a != 4);
+        \\}
+        \\fn harness(_: void, smith: *Smith) !void {
+        \\    const n = smith.value(u32);
+        \\    try expect(n >= 0);
+        \\    try expect(one() == 1);
+        \\    try expect(n != 5);
+        \\}
+        \\const TestContext = struct {
+        \\    fn path(c: *const TestContext) []const u8 {
+        \\        const a = c.buffer;
+        \\        const b = a[0..c.size];
+        \\        const d = b;
+        \\        return d;
+        \\    }
+        \\};
+        \\test { try std.testing.fuzz({}, harness, .{ .corpus = &.{} }); }
+    ;
+    try expectRules(mixed, &.{});
+    try expectSuggestions(mixed, &.{});
+}
+
+test "argument tuples aren't options" {
+    try expectSuggestions(
+        \\//! R5 exception: fixture.
+        \\fn f() !void {
+        \\    try std.testing.checkAllAllocationFailures(gpa, testInit, .{});
+        \\}
+    , &.{});
+}
+
+test "advice leaves out the template's tools unless they are named" {
+    try std.testing.expect(showsSuggestions("src/root.zig", &.{"src"}));
+    try std.testing.expect(!showsSuggestions("tools/tidy.zig", &.{ "src", "tools" }));
+    try std.testing.expect(showsSuggestions("tools/tidy.zig", &.{"tools/tidy.zig"}));
 }

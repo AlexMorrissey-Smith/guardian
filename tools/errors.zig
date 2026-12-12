@@ -48,6 +48,8 @@ const allocator_names = [_][]const u8{ "gpa", "allocator" };
 const Function = struct {
     name: []const u8,
     returns_error: bool,
+    /// Returns `void` or `E!void`: a call to it hands nothing back that could need releasing.
+    returns_void: bool,
     error_set: ?[2]Ast.TokenIndex,
     body: [2]Ast.TokenIndex,
 };
@@ -63,7 +65,7 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast) error{OutOfMemory}![]co
     for (functions) |function| {
         if (std.mem.startsWith(u8, function.name, "test")) continue;
         try checkDeadErrors(arena, tree, function, &findings);
-        try checkErrdefer(arena, tree, function, &findings);
+        try checkErrdefer(arena, tree, function, functions, &findings);
     }
     try checkDiscarded(arena, tree, functions, &findings);
     return findings.items;
@@ -80,10 +82,12 @@ fn collectFunctions(arena: std.mem.Allocator, tree: *const Ast) ![]const Functio
         const name_token = proto.name_token orelse continue;
         const return_type = proto.ast.return_type.unwrap() orelse continue;
         const before = tree.firstToken(return_type) - 1;
+        const last = tree.lastToken(return_type);
         try functions.append(arena, .{
             .name = tree.tokenSlice(name_token),
             .returns_error = tree.tokenTag(before) == .bang or
                 tree.nodeTag(return_type) == .error_union,
+            .returns_void = std.mem.eql(u8, tree.tokenSlice(last), "void"),
             .error_set = explicitErrorSet(tree, return_type),
             .body = .{ tree.firstToken(body), tree.lastToken(body) },
         });
@@ -203,6 +207,7 @@ fn checkErrdefer(
     arena: std.mem.Allocator,
     tree: *const Ast,
     function: Function,
+    functions: []const Function,
     findings: *std.ArrayList(Finding),
 ) !void {
     var acquired: ?[]const u8 = null;
@@ -227,11 +232,23 @@ fn checkErrdefer(
                     });
                 }
                 acquired = acquiringCall(tree, token);
+                // A function in this file that returns `void` gives nothing back to release,
+                // whatever its name (`createLog` makes a file and closes it).
+                if (acquired) |name| {
+                    if (returnsVoid(functions, name)) acquired = null;
+                }
                 acquired_depth = depth;
             },
             else => {},
         }
     }
+}
+
+fn returnsVoid(functions: []const Function, name: []const u8) bool {
+    for (functions) |function| {
+        if (std.mem.eql(u8, function.name, name)) return function.returns_void;
+    }
+    return false;
 }
 
 /// The callee of `try x.alloc(...)`-like expressions that acquire a resource, or null. Arena
@@ -403,6 +420,13 @@ test "a try after an acquisition needs an errdefer" {
         \\fn testHelper(gpa: Allocator) !void {
         \\    const a = try gpa.alloc(u8, 1);
         \\    const b = try gpa.alloc(u8, 1);
+        \\}
+        \\fn createLog(dir: Dir) error{Full}!void {
+        \\    if (dir.full) return error.Full;
+        \\}
+        \\fn openLog(dir: Dir) !File {
+        \\    try createLog(dir);
+        \\    return try dir.openFile("log");
         \\}
     , &.{.missing_errdefer});
 }

@@ -1,0 +1,9 @@
+#!/bin/sh
+# AGENTS.md's rules on what is about to be committed: formatting, then every rule on every
+# line changed since HEAD (and every new file). It runs whatever edited the code, so it also
+# catches edits the Claude Code hook can't see. `init --zig` turns it on with
+# `git config core.hooksPath .githooks`; `just hooks` does the same in an existing project.
+# Don't skip it with `git commit --no-verify`: fix what it reports.
+set -e
+zig fmt --check src tools build.zig build.zig.zon
+zig build tidy -- --changed=HEAD

@@ -53,7 +53,8 @@ baseline:
 callgraph:
     zig build callgraph
 
-# Mutation testing: which changes to a file do the tests miss? About 2 seconds per change.
+# Mutation testing: which changes to a file do the tests miss? Runs in a copy of the project;
+# about 2 seconds per change, more when the tests are slow.
 mutate file="src/root.zig" max="100":
     zig build mutate -- --max {{ max }} {{ file }}
 
@@ -61,8 +62,17 @@ mutate file="src/root.zig" max="100":
 fuzz runs="100000":
     zig build unit --fuzz={{ runs }}
 
-# What to run before handing work back: every check, the changed lines, then the suggestions.
-check: test changed advice
+# Everything before calling work done: tests, every rule on changed lines, mutation testing of
+# every changed source file, and the fuzz tests. Slow. Writes zig-out/check-report.txt.
+check *args:
+    zig build check -- {{ args }}
+
+# The suggestions for the code you changed: act on the cheap ones.
+review: advice
+
+# Turn on the git pre-commit hook in .githooks/: fmt and the rules on every commit.
+hooks:
+    git config core.hooksPath .githooks
 
 # Delete build outputs and caches.
 clean:

@@ -3,15 +3,20 @@
 //!
 //!   src/root.zig     A library module named after the project. Optional.
 //!   src/main.zig     An executable, which can `@import` the module by name. Optional.
-//!   tools/*.zig      tidy, callgraph and mutate, when present. Optional.
+//!   tools/*.zig      tidy, callgraph, mutate and check, when present. Optional.
 //!
-//! Steps: install (default), run, test, unit, tidy, callgraph, mutate. See the justfile.
+//! The executable is named after the project, unless build.zig.zon has an `.exe_name` field,
+//! such as `.exe_name = "kv",` for a project named `kv_store`. Zig ignores fields it doesn't
+//! know in build.zig.zon, so the field is safe to add.
+//!
+//! Steps: install (default), run, test, unit, tidy, callgraph, mutate, check. See the justfile.
 
 const std = @import("std");
 const manifest = @import("build.zig.zon");
 
 const Project = struct {
     name: []const u8,
+    exe_name: []const u8,
     target: std.Build.ResolvedTarget,
     has_library: bool,
     has_executable: bool,
@@ -25,6 +30,10 @@ pub fn build(b: *std.Build) void {
 
     const project: Project = .{
         .name = @tagName(manifest.name),
+        .exe_name = if (@hasField(@TypeOf(manifest), "exe_name"))
+            manifest.exe_name
+        else
+            @tagName(manifest.name),
         .target = b.standardTargetOptions(.{}),
         .has_library = exists(b, "src/root.zig"),
         .has_executable = exists(b, "src/main.zig"),
@@ -72,7 +81,7 @@ fn addExecutable(b: *std.Build, project: Project, optimize: std.lang.Optimize) v
         });
     }
     const exe = b.addExecutable(.{
-        .name = project.name,
+        .name = project.exe_name,
         .root_module = executableModule(b, project, optimize),
     });
     b.installArtifact(exe);
@@ -102,7 +111,7 @@ fn addChecks(b: *std.Build, project: Project) void {
             unit_step.dependOn(&run.step);
             if (debug_tests == null) debug_tests = tests;
         }
-        for ([_][]const u8{ "tidy", "callgraph", "mutate" }) |tool| {
+        for ([_][]const u8{ "tidy", "callgraph", "mutate", "check" }) |tool| {
             const path = b.fmt("tools/{s}.zig", .{tool});
             if (!exists(b, path)) continue;
             const tests = b.addTest(.{ .root_module = b.createModule(.{
@@ -141,6 +150,11 @@ fn addTools(b: *std.Build, test_step: *std.Build.Step, debug_tests: *std.Build.S
     if (runTool(b, "mutate")) |mutate| {
         mutate.addPassthruArgs(); // `zig build mutate -- src/root.zig`
         b.step("mutate", "Mutation-test a file: zig build mutate -- <file>").dependOn(&mutate.step);
+    }
+    if (runTool(b, "check")) |check| {
+        check.addPassthruArgs(); // `zig build check -- --base=<ref>`
+        const description = "Everything before done: test, changed lines, mutate, fuzz";
+        b.step("check", description).dependOn(&check.step);
     }
 }
 

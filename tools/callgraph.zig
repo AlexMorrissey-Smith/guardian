@@ -6,7 +6,8 @@
 //!   R3  a single stack array of `stack_array_bytes_max` or more;
 //!   S14 a stack array of `stack_array_bytes_near` or more (near the R3 limit).
 //!
-//! It also prints the deepest call chain from project code with an estimate of its stack use.
+//! It also prints the deepest call chain that starts in project code outside the tests (the
+//! code that ships), with an estimate of its stack use.
 //! Debug frames are larger than release ones, so treat that figure as an upper estimate.
 //!
 //! Usage: `zig build callgraph`, or `callgraph <file.ll> <source-dir>...`.
@@ -437,6 +438,7 @@ const Checker = struct {
         var start: ?u32 = null;
         for (functions, 0..) |function, index| {
             if (c.location(function) == null) continue;
+            if (isTestCode(function.name)) continue;
             if (start == null or depth[index] > depth[start.?]) start = @intCast(index);
         }
         const first = start orelse return;
@@ -445,7 +447,8 @@ const Checker = struct {
                 functions[first].name,
             });
         } else {
-            std.debug.print("callgraph: deepest chain, about {d} bytes in Debug frames:\n", .{
+            std.debug.print("callgraph: deepest chain outside the tests, about {d} bytes " ++
+                "in Debug frames:\n", .{
                 depth[first],
             });
         }
@@ -456,6 +459,19 @@ const Checker = struct {
             std.debug.print("  {s} ({d} bytes)\n", .{ function.name, function.frame_bytes });
             cursor = next[index];
         }
+    }
+
+    /// True for a test, the test runner, or a test helper: any part of the qualified name is
+    /// `test`, or starts with `test` or `Test` (`table.test.full`, `tests.testOutcome`,
+    /// `Store.TestContext.open`, `test_runner.main`).
+    fn isTestCode(name: []const u8) bool {
+        assert(name.len > 0);
+        var parts = std.mem.splitScalar(u8, name, '.');
+        for (0..name.len + 1) |_| {
+            const part = parts.next() orelse return false;
+            if (std.mem.startsWith(u8, part, "test")) return true;
+            if (std.mem.startsWith(u8, part, "Test")) return true;
+        } else unreachable;
     }
 
     /// True when `marker` is in the comment block directly above the function, or in a
@@ -542,4 +558,13 @@ test "recursion across functions is found, and only calls count" {
         if (checker.isCyclic(component)) cyclic += @intCast(component.len);
     }
     try std.testing.expectEqual(@as(u32, 2), cyclic); // a and b; c's call is indirect.
+}
+
+test "test code is left out of the deepest chain" {
+    try std.testing.expect(Checker.isTestCode("table.test.table: random operations"));
+    try std.testing.expect(Checker.isTestCode("tests.testOutcome"));
+    try std.testing.expect(Checker.isTestCode("Store.TestContext.open"));
+    try std.testing.expect(Checker.isTestCode("test_runner.fuzz__func_1152"));
+    try std.testing.expect(!Checker.isTestCode("Store.replay"));
+    try std.testing.expect(!Checker.isTestCode("parse.Scanner.run"));
 }
