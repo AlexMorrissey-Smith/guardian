@@ -51,7 +51,17 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
     - It matches the legacy `callgraph` exactly on the legacy example project (deepest chain included) and on a project with cross-file recursion and large stack arrays.
     - It takes about 1 s on the legacy example: about 0.65 s for Zig to compile, and the rest to read 24 MB of IR.
     - The planned source-level recursion index is dropped. The IR graph is already about 1 s, and source alone can't resolve method calls without types.
-6. **Mutation and fuzzing** in `check`, with the speedups above.
+6. **Done.** Mutation testing and fuzzing.
+    - `guardian mutate` and `guardian fuzz`, and both as steps in `guardian check`. Survivors are listed but don't fail the check, as before; tests failing before any change do.
+    - The mutant rules are the legacy tool's, on tree-sitter tokens.
+    - On the legacy example's `src/root.zig` the results are identical: 23 mutants, 20 caught, the same survivor, and 2 that don't compile.
+    - **Speed-ups**, all measured on the legacy example on a 12-core machine:
+        - Mutants run in parallel, in one project copy per worker. Two-thirds of the cores, at most 8, is the default.
+        - `zig test src/root.zig` is used before `zig build test`, which skips the build runner.
+        - In `check`, only functions that changed are mutated.
+        - A hung run is cut off at 20 times the baseline test time (at least 60 s), not after 10 minutes, and its whole process group is killed.
+    - **Results:** the whole file took 41 s under legacy, 30 s on one guardian worker, and 5.3 s on eight. A full `guardian check` after editing one function took 3.8 s with warm caches.
+    - `check` passes `-Doptimize=ReleaseSafe` only to builds that offer that option; a build that picks its own modes is recorded as doing so.
 7. **Integration.**
     - `guardian init zig` writes AGENTS.md, CLAUDE.md and a starter, and replaces the fish `init --zig`.
     - User-level hooks.

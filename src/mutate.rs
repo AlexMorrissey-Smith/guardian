@@ -1,0 +1,619 @@
+//! Mutation testing: are the tests and assertions checking anything? Makes one small change
+//! at a time (flips `<` to `<=`, `and` to `or`, `+` to `-`, `0` to `1`), runs the tests, and
+//! reports each change they don't notice as S15. A surviving mutant marks behavior no test or
+//! assertion pins down. Ported from the legacy `tools/mutate.zig`, and made faster:
+//!
+//! - In `check`, only functions that changed are mutated, not whole files.
+//! - Mutants run in parallel, each worker in its own copy of the project, so the working tree
+//!   never changes.
+//! - The fastest test command that works is used (`zig test src/root.zig` before
+//!   `zig build test`).
+//! - A run counts as hung after a multiple of the baseline test time, not a fixed 10 minutes,
+//!   and the whole process group is killed, so no test process lingers.
+//!
+//! A mutant that doesn't compile is reported as such and left out of the score: it says
+//! nothing about the tests.
+
+use crate::finding::Finding;
+use crate::git::{self, ChangedLines};
+use crate::languages;
+use crate::project::Project;
+use crate::registry::{Language, Registry};
+use crate::report::{FileFindings, Show, append};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// Where the workers' copies of the project go, under the build root.
+const WORK_ROOT: &str = ".guardian/mutate";
+/// A test run this many times slower than the baseline is taken to be a hang the mutant
+/// caused, and counts as caught.
+const TIMEOUT_FACTOR: u32 = 20;
+/// The shortest hang timeout: a mutant recompiles, which the baseline run may not have.
+const TIMEOUT_MIN: Duration = Duration::from_secs(60);
+/// How often a running test is checked for having finished.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// Workers default to two-thirds of the cores, at most this many. Each test run compiles,
+/// and the compiler uses threads of its own: on 12 cores, 8 workers ran 7.7 times faster
+/// than 1, and 12 only a little faster again.
+const WORKERS_DEFAULT_MAX: usize = 8;
+/// More files than this in one project copy means the copy started in the wrong place.
+const COPY_FILES_MAX: usize = 100_000;
+
+/// One mutant: a token's replacement, where it is, and the function it is in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mutant {
+    pub line: usize,
+    pub column: usize,
+    /// Byte range of the original token.
+    pub start: usize,
+    pub end: usize,
+    pub original: String,
+    pub replacement: &'static str,
+    /// The first and last line of the function it is in, if any.
+    pub function: Option<(usize, usize)>,
+}
+
+/// A file to mutate: its path relative to the build root, its text, and its mutants.
+#[derive(Debug)]
+pub struct Target {
+    pub path: String,
+    pub text: String,
+    pub mutants: Vec<Mutant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Caught,
+    Survived,
+    NoCompile,
+    TimedOut,
+}
+
+/// What mutation testing found in one file.
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub path: String,
+    pub caught: usize,
+    pub no_compile: usize,
+    pub survivors: Vec<Mutant>,
+}
+
+#[derive(Debug, Default)]
+struct Options {
+    changed: Option<String>,
+    workers: Option<usize>,
+    paths: Vec<String>,
+}
+
+pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
+    let options = parse(arguments)?;
+    let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
+    let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
+    let project = Project::containing(&cwd);
+    let build_root = project.build_root(&cwd);
+    let changed = match &options.changed {
+        Some(base) => Some(git::changed(&project.root, base, &[".".to_owned()])?),
+        None => None,
+    };
+    let mut paths: Vec<String> = Vec::new();
+    for path in &options.paths {
+        let absolute = cwd
+            .join(path)
+            .canonicalize()
+            .map_err(|error| format!("{path}: {error}"))?;
+        paths.push(
+            project
+                .relative(&absolute)
+                .ok_or_else(|| format!("{path}: outside the project"))?,
+        );
+    }
+    if paths.is_empty() {
+        let Some(changed) = &changed else {
+            return Err(
+                "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [<file>...]".to_owned(),
+            );
+        };
+        paths = changed.keys().cloned().collect();
+    }
+    let targets = targets(&project, &build_root, &paths, changed.as_ref());
+    let tallies = run(
+        Language::Zig,
+        &build_root,
+        &targets,
+        options.workers.unwrap_or_else(default_workers),
+    )?;
+    let (summary, files) = summarize(&project, &build_root, &tallies);
+    let rendered = crate::report::render(registry, &files, Show::Suggestions, None);
+    print!("{summary}{}", rendered.text);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse(arguments: &[String]) -> Result<Options, String> {
+    let mut options = Options::default();
+    let mut rest = arguments.iter();
+    for _ in 0..arguments.len() {
+        let Some(argument) = rest.next() else {
+            break;
+        };
+        match argument.as_str() {
+            "--changed" => options.changed = Some("HEAD".to_owned()),
+            flag if flag.starts_with("--changed=") => {
+                options.changed = Some(flag["--changed=".len()..].to_owned());
+            }
+            "--workers" => {
+                let count = rest
+                    .next()
+                    .and_then(|count| count.parse::<usize>().ok())
+                    .filter(|&count| count > 0);
+                options.workers = Some(count.ok_or("--workers needs a number above 0")?);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("mutate: unknown option `{flag}`"));
+            }
+            path => options.paths.push(path.to_owned()),
+        }
+    }
+    Ok(options)
+}
+
+pub fn default_workers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    (cores * 2 / 3).clamp(1, WORKERS_DEFAULT_MAX)
+}
+
+/// The files to mutate, and their mutants. With `changed`, only mutants in functions that
+/// changed (or on changed lines outside functions) are kept; a new file keeps every one.
+/// Paths are project-relative on the way in, build-root-relative on the way out.
+pub fn targets(
+    project: &Project,
+    build_root: &Path,
+    paths: &[String],
+    changed: Option<&std::collections::BTreeMap<String, ChangedLines>>,
+) -> Vec<Target> {
+    let mut targets = Vec::new();
+    for path in paths {
+        let Some(language) = languages::detect(path) else {
+            continue;
+        };
+        let absolute = project.root.join(path);
+        let Ok(relative) = absolute.strip_prefix(build_root) else {
+            continue; // Another build's file: its tests are elsewhere.
+        };
+        let Ok(text) = std::fs::read_to_string(&absolute) else {
+            continue; // Deleted since the base.
+        };
+        let mut mutants = languages::mutants(language, &text);
+        if let Some(lines) = changed.and_then(|changed| changed.get(path)) {
+            mutants.retain(|mutant| touches_change(mutant, lines));
+        }
+        let relative = relative
+            .iter()
+            .filter_map(|part| part.to_str())
+            .collect::<Vec<_>>()
+            .join("/");
+        targets.push(Target {
+            path: relative,
+            text,
+            mutants,
+        });
+    }
+    targets
+}
+
+/// A mutant counts as changed code when its function overlaps a changed line, or, outside
+/// any function, when its own line changed.
+fn touches_change(mutant: &Mutant, lines: &ChangedLines) -> bool {
+    if lines.new_file {
+        return true;
+    }
+    let (first, last) = mutant.function.unwrap_or((mutant.line, mutant.line));
+    lines
+        .ranges
+        .iter()
+        .any(|&(start, end)| first <= end && start <= last)
+}
+
+/// Runs every mutant of every target, and tallies the outcomes per file.
+pub fn run(
+    language: Language,
+    build_root: &Path,
+    targets: &[Target],
+    workers: usize,
+) -> Result<Vec<Tally>, String> {
+    let jobs: Vec<(usize, usize)> = targets
+        .iter()
+        .enumerate()
+        .flat_map(|(file, target)| (0..target.mutants.len()).map(move |mutant| (file, mutant)))
+        .collect();
+    let mut tallies: Vec<Tally> = targets
+        .iter()
+        .map(|target| Tally {
+            path: target.path.clone(),
+            ..Tally::default()
+        })
+        .collect();
+    if jobs.is_empty() {
+        return Ok(tallies);
+    }
+    let (command, timeout) = choose_command(language, build_root)?;
+    let workers = workers.clamp(1, jobs.len());
+    let copies = make_copies(build_root, workers)?;
+    eprintln!(
+        "guardian: {} mutant(s), {workers} worker(s), with `{}`",
+        jobs.len(),
+        command.join(" ")
+    );
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let outcomes: Vec<(usize, Outcome)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = copies
+            .iter()
+            .map(|copy| {
+                scope.spawn(|| {
+                    let mut finished = Vec::new();
+                    for _ in 0..jobs.len() {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(file, mutant)) = jobs.get(index) else {
+                            break;
+                        };
+                        let target = &targets[file];
+                        let outcome = run_mutant(
+                            language,
+                            copy,
+                            target,
+                            &target.mutants[mutant],
+                            &command,
+                            timeout,
+                        );
+                        let count = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let mutant = &target.mutants[mutant];
+                        eprintln!(
+                            "[{count}/{}] {}:{}: `{}` -> `{}`: {}",
+                            jobs.len(),
+                            target.path,
+                            mutant.line,
+                            mutant.original,
+                            mutant.replacement,
+                            label(outcome)
+                        );
+                        finished.push((index, outcome));
+                    }
+                    finished
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a mutation worker doesn't panic"))
+            .collect()
+    });
+    assert_eq!(outcomes.len(), jobs.len());
+    for (index, outcome) in outcomes {
+        let (file, mutant) = jobs[index];
+        let tally = &mut tallies[file];
+        match outcome {
+            Outcome::Caught | Outcome::TimedOut => tally.caught += 1,
+            Outcome::NoCompile => tally.no_compile += 1,
+            Outcome::Survived => tally.survivors.push(targets[file].mutants[mutant].clone()),
+        }
+    }
+    for tally in &mut tallies {
+        tally.survivors.sort_by_key(|mutant| mutant.start);
+    }
+    remove_copies(build_root);
+    Ok(tallies)
+}
+
+fn label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Caught => "caught",
+        Outcome::Survived => "SURVIVED",
+        Outcome::NoCompile => "did not compile",
+        Outcome::TimedOut => "caught (timed out)",
+    }
+}
+
+/// The first test command that passes on the unchanged project, and the hang timeout its
+/// time suggests. A command that doesn't compile (the root needs modules from the build)
+/// gives way to the next; tests that fail before any change stop everything.
+fn choose_command(
+    language: Language,
+    build_root: &Path,
+) -> Result<(Vec<String>, Duration), String> {
+    let mut last_error = String::new();
+    for command in languages::test_commands(language, build_root) {
+        let started = Instant::now();
+        let output = Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(build_root)
+            .output()
+            .map_err(|error| format!("{}: {error}", command[0]))?;
+        let elapsed = started.elapsed();
+        if output.status.success() {
+            return Ok((command, (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN)));
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).into_owned();
+        if !languages::is_compile_error(language, &last_error) {
+            return Err(format!(
+                "the tests fail before any change (`{}`); fix them first.\n{last_error}",
+                command.join(" ")
+            ));
+        }
+    }
+    Err(format!(
+        "no test command compiles in {}:\n{last_error}",
+        build_root.display()
+    ))
+}
+
+/// Writes one mutant into the worker's copy, runs the tests there, and puts the file back.
+fn run_mutant(
+    language: Language,
+    copy: &Path,
+    target: &Target,
+    mutant: &Mutant,
+    command: &[String],
+    timeout: Duration,
+) -> Outcome {
+    let path = copy.join(&target.path);
+    let mutated = format!(
+        "{}{}{}",
+        &target.text[..mutant.start],
+        mutant.replacement,
+        &target.text[mutant.end..]
+    );
+    if std::fs::write(&path, mutated).is_err() {
+        return Outcome::NoCompile;
+    }
+    let outcome = run_tests(language, copy, command, timeout);
+    if let Err(error) = std::fs::write(&path, &target.text) {
+        eprintln!("guardian: couldn't restore {}: {error}", path.display());
+    }
+    outcome
+}
+
+/// Runs the tests with a time limit. Standard error goes to a file, not a pipe, so a chatty
+/// test can't fill the pipe and stall while nobody reads it.
+fn run_tests(language: Language, copy: &Path, command: &[String], timeout: Duration) -> Outcome {
+    let errors = copy.with_extension("stderr");
+    let Ok(stderr_file) = std::fs::File::create(&errors) else {
+        return Outcome::NoCompile;
+    };
+    let mut process = Command::new(&command[0]);
+    process
+        .args(&command[1..])
+        .current_dir(copy)
+        .stdout(Stdio::null())
+        .stderr(stderr_file);
+    new_process_group(&mut process);
+    let Ok(mut child) = process.spawn() else {
+        return Outcome::NoCompile;
+    };
+    let started = Instant::now();
+    let status = loop_until_exit(&mut child, started, timeout);
+    let Some(status) = status else {
+        kill_group(&mut child);
+        return Outcome::TimedOut;
+    };
+    if status.success() {
+        return Outcome::Survived;
+    }
+    let output = std::fs::read_to_string(&errors).unwrap_or_default();
+    if languages::is_compile_error(language, &output) {
+        Outcome::NoCompile
+    } else {
+        Outcome::Caught
+    }
+}
+
+/// Waits for the child to exit, up to `timeout`. None when it ran out of time.
+fn loop_until_exit(
+    child: &mut std::process::Child,
+    started: Instant,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let polls = timeout.as_millis() / POLL_INTERVAL.as_millis() + 1;
+    for _ in 0..polls {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if started.elapsed() < timeout => std::thread::sleep(POLL_INTERVAL),
+            Ok(None) | Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn new_process_group(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    command.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn new_process_group(_command: &mut Command) {}
+
+/// Kills the test command and everything it started: `zig build` runs the tests in a child
+/// process, which outlives a kill of `zig` alone.
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        let killed = Command::new("kill").args(["-9", "--", &group]).status();
+        if killed.is_ok_and(|status| status.success()) {
+            reap(child);
+            return;
+        }
+    }
+    if let Err(error) = child.kill() {
+        eprintln!("guardian: couldn't stop a hung test run: {error}");
+    }
+    reap(child);
+}
+
+/// Waits for a killed child, so it doesn't linger as a zombie.
+fn reap(child: &mut std::process::Child) {
+    if let Err(error) = child.wait() {
+        eprintln!("guardian: couldn't collect a stopped test run: {error}");
+    }
+}
+
+/// One copy of the build root per worker, without build outputs, caches or `.git`.
+fn make_copies(build_root: &Path, workers: usize) -> Result<Vec<PathBuf>, String> {
+    remove_copies(build_root);
+    let files = source_files(build_root)?;
+    let mut copies = Vec::with_capacity(workers);
+    for worker in 0..workers {
+        let copy = build_root.join(WORK_ROOT).join(worker.to_string());
+        for relative in &files {
+            let target = copy.join(relative);
+            let parent = target.parent().expect("a copied file is inside the copy");
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("{}: {error}", parent.display()))?;
+            std::fs::copy(build_root.join(relative), &target)
+                .map_err(|error| format!("{}: {error}", target.display()))?;
+        }
+        copies.push(copy);
+    }
+    Ok(copies)
+}
+
+fn source_files(build_root: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut pending = vec![PathBuf::new()];
+    let mut files = Vec::new();
+    for _ in 0..COPY_FILES_MAX {
+        let Some(relative) = pending.pop() else {
+            return Ok(files);
+        };
+        let entries = std::fs::read_dir(build_root.join(&relative))
+            .map_err(|error| format!("{}: {error}", relative.display()))?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if languages::GENERATED_DIRECTORIES
+                .iter()
+                .any(|generated| name == *generated)
+            {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(relative.join(&name));
+            } else if kind.is_file() {
+                files.push(relative.join(&name));
+            }
+        }
+    }
+    Err(format!(
+        "more than {COPY_FILES_MAX} entries under {}",
+        build_root.display()
+    ))
+}
+
+fn remove_copies(build_root: &Path) {
+    let work = build_root.join(WORK_ROOT);
+    match std::fs::remove_dir_all(&work) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("guardian: couldn't remove {}: {error}", work.display());
+        }
+        Ok(()) | Err(_) => {}
+    }
+}
+
+/// A summary line per file, and each survivor as an S15 finding at its project path.
+pub fn summarize(
+    project: &Project,
+    build_root: &Path,
+    tallies: &[Tally],
+) -> (String, Vec<FileFindings>) {
+    let mut summary = String::new();
+    let mut files = Vec::new();
+    for tally in tallies {
+        let path = project
+            .relative(&build_root.join(&tally.path))
+            .unwrap_or_else(|| tally.path.clone());
+        let compiled = tally.caught + tally.survivors.len();
+        append(
+            &mut summary,
+            format_args!("mutate {path}: {} of {compiled} caught", tally.caught),
+        );
+        if tally.no_compile > 0 {
+            append(
+                &mut summary,
+                format_args!("; {} did not compile", tally.no_compile),
+            );
+        }
+        summary.push('\n');
+        let findings = tally
+            .survivors
+            .iter()
+            .map(|mutant| {
+                let message = format!(
+                    "`{}` -> `{}` survived: no test or assertion noticed",
+                    mutant.original, mutant.replacement
+                );
+                Finding::at("S15", mutant.line, mutant.column, message)
+            })
+            .collect();
+        files.push(FileFindings {
+            path,
+            findings,
+            notes: Vec::new(),
+        });
+    }
+    (summary, files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mutant(line: usize, function: Option<(usize, usize)>) -> Mutant {
+        Mutant {
+            line,
+            column: 1,
+            start: 0,
+            end: 1,
+            original: "<".to_owned(),
+            replacement: "<=",
+            function,
+        }
+    }
+
+    /// Only mutants in a changed function, or on a changed line outside functions, are kept.
+    #[test]
+    fn only_changed_functions_are_mutated() {
+        let lines = ChangedLines {
+            new_file: false,
+            ranges: vec![(12, 12)],
+        };
+        assert!(touches_change(&mutant(15, Some((10, 20))), &lines));
+        assert!(!touches_change(&mutant(25, Some((22, 30))), &lines));
+        assert!(touches_change(&mutant(12, None), &lines));
+        assert!(!touches_change(&mutant(13, None), &lines));
+        let new_file = ChangedLines {
+            new_file: true,
+            ranges: Vec::new(),
+        };
+        assert!(touches_change(&mutant(99, None), &new_file));
+    }
+
+    #[test]
+    fn options_parse() {
+        let arguments = |list: &[&str]| list.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
+        let options = parse(&arguments(&[
+            "--changed=main",
+            "--workers",
+            "3",
+            "src/a.zig",
+        ]))
+        .expect("valid");
+        assert_eq!(options.changed.as_deref(), Some("main"));
+        assert_eq!(options.workers, Some(3));
+        assert_eq!(options.paths, ["src/a.zig"]);
+        assert!(parse(&arguments(&["--workers", "0"])).is_err());
+        assert!(parse(&arguments(&["--workers"])).is_err());
+    }
+}

@@ -3,6 +3,7 @@
 mod checks;
 mod errors;
 mod lexer;
+mod mutants;
 mod syntax;
 
 use super::Comment;
@@ -10,6 +11,7 @@ use crate::finding::Finding;
 use crate::registry::{Language, Registry};
 
 pub use lexer::comments;
+pub use mutants::mutants;
 
 use std::path::Path;
 use std::process::Command;
@@ -66,4 +68,78 @@ pub fn check(registry: &Registry, text: &str, comments: &[Comment<'_>]) -> Vec<F
     let mut findings = context.findings;
     findings.retain(|finding| finding.whole_file || !syntax.is_unparsed(finding.line));
     findings
+}
+
+/// `zig test` on the root file first: it skips the build runner, so it is faster. Then the
+/// project's own `zig build test`, which can see modules only `build.zig` provides.
+pub fn test_commands(root: &Path) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    if let Some(entry) = TEST_ROOTS
+        .into_iter()
+        .find(|entry| root.join(entry).is_file())
+    {
+        commands.push(vec!["zig".to_owned(), "test".to_owned(), entry.to_owned()]);
+    }
+    if root.join("build.zig").is_file() {
+        commands.push(vec![
+            "zig".to_owned(),
+            "build".to_owned(),
+            "test".to_owned(),
+        ]);
+    }
+    commands
+}
+
+/// True when the output has a compiler diagnostic, `<file>.zig:<line>:<column>: error:`.
+/// Failing tests and panics print `error: '<test>' failed` and stack traces, never this.
+pub fn is_compile_error(output: &str) -> bool {
+    output.lines().any(|line| {
+        let Some(marker) = line.find(": error:") else {
+            return false;
+        };
+        let location = &line[..marker];
+        let Some(at) = location.rfind(".zig:") else {
+            return false;
+        };
+        let fields: Vec<&str> = location[at + ".zig:".len()..].split(':').collect();
+        fields.len() == 2
+            && fields
+                .iter()
+                .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
+    })
+}
+
+/// `zig build test --fuzz=<runs>`, when any source has a `std.testing.fuzz` test.
+pub fn fuzz_command(sources: &[String], runs: u64) -> Option<Vec<String>> {
+    sources
+        .iter()
+        .any(|text| text.contains("testing.fuzz("))
+        .then(|| {
+            vec![
+                "zig".to_owned(),
+                "build".to_owned(),
+                "test".to_owned(),
+                format!("--fuzz={runs}"),
+            ]
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compile_errors_are_told_apart_from_test_failures() {
+        assert!(is_compile_error(
+            "src/a.zig:12:5: error: expected type 'u32'\n"
+        ));
+        assert!(is_compile_error(
+            "x\n/p/src/main.zig:3:20: error: unused local\n"
+        ));
+        assert!(!is_compile_error(
+            "error: 'a.test.t' failed: TestExpectedEqual\n"
+        ));
+        assert!(!is_compile_error("/p/src/a.zig:12:5: 0x1000 in f (test)\n"));
+        assert!(!is_compile_error(""));
+    }
 }

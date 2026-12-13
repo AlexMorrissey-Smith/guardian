@@ -122,8 +122,14 @@ pub struct Syntax<'a> {
     /// The first line and branch count of each `if` chain of three or more branches.
     pub if_chains: Vec<(usize, usize)>,
     pub switches: Vec<Switch<'a>>,
-    /// Token ranges of test code.
+    /// Token ranges of test code: tests, `test*` helpers, fuzz harnesses, and declarations
+    /// named `test*` or `Test*`.
     pub tests: Vec<Range>,
+    /// The file has tests and declares nothing `pub`, so only its tests can use it: lint
+    /// treats all of it as test code. Mutation testing doesn't, as the legacy tool didn't.
+    pub test_only_file: bool,
+    /// Token ranges of `comptime` blocks and expressions, which run in the compiler.
+    pub comptime_blocks: Vec<Range>,
     /// Line ranges the parser couldn't read. Findings there are dropped, not guessed at.
     pub unparsed: Vec<(usize, usize)>,
     /// The `if`s that are another `if`'s `else` branch, by node id, so a chain is counted
@@ -170,7 +176,7 @@ impl<'a> Syntax<'a> {
         });
         syntax.finish_functions(&containers, &harnesses);
         if has_test && !has_pub {
-            syntax.tests = vec![whole];
+            syntax.test_only_file = true;
         }
         syntax
     }
@@ -187,6 +193,9 @@ impl<'a> Syntax<'a> {
             "ERROR" => self.unparsed.push(lines_of(node)),
             _ if node.is_missing() => self.unparsed.push(lines_of(node)),
             "function_declaration" => self.add_function(node, text),
+            "comptime_declaration" | "comptime_expression" | "comptime_statement" => {
+                self.comptime_blocks.push(self.range_of(node));
+            }
             "test_declaration" => {
                 *has_test = true;
                 self.tests.push(self.range_of(node));
@@ -226,7 +235,7 @@ impl<'a> Syntax<'a> {
     }
 
     pub fn in_test(&self, token: usize) -> bool {
-        self.tests.iter().any(|range| range.holds(token))
+        self.test_only_file || self.tests.iter().any(|range| range.holds(token))
     }
 
     pub fn is(&self, index: usize, kind: &str) -> bool {

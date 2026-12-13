@@ -55,6 +55,35 @@ pub fn emit_ir(
     }
 }
 
+/// The one-token changes mutation testing tries in a file.
+pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
+    match language {
+        Language::Zig => zig::mutants(text),
+    }
+}
+
+/// The commands that run a project's tests, fastest first. Mutation testing uses the first
+/// that passes on the unchanged project.
+pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Vec<String>> {
+    match language {
+        Language::Zig => zig::test_commands(build_root),
+    }
+}
+
+/// True when a failed test command's error output is a compile error, not a failing test.
+pub fn is_compile_error(language: Language, output: &str) -> bool {
+    match language {
+        Language::Zig => zig::is_compile_error(output),
+    }
+}
+
+/// The command that fuzzes a project's fuzz tests for `runs` inputs, if its source has any.
+pub fn fuzz_command(language: Language, sources: &[String], runs: u64) -> Option<Vec<String>> {
+    match language {
+        Language::Zig => zig::fuzz_command(sources, runs),
+    }
+}
+
 /// A comment: its 1-based line, 1-based column of its `//`, and its text from there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment<'a> {

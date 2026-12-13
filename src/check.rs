@@ -52,9 +52,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let tested = run_tests(&build_root, &mut steps);
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
-    steps.push_str("mutate: not yet\nfuzz: not yet\n");
+    let mutated = mutate_changed(registry, &project, &build_root, &base, &mut steps)?;
+    let fuzzed = crate::fuzz::run(&project, &build_root, crate::fuzz::RUNS_DEFAULT, &mut steps)?;
 
-    let passed = tested && linted && graphed;
+    let passed = tested && linted && graphed && mutated && fuzzed;
     let report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
         fingerprint: fingerprint(&project.root),
@@ -79,33 +80,50 @@ fn run_tests(root: &Path, steps: &mut String) -> bool {
         steps.push_str("test: skipped, no build.zig\n");
         return true;
     }
-    let mut passed = true;
-    for (name, arguments) in [
-        ("test-debug", &["build", "test"][..]),
-        (
+    let mut passed = run_step(root, "test-debug", &["build", "test"], steps);
+    if offers_optimize(root) {
+        passed &= run_step(
+            root,
             "test-safe",
-            &["build", "test", "-Doptimize=ReleaseSafe"][..],
-        ),
-    ] {
-        eprintln!("guardian: zig {}", arguments.join(" "));
-        let output = Command::new("zig")
-            .args(arguments)
-            .current_dir(root)
-            .output();
-        let (ok, detail) = match output {
-            Ok(output) if output.status.success() => (true, String::new()),
-            Ok(output) => (false, tail(&String::from_utf8_lossy(&output.stderr))),
-            Err(error) => (false, format!("zig: {error}\n")),
-        };
-        append(
+            &["build", "test", "-Doptimize=ReleaseSafe"],
             steps,
-            format_args!("{name}: {}\n", if ok { "pass" } else { "fail" }),
         );
-        steps.push_str(&detail);
-        eprint!("{detail}");
-        passed &= ok;
+    } else {
+        // A build without `-Doptimize` picks its own modes; its test step runs whichever it
+        // ships, as the legacy template's runs both Debug and ReleaseSafe.
+        steps.push_str("test-safe: skipped: the build has no -Doptimize option; its test step chooses its own modes\n");
     }
     passed
+}
+
+/// True when the build takes `-Doptimize`, as `b.standardOptimizeOption` with no preferred
+/// mode gives it.
+fn offers_optimize(root: &Path) -> bool {
+    let help = Command::new("zig")
+        .args(["build", "-h"])
+        .current_dir(root)
+        .output();
+    help.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("-Doptimize="))
+}
+
+fn run_step(root: &Path, name: &str, arguments: &[&str], steps: &mut String) -> bool {
+    eprintln!("guardian: zig {}", arguments.join(" "));
+    let output = Command::new("zig")
+        .args(arguments)
+        .current_dir(root)
+        .output();
+    let (ok, detail) = match output {
+        Ok(output) if output.status.success() => (true, String::new()),
+        Ok(output) => (false, tail(&String::from_utf8_lossy(&output.stderr))),
+        Err(error) => (false, format!("zig: {error}\n")),
+    };
+    append(
+        steps,
+        format_args!("{name}: {}\n", if ok { "pass" } else { "fail" }),
+    );
+    steps.push_str(&detail);
+    eprint!("{detail}");
+    ok
 }
 
 fn lint_changed(
@@ -162,6 +180,51 @@ fn callgraph(
     steps.push_str(&outcome.chain);
     eprint!("{}{}", rendered.text, outcome.chain);
     passed
+}
+
+/// Mutation-tests the functions changed since `base`. Survivors don't fail the check: some
+/// are equivalent mutants. They go in the report, for the summary to account for. Tests that
+/// fail before any change do fail it.
+fn mutate_changed(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    base: &str,
+    steps: &mut String,
+) -> Result<bool, String> {
+    let changed = crate::git::changed(&project.root, base, &[".".to_owned()])?;
+    let paths: Vec<String> = changed.keys().cloned().collect();
+    let targets = crate::mutate::targets(project, build_root, &paths, Some(&changed));
+    if targets.iter().all(|target| target.mutants.is_empty()) {
+        steps.push_str("mutate: nothing changed to mutate\n");
+        return Ok(true);
+    }
+    if crate::languages::test_commands(crate::registry::Language::Zig, build_root).is_empty() {
+        let reason = "no build.zig or src/root.zig, so there are no tests to run";
+        append(steps, format_args!("mutate: skipped: {reason}\n"));
+        eprintln!("guardian: mutate skipped: {reason}");
+        return Ok(true);
+    }
+    let workers = crate::mutate::default_workers();
+    let tallies = match crate::mutate::run(
+        crate::registry::Language::Zig,
+        build_root,
+        &targets,
+        workers,
+    ) {
+        Ok(tallies) => tallies,
+        Err(reason) => {
+            append(steps, format_args!("mutate: fail: {reason}\n"));
+            eprintln!("guardian: mutate: {reason}");
+            return Ok(false);
+        }
+    };
+    let (summary, files) = crate::mutate::summarize(project, build_root, &tallies);
+    let rendered = report::render(registry, &files, Show::Suggestions, None);
+    steps.push_str(&summary);
+    steps.push_str(&rendered.text);
+    eprint!("{summary}{}", rendered.text);
+    Ok(true)
 }
 
 /// The last lines of a step's output.

@@ -262,7 +262,7 @@ Each behavior change gets the tests that apply:
 - **Durability:** after a crash, every acknowledged write survived.
 - **Data and structure:** writing a collection out writes every item, and a reload has every item.
 
-- `guardian check` runs `zig build test` in Debug and with `-Doptimize=ReleaseSafe`, so the test step must use `b.standardOptimizeOption`.
+- `guardian check` runs `zig build test`, and again with `-Doptimize=ReleaseSafe` when the build offers that option. A build that picks its own modes must test ReleaseSafe in its own test step.
 - Zig compiles only what is used: the root test calls `std.testing.refAllDecls(@This())`.
 - Allocation failure: `std.testing.checkAllAllocationFailures` with `std.testing.allocator`. Model tests seed from `std.testing.random_seed` (`--seed` replays). Fuzz tests use `std.testing.fuzz`. Inject failures with a test `std.Io` or a writer that fails after N bytes.
 
@@ -394,10 +394,12 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | `guardian lint [path...]` | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines |
 | `guardian check`          | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing  |
 | `guardian callgraph`      | Recursion across files, stack arrays and the deepest call chain              |
+| `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project; `--changed` keeps only changed functions |
+| `guardian fuzz [--runs n]` | The fuzz tests, for `n` inputs each (default 100,000) |
 | `guardian baseline`       | Records today's counts in `guardian-baseline.txt`                            |
 | `zig build test`          | The project's own tests: the fast loop while you work                        |
 
-The call graph comes from the compiler's LLVM IR for `zig test src/root.zig` (or `src/main.zig`). It needs no build changes, but it can't see modules that only `build.zig` provides; then `guardian check` says it skipped the call graph. `guardian check` writes `.guardian/check-report.txt`. Mutation testing makes it slow, so run it when the work is done. guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
+The call graph comes from the compiler's LLVM IR for `zig test src/root.zig` (or `src/main.zig`). It needs no build changes, but it can't see modules that only `build.zig` provides; then `guardian check` says it skipped the call graph. `guardian check` writes `.guardian/check-report.txt`. It mutation-tests only the functions you changed, in parallel; that takes seconds to a few minutes, so run it when the work is done. guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
 
 ## 9. Zig notes
 

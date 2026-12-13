@@ -297,3 +297,35 @@ fn check_finds_recursion_across_files() {
     );
     assert!(report.contains("stack depth is unbounded"), "{report}");
 }
+
+/// `mutate` reports a change no test notices: the tests check far from the boundary, so
+/// `x > 10` becoming `x >= 10` survives. Needs `zig` on the PATH.
+#[test]
+fn mutate_reports_untested_boundaries() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("mutate");
+    repo.write(
+        "src/root.zig",
+        "const std = @import(\"std\");\n\n\
+         pub fn clamp(x: u32) u32 {\n    if (x > 10) return 10;\n    return x;\n}\n\n\
+         test \"clamp\" {\n    try std.testing.expect(clamp(20) == 10);\n    try std.testing.expect(clamp(3) == 3);\n}\n",
+    );
+    let output = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.contains("mutate src/root.zig: 0 of 1 caught"),
+        "{report}"
+    );
+    assert!(
+        report.contains("src/root.zig:4:11: S15 (R5, R10) `>` -> `>=` survived"),
+        "{report}"
+    );
+    assert!(
+        !repo.file(".guardian/mutate").exists(),
+        "the copies are cleaned up"
+    );
+}
