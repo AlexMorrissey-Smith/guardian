@@ -40,7 +40,7 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 
 ## Rust: next
 
-What `/Volumes/Code/rust-guardrails` has, all pushed to GitHub on one branch (`master`):
+What rust-guardrails had (now `legacy/rust`):
 
 - **Per-file linter:** `tools/xtask/src/lint.rs` (1,118 lines, on `syn`), `errors.rs` (S16–S18) and `tidy.rs` (baseline, `--changed`, hooks), with 23 tests.
 - **Clippy** with the `all` and `pedantic` groups plus a list of restriction lints, set in `Cargo.toml`'s `[lints]` and `clippy.toml`.
@@ -66,7 +66,9 @@ What `/Volumes/Code/rust-guardrails` has, all pushed to GitHub on one branch (`m
 
 ### Phases
 
-1. **Bring in the history.** Merge rust-guardrails' history into guardian under `legacy/rust`, as zig-guardrails' was, so the port works from it and nothing is lost when it is retired.
+1. **Done.** Brought in the history. rust-guardrails' three commits are in guardian under `legacy/rust` (merge `2f455b3`). Its GitHub repository is deleted, and the local checkout is in the Trash.
+    - The legacy tools still build and pass their 35 tests from there.
+    - The legacy `tidy` lints outside code, which is how phase 4 compares against it: `cd legacy/rust && cargo xtask tidy <path>`. All of Rust's std takes 3.2 s.
 2. **Rules.**
     - `rules/rust.md`: rust-guardrails' AGENTS.md, tightened and split into what `core.md` already says and what Rust adds.
     - Registry: the `rust` column now names guardian's checks, plus `Language::Rust`, its setup prefixes (`new`, `init`, `with_capacity`, `create`, `setup`, `build`, `test`) and its commands.
