@@ -9,7 +9,7 @@ use crate::registry::{Language, Registry};
 
 /// Git pathspecs that cover every file a language here checks, for git commands that only
 /// need sources. `*` matches across directories in a pathspec.
-pub const PATHSPECS: [&str; 1] = ["*.zig"];
+pub const PATHSPECS: [&str; 3] = ["*.zig", "*.rs", "*.py"];
 
 /// The language of a file guardian checks, or None for every other file.
 pub fn detect(path: &str) -> Option<Language> {
@@ -27,13 +27,14 @@ pub fn detect(path: &str) -> Option<Language> {
     match extension {
         "zig" => Some(Language::Zig),
         "rs" => Some(Language::Rust),
+        "py" => Some(Language::Python),
         _ => None,
     }
 }
 
 /// Folders that hold build outputs, caches, fetched dependencies and version control:
 /// nothing in them is the project's own source.
-pub const GENERATED_DIRECTORIES: [&str; 7] = [
+pub const GENERATED_DIRECTORIES: [&str; 15] = [
     ".git",
     ".zig-cache",
     "zig-out",
@@ -41,10 +42,24 @@ pub const GENERATED_DIRECTORIES: [&str; 7] = [
     "target",
     "node_modules",
     ".guardian",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "site-packages",
+    ".tox",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
 ];
 
 /// The files that mark the root of a build.
-pub const BUILD_FILES: [&str; 2] = ["build.zig", "Cargo.toml"];
+pub const BUILD_FILES: [&str; 5] = [
+    "build.zig",
+    "Cargo.toml",
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+];
 
 /// The language a build root builds, from its build file.
 pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
@@ -52,6 +67,11 @@ pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
         Some(Language::Zig)
     } else if root.join("Cargo.toml").is_file() {
         Some(Language::Rust)
+    } else if ["pyproject.toml", "setup.py", "setup.cfg"]
+        .iter()
+        .any(|file| root.join(file).is_file())
+    {
+        Some(Language::Python)
     } else if zig::TEST_ROOTS
         .iter()
         .any(|entry| root.join(entry).is_file())
@@ -62,6 +82,9 @@ pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
         None
     }
 }
+
+/// The error for a step a language can't run yet; `capabilities` keeps callers from asking.
+const NO_STEP: &str = "guardian can't run this step for this language yet";
 
 /// Which whole-project steps guardian can run for a language yet. A step a language lacks
 /// is skipped, and the report says so.
@@ -108,6 +131,12 @@ pub fn capabilities(language: Language) -> Capabilities {
             mutation: true,
             fuzzing: true,
         },
+        // Python's call graph is phase 4, its mutation testing and fuzzing phase 5.
+        Language::Python => Capabilities {
+            call_graph: false,
+            mutation: false,
+            fuzzing: false,
+        },
     }
 }
 
@@ -121,6 +150,7 @@ pub fn emit_ir(
     match language {
         Language::Zig => zig::emit_ir(root, directory),
         Language::Rust => rust::emit_ir(root, directory),
+        Language::Python => Err(NO_STEP.to_owned()),
     }
 }
 
@@ -129,6 +159,7 @@ pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate:
     match language {
         Language::Zig => zig::mutants(text),
         Language::Rust => rust::mutants(path, text),
+        Language::Python => Vec::new(),
     }
 }
 
@@ -159,6 +190,7 @@ pub fn cache_directories(language: Language) -> &'static [&'static str] {
     match language {
         Language::Zig => &[".zig-cache"],
         Language::Rust => &["target"],
+        Language::Python => &[],
     }
 }
 
@@ -168,6 +200,7 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
     match language {
         Language::Zig => zig::test_commands(build_root),
         Language::Rust => vec![vec!["cargo".to_owned(), "test".to_owned()]],
+        Language::Python => Vec::new(),
     }
 }
 
@@ -177,6 +210,7 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
         Language::Zig => zig::is_compile_error(output),
         // rustc reports `error[E0308]: ...`, then Cargo says the crate didn't compile.
         Language::Rust => output.contains("error[E") || output.contains("error: could not compile"),
+        Language::Python => false,
     }
 }
 
@@ -204,6 +238,7 @@ pub fn fuzz_commands(
             .into_iter()
             .collect(),
         Language::Rust => rust::fuzz_commands(root, sources, runs),
+        Language::Python => Vec::new(),
     }
 }
 
@@ -221,10 +256,14 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
     let comments = match language {
         Language::Zig => zig::comments(text),
         Language::Rust => rust::comments(text),
+        // Python's checks, comments included, come in phase 2: until then, the shared
+        // line-length check only.
+        Language::Python => Vec::new(),
     };
     let mut findings = match language {
         Language::Zig => zig::check(registry, text, &comments),
         Language::Rust => rust::check(registry, path, text),
+        Language::Python => Vec::new(),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
@@ -297,6 +336,28 @@ mod tests {
         assert_eq!(detect(".zig-cache/o/ab/dependencies.zig"), None);
         assert_eq!(detect("vendor/zig-pkg/lib/a.zig"), None);
         assert_eq!(detect("src/cache/a.zig"), Some(Language::Zig));
+        assert_eq!(detect("src/lib.rs"), Some(Language::Rust));
+        assert_eq!(detect("src/demo/core.py"), Some(Language::Python));
+        assert_eq!(detect(".venv/lib/python3.15/site-packages/a.py"), None);
+        assert_eq!(detect("src/demo/__pycache__/core.py"), None);
+    }
+
+    /// git's pathspecs cover every language `detect` knows: a language missing from them
+    /// would be invisible to the check's fingerprint and to `--changed`.
+    #[test]
+    fn pathspecs_cover_every_language() {
+        for (path, language) in [
+            ("a.zig", Language::Zig),
+            ("a.rs", Language::Rust),
+            ("a.py", Language::Python),
+        ] {
+            assert_eq!(detect(path), Some(language));
+            let extension = path.rsplit_once('.').expect("an extension").1;
+            assert!(
+                PATHSPECS.contains(&format!("*.{extension}").as_str()),
+                "{path}"
+            );
+        }
     }
 
     /// Every ID a check reports is a registry entry for the language.

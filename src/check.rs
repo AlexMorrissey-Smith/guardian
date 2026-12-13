@@ -53,7 +53,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let tested = run_tests(language, &build_root, &mut steps);
     let compiler_clean = match language {
         Some(Language::Rust) => rust_lints(registry, &project, &build_root, &mut steps),
-        Some(Language::Zig) | None => true,
+        // Ruff and mypy come in Python's phase 3.
+        Some(Language::Zig | Language::Python) | None => true,
     };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
@@ -83,7 +84,11 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> bool {
     match language {
         None => {
-            steps.push_str("test: skipped: no build.zig or Cargo.toml\n");
+            steps.push_str("test: skipped: no build.zig, Cargo.toml or pyproject.toml\n");
+            true
+        }
+        Some(Language::Python) => {
+            steps.push_str("test: skipped: guardian doesn't run Python's tests yet\n");
             true
         }
         Some(Language::Zig) => run_zig_tests(root, steps),

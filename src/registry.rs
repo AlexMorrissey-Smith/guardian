@@ -31,6 +31,7 @@ pub struct Entry {
     /// How each language checks the entry. None: the entry doesn't apply to that language.
     pub zig: Option<String>,
     pub rust: Option<String>,
+    pub python: Option<String>,
     pub c: Option<String>,
 }
 
@@ -39,6 +40,7 @@ impl Entry {
         match language {
             Language::Zig => self.zig.as_deref(),
             Language::Rust => self.rust.as_deref(),
+            Language::Python => self.python.as_deref(),
         }
     }
 }
@@ -97,6 +99,11 @@ pub struct LintSettings {
 pub struct LanguageInfo {
     /// As written in prose: `Zig`.
     pub name: String,
+    /// What starts a line comment, and a file-wide one (where exceptions are written).
+    #[serde(default = "line_comment")]
+    pub comment: String,
+    #[serde(default = "file_comment")]
+    pub file_comment: String,
     /// Function-name prefixes that mark setup code, which may allocate (R3).
     pub setup_prefixes: Vec<String>,
     pub commands: Commands,
@@ -110,6 +117,15 @@ pub struct LanguageInfo {
 pub struct Languages {
     pub zig: LanguageInfo,
     pub rust: LanguageInfo,
+    pub python: LanguageInfo,
+}
+
+fn line_comment() -> String {
+    "//".to_owned()
+}
+
+fn file_comment() -> String {
+    "//!".to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -125,6 +141,7 @@ impl Registry {
         match language {
             Language::Zig => &self.languages.zig,
             Language::Rust => &self.languages.rust,
+            Language::Python => &self.languages.python,
         }
     }
 
@@ -134,20 +151,22 @@ impl Registry {
     }
 }
 
-/// The languages guardian has rules for. C follows Rust.
+/// The languages guardian has rules for. C follows Python.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Zig,
     Rust,
+    Python,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::Zig, Language::Rust];
+    pub const ALL: [Language; 3] = [Language::Zig, Language::Rust, Language::Python];
 
     pub fn from_name(name: &str) -> Option<Language> {
         match name {
             "zig" => Some(Language::Zig),
             "rust" => Some(Language::Rust),
+            "python" => Some(Language::Python),
             _ => None,
         }
     }
@@ -156,6 +175,7 @@ impl Language {
         match self {
             Language::Zig => "zig",
             Language::Rust => "rust",
+            Language::Python => "python",
         }
     }
 }
@@ -353,6 +373,7 @@ mod tests {
                 .collect(),
             zig: None,
             rust: None,
+            python: None,
             c: None,
         }
     }

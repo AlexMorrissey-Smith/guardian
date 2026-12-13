@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig and Rust: the rules, the analyser, every check from the old zig-guardrails and rust-guardrails (per-file, Clippy, call graph, mutation testing, fuzzing), `guardian init` and the hooks. C is next.
+**Status:** done for Zig and Rust: the rules, the analyser, every check from the old zig-guardrails and rust-guardrails (per-file, Clippy, call graph, mutation testing, fuzzing), `guardian init` and the hooks. Python is under way (rules done; checks next), then C.
 
 ## Layout
 
@@ -14,6 +14,7 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 | `rules/core.md`            | The rules for every language                                                        |
 | `rules/zig.md`             | What Zig adds: examples, Zig specifics, tools, version notes                        |
 | `rules/rust.md`            | What Rust adds                                                                      |
+| `rules/python.md`          | What Python adds, and the rules whose meaning changes in Python                     |
 | `docs/AGENTS.<lang>.md`    | The generated AGENTS.md for each language; a test fails if one is stale             |
 | `docs/power-of-ten-zig.md` | An explainer: how each of the ten rules maps to Zig                                 |
 | `src/`                     | guardian itself, in Rust                                                            |
@@ -26,18 +27,18 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 cargo install --path .
 ```
 
-| Command                                                     | What it does                                                                                                                                                                                                                |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian init <zig\|rust> [dir] [--no-check] [--no-git]`  | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept |
-| `guardian hooks [--install]`                   | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else |
-| `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                       |
-| `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                  |
+| Command                                                     | What it does                                                                                                                                                                                                                                                                          |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `guardian init <zig\|rust> [dir] [--no-check] [--no-git]`   | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                    |
+| `guardian hooks [--install]`                                | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                                    |
+| `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                 |
+| `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                            |
 | `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe (Rust: `dev` and `release-safe`, plus rustfmt and Clippy), every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
-| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                |
-| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref`                                                                                                                    |
-| `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                     |
-| `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                 |
-| `guardian agents <language>`                                | Prints the language's AGENTS.md                                                                                                                                                                                             |
+| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                                                                          |
+| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref`                                                                                                                                                                              |
+| `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                                               |
+| `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                                           |
+| `guardian agents <language>`                                | Prints the language's AGENTS.md                                                                                                                                                                                                                                                       |
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
 
@@ -109,13 +110,13 @@ cd fuzz
 cargo +nightly fuzz run zig_lint corpus/zig_lint seeds/zig_lint -- -max_total_time=300
 ```
 
-| Target     | What it feeds arbitrary text to                                                     |
-| ---------- | ----------------------------------------------------------------------------------- |
-| `zig_lint` | The whole Zig lint and mutant selection; findings and mutants must stay in the file |
-| `rust_lint` | The whole Rust lint: the comment lexer, `syn` and the ported checks |
-| `git_diff` | The `git diff -U0` parser; changed ranges must be 1-based and in order              |
-| `llvm_ir`  | The LLVM IR parser and the call-graph analysis                                      |
-| `baseline` | The `guardian-baseline.txt` parser                                                  |
+| Target      | What it feeds arbitrary text to                                                     |
+| ----------- | ----------------------------------------------------------------------------------- |
+| `zig_lint`  | The whole Zig lint and mutant selection; findings and mutants must stay in the file |
+| `rust_lint` | The whole Rust lint: the comment lexer, `syn` and the ported checks                 |
+| `git_diff`  | The `git diff -U0` parser; changed ranges must be 1-based and in order              |
+| `llvm_ir`   | The LLVM IR parser and the call-graph analysis                                      |
+| `baseline`  | The `guardian-baseline.txt` parser                                                  |
 
 `seeds/` holds real starting inputs, and is committed. `corpus/` grows as the fuzzer runs, and isn't.
 

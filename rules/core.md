@@ -41,11 +41,11 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 ## 3. Exceptions
 
 ```
-// R2 exception: the event loop runs until the process receives SIGTERM.
+{{comment}} R2 exception: the event loop runs until the process receives SIGTERM.
 ```
 
-- **Format:** `// <ID> exception: <reason>`, on the line or in the comment block directly above it; above the function for R3 and R4. The reason says why the code is still safe. "Needed for this to work" is not a reason.
-- **File-wide:** a `//!` comment at the top, only when the whole file is the exception: `//! R8 exception: this module is the serializer.`
+- **Format:** `{{comment}} <ID> exception: <reason>`, on the line or in the comment block directly above it; above the function for R3 and R4. The reason says why the code is still safe. "Needed for this to work" is not a reason.
+- **File-wide:** a `{{file_comment}}` comment at the top, only when the whole file is the exception: `{{file_comment}} R8 exception: this module is the serializer.`
 - **A proof is not an exception.** Code that assumes something can't happen (an `unreachable`, a discarded error) carries a comment of at least {{proof_words_min}} words saying what was checked, and where.
 - MUST NOT add exceptions to code you weren't asked to touch, or before trying to meet the rule. MUST list every new one in your summary.
 - A suggestion you judge wrong for this code needs no exception: leave it, and list it under "Suggestions left".

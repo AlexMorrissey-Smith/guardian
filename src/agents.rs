@@ -3,7 +3,9 @@
 //!
 //! Both files are split into sections at their `##` and `###` headings. The output follows
 //! `core.md`: each section's core text, then the language's section with the same key. A
-//! language section starting with `<!-- first -->` goes before the core text instead. A
+//! language section starting with `<!-- first -->` goes before the core text instead, and one
+//! starting with `<!-- replace -->` takes the core text's place, for a rule whose meaning
+//! changes in that language. A
 //! language section with no counterpart in `core.md` travels with the one above it. A rule
 //! section's heading is written from the registry, so a rule's title lives in one place.
 //!
@@ -15,7 +17,9 @@ use std::fmt;
 const CORE: &str = include_str!("../rules/core.md");
 const ZIG: &str = include_str!("../rules/zig.md");
 const RUST: &str = include_str!("../rules/rust.md");
+const PYTHON: &str = include_str!("../rules/python.md");
 const FIRST_MARKER: &str = "<!-- first -->";
+const REPLACE_MARKER: &str = "<!-- replace -->";
 /// More placeholders than this in one file means a runaway substitution.
 const PLACEHOLDERS_MAX: usize = 1_000;
 
@@ -70,6 +74,7 @@ fn language_text(language: Language) -> &'static str {
     match language {
         Language::Zig => ZIG,
         Language::Rust => RUST,
+        Language::Python => PYTHON,
     }
 }
 
@@ -137,6 +142,8 @@ fn value(registry: &Registry, key: &str, language: Language) -> Result<String, A
     let limits = &registry.limits;
     let text = match key {
         "name" => info.name.clone(),
+        "comment" => info.comment.clone(),
+        "file_comment" => info.file_comment.clone(),
         "check" => commands.check.clone(),
         "changed" => commands.changed.clone(),
         "advice" => commands.advice.clone(),
@@ -382,13 +389,24 @@ fn write_bodies(
         .zip(targets.iter().copied())
         .filter(|(_, target)| target.core_index == index)
         .collect();
-    let first = |candidate: &Section<'_>| candidate.body.trim_start().starts_with(FIRST_MARKER);
+    let marked =
+        |candidate: &Section<'_>, marker: &str| candidate.body.trim_start().starts_with(marker);
+    let first = |candidate: &Section<'_>| marked(candidate, FIRST_MARKER);
+    let replaces = |candidate: &Section<'_>| marked(candidate, REPLACE_MARKER);
     for (own_section, _) in mine.iter().filter(|(s, t)| !t.attached && first(s)) {
         let body = own_section.body.trim_start();
         push_part(output, &body[FIRST_MARKER.len()..]);
     }
-    push_part(output, section.body);
-    for (own_section, _) in mine.iter().filter(|(s, t)| !t.attached && !first(s)) {
+    let replacement = mine.iter().find(|(s, t)| !t.attached && replaces(s));
+    match replacement {
+        Some((own_section, _)) => {
+            let body = own_section.body.trim_start();
+            push_part(output, &body[REPLACE_MARKER.len()..]);
+        }
+        None => push_part(output, section.body),
+    }
+    let after = |candidate: &Section<'_>| !first(candidate) && !replaces(candidate);
+    for (own_section, _) in mine.iter().filter(|(s, t)| !t.attached && after(s)) {
         push_part(output, own_section.body);
     }
     for (own_section, _) in mine.iter().filter(|(_, t)| t.attached) {
@@ -509,6 +527,42 @@ mod tests {
 
     /// `docs/AGENTS.rust.md` is current. If this fails, regenerate it with
     /// `cargo run -- agents rust > docs/AGENTS.rust.md`.
+    /// Python's file replaces the core text of rules whose meaning changes, keeps the rest,
+    /// and writes exceptions with `#`.
+    #[test]
+    fn python_renders_with_replacements() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let text = render(&registry, Language::Python).expect("the Python AGENTS.md renders");
+        assert!(text.starts_with("# AGENTS.md: Python engineering rules (guardian)"));
+        assert!(!text.contains(REPLACE_MARKER));
+        assert!(!text.contains(FIRST_MARKER));
+        let r3 = &text[text.find("### R3:").expect("R3")..text.find("### R4:").expect("R4")];
+        assert!(r3.contains("bounded memory"), "{r3}");
+        let r3_body = r3.split_once('\n').expect("a heading line").1;
+        assert!(
+            !r3_body.contains("on the stack"),
+            "the core R3 text is replaced: {r3}"
+        );
+        let r1 = &text[text.find("### R1:").expect("R1")..text.find("### R2:").expect("R2")];
+        assert!(r1.contains("**Why:**"), "the core R1 text stays: {r1}");
+        assert!(text.contains("`# <ID> exception: <reason>`"));
+        assert!(
+            !text.contains("`// ") && !text.contains("`//!"),
+            "no C-style comments in Python's rules"
+        );
+    }
+
+    #[test]
+    fn generated_python_agents_is_current() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let committed = include_str!("../docs/AGENTS.python.md");
+        let current = render(&registry, Language::Python).expect("the Python AGENTS.md renders");
+        assert!(
+            committed == current,
+            "docs/AGENTS.python.md is stale: regenerate it"
+        );
+    }
+
     #[test]
     fn generated_rust_agents_is_current() {
         let registry = registry::load().expect("the shipped registry is valid");

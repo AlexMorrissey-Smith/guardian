@@ -171,7 +171,11 @@ Python is dynamic and garbage-collected, so some rules change meaning and a few 
 
 ### Phases
 
-1. **Rules.** `rules/python.md`, a `python` column on every registry entry, Python's limits and setup prefixes, and the generated `docs/AGENTS.python.md`. Plumbing: `Language::Python`, `.py` detection, the build roots, and every capability off until its phase.
+1. **Done.** Rules and plumbing.
+    - `rules/python.md` says what Python adds, and replaces the core text of R3, R9, R10, R16, R19, R22 and R24, whose meaning changes in Python. The generator gained a `<!-- replace -->` marker for that, and `{{comment}}` and `{{file_comment}}` placeholders, so the core's exception examples are written in each language's comments. The Zig and Rust documents come out byte for byte as before.
+    - The registry has a `python` column on the 39 entries that apply, and Python's language block (`#` comments, setup prefixes, commands). `docs/AGENTS.python.md` is 4,812 words; tests check that it renders, has no C-style comments, and stays current.
+    - Plumbing: `Language::Python`; `.py` detection, skipping `.venv`, `venv`, `__pycache__`, `site-packages`, `.tox` and the tool caches (`build` and `dist` are too common as source folder names to skip everywhere); `pyproject.toml`, `setup.py` and `setup.cfg` as build files. Every capability is off, and `check` says which steps it skipped. Until phase 2, a Python file gets only the shared line-length check.
+    - **Fixed on the way:** git's pathspecs listed only `*.zig`, so for Rust the check's fingerprint and `--changed` couldn't see `.rs` files: the Stop hook missed Rust edits. They now cover every language, and a test keeps them in step with `detect`.
 2. **Per-file checks** on tree-sitter-python: every rule and suggestion above that syntax can see, comment exceptions, the baseline and `--changed`. Fixtures for each check, CPython's `Lib/` for crashes and speed, and the fuzz targets.
 3. **Check-time tools:** Ruff (codes mapped to IDs, `noqa` reasons checked), `ruff format --check`, mypy `--strict`, and the tests under `python -X dev -W error` with pytest, or `unittest` when the project has no pytest. Tool discovery through `uv`, `.venv` and `PATH`.
 4. **Call graph** from the source: cross-module recursion (R1) and the deepest call chain.

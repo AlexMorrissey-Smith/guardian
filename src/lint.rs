@@ -280,7 +280,7 @@ fn summarize(rules: usize, suggestions: usize, files: usize) {
         (0, 0) => eprintln!("guardian: {files} file(s) clean."),
         (0, _) => eprintln!("guardian: no rule violations; {suggestions} suggestion(s)."),
         _ => eprintln!(
-            "guardian: {rules} rule violation(s). Fix them, or add `// <ID> exception: <why>`."
+            "guardian: {rules} rule violation(s). Fix them, or add an `<ID> exception: <why>` comment."
         ),
     }
 }

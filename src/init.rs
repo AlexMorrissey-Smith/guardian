@@ -49,6 +49,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let name = match language {
         Language::Zig => scaffold_zig(registry, directory)?,
         Language::Rust => scaffold_rust(registry, directory)?,
+        Language::Python => return Err("guardian has no Python template yet".to_owned()),
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -66,6 +67,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         let argv: &[&str] = match language {
             Language::Zig => &["zig", "build", "test"],
             Language::Rust => &["cargo", "test", "--quiet"],
+            Language::Python => &["python", "-m", "pytest", "-q"],
         };
         let shown = argv.join(" ");
         eprintln!("guardian: {shown}");
@@ -333,6 +335,7 @@ fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
     let formatter = match language {
         Language::Zig => "zig fmt",
         Language::Rust => "cargo fmt",
+        Language::Python => "ruff format",
     };
     eprintln!("guardian: git pre-commit hook on ({formatter} and the rules on each commit)");
     Ok(())
