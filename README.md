@@ -98,7 +98,7 @@ The hooks find the project from the edited file, so a session started in a paren
 `guardian agents <language>` prints that language's AGENTS.md: `core.md` merged with the language's file, with titles, limits, commands and tables filled from the registry. To change a rule, edit `rules/`, then regenerate:
 
 ```bash
-cargo run -q -- agents zig > docs/AGENTS.zig.md
+for language in zig rust python typescript; do cargo run -q -- agents $language > docs/AGENTS.$language.md; done
 ```
 
 ## Testing guardian

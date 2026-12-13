@@ -56,7 +56,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
             run_tests(language, &build_root, &mut steps),
             rust_lints(registry, &project, &build_root, &mut steps),
         ),
-        Some(Language::Zig) | None => (run_tests(language, &build_root, &mut steps), true),
+        // TypeScript's tests, tsc, ESLint and formatter come in its phase 3.
+        Some(Language::Zig | Language::TypeScript) | None => {
+            (run_tests(language, &build_root, &mut steps), true)
+        }
     };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
@@ -86,7 +89,13 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> bool {
     match language {
         None => {
-            steps.push_str("test: skipped: no build.zig, Cargo.toml or pyproject.toml\n");
+            steps.push_str(
+                "test: skipped: no build.zig, Cargo.toml, pyproject.toml or package.json\n",
+            );
+            true
+        }
+        Some(Language::TypeScript) => {
+            steps.push_str("test: skipped: guardian doesn't run TypeScript's tests yet\n");
             true
         }
         // Python's tests run with its other tools, in its environment.

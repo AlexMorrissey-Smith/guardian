@@ -85,7 +85,10 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
 
 ### Phases
 
-1. **Rules and plumbing:** `rules/typescript.md`, the registry's `typescript` column, `Language::TypeScript`, detection, build roots, and `docs/AGENTS.typescript.md`.
+1. **Rules and plumbing:** `rules/typescript.md`, the registry's `typescript` column, `Language::TypeScript`, detection, build roots, and `docs/AGENTS.typescript.md`. **Done.**
+    - Detection covers `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`. It skips `node_modules`, `dist`, `coverage`, framework caches and `*.min.*`.
+    - `package.json` marks a build root. An npm, Yarn or Bun `workspaces` field, or `pnpm-workspace.yaml`, makes the workspace the build root for the packages under it.
+    - Every whole-project step is off until its phase, and `lint` checks only line length until phase 2.
 2. **Per-file checks** on tree-sitter-typescript, with exceptions, fixtures, the corpus run and fuzz targets.
 3. **Check-time tools:** tsc, ESLint with typescript-eslint (or oxlint), the formatter and the tests, with tool discovery and the rule-to-ID maps.
 4. **Call graph** from the source, across modules.

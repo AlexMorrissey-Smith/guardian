@@ -32,6 +32,7 @@ pub struct Entry {
     pub zig: Option<String>,
     pub rust: Option<String>,
     pub python: Option<String>,
+    pub typescript: Option<String>,
     pub c: Option<String>,
 }
 
@@ -41,6 +42,7 @@ impl Entry {
             Language::Zig => self.zig.as_deref(),
             Language::Rust => self.rust.as_deref(),
             Language::Python => self.python.as_deref(),
+            Language::TypeScript => self.typescript.as_deref(),
         }
     }
 }
@@ -134,6 +136,7 @@ pub struct Languages {
     pub zig: LanguageInfo,
     pub rust: LanguageInfo,
     pub python: LanguageInfo,
+    pub typescript: LanguageInfo,
 }
 
 fn line_comment() -> String {
@@ -158,6 +161,7 @@ impl Registry {
             Language::Zig => &self.languages.zig,
             Language::Rust => &self.languages.rust,
             Language::Python => &self.languages.python,
+            Language::TypeScript => &self.languages.typescript,
         }
     }
 
@@ -167,22 +171,29 @@ impl Registry {
     }
 }
 
-/// The languages guardian has rules for. C follows Python.
+/// The languages guardian has rules for. TypeScript covers JavaScript too. C follows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Zig,
     Rust,
     Python,
+    TypeScript,
 }
 
 impl Language {
-    pub const ALL: [Language; 3] = [Language::Zig, Language::Rust, Language::Python];
+    pub const ALL: [Language; 4] = [
+        Language::Zig,
+        Language::Rust,
+        Language::Python,
+        Language::TypeScript,
+    ];
 
     pub fn from_name(name: &str) -> Option<Language> {
         match name {
             "zig" => Some(Language::Zig),
             "rust" => Some(Language::Rust),
             "python" => Some(Language::Python),
+            "typescript" | "ts" => Some(Language::TypeScript),
             _ => None,
         }
     }
@@ -192,6 +203,7 @@ impl Language {
             Language::Zig => "zig",
             Language::Rust => "rust",
             Language::Python => "python",
+            Language::TypeScript => "typescript",
         }
     }
 }
@@ -390,6 +402,7 @@ mod tests {
             zig: None,
             rust: None,
             python: None,
+            typescript: None,
             c: None,
         }
     }

@@ -18,6 +18,7 @@ const CORE: &str = include_str!("../rules/core.md");
 const ZIG: &str = include_str!("../rules/zig.md");
 const RUST: &str = include_str!("../rules/rust.md");
 const PYTHON: &str = include_str!("../rules/python.md");
+const TYPESCRIPT: &str = include_str!("../rules/typescript.md");
 const FIRST_MARKER: &str = "<!-- first -->";
 const REPLACE_MARKER: &str = "<!-- replace -->";
 /// More placeholders than this in one file means a runaway substitution.
@@ -75,6 +76,7 @@ fn language_text(language: Language) -> &'static str {
         Language::Zig => ZIG,
         Language::Rust => RUST,
         Language::Python => PYTHON,
+        Language::TypeScript => TYPESCRIPT,
     }
 }
 
@@ -568,6 +570,42 @@ mod tests {
         assert!(
             !text.contains("`// ") && !text.contains("`//!"),
             "no C-style comments in Python's rules"
+        );
+    }
+
+    /// TypeScript's file replaces the core text of rules whose meaning changes, keeps the
+    /// rest, and its examples are TypeScript.
+    #[test]
+    fn typescript_renders_with_replacements() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let text =
+            render(&registry, Language::TypeScript).expect("the TypeScript AGENTS.md renders");
+        assert!(text.starts_with("# AGENTS.md: TypeScript engineering rules (guardian)"));
+        assert!(!text.contains(REPLACE_MARKER));
+        assert!(!text.contains(FIRST_MARKER));
+        let r9 = &text[text.find("### R9:").expect("R9")..text.find("### R10:").expect("R10")];
+        assert!(r9.contains("dispatch the reader can follow"), "{r9}");
+        assert!(
+            !r9.contains("**Why:**"),
+            "the core R9 text is replaced: {r9}"
+        );
+        let r1 = &text[text.find("### R1:").expect("R1")..text.find("### R2:").expect("R2")];
+        assert!(r1.contains("**Why:**"), "the core R1 text stays: {r1}");
+        assert!(text.contains("`// <ID> exception: <reason>`"));
+        assert!(!text.contains("```python") && !text.contains("```rust"));
+    }
+
+    /// `docs/AGENTS.typescript.md` is current. If this fails, regenerate it with
+    /// `cargo run -- agents typescript > docs/AGENTS.typescript.md`.
+    #[test]
+    fn generated_typescript_agents_is_current() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let committed = include_str!("../docs/AGENTS.typescript.md");
+        let current =
+            render(&registry, Language::TypeScript).expect("the TypeScript AGENTS.md renders");
+        assert!(
+            committed == current,
+            "docs/AGENTS.typescript.md is stale: regenerate it"
         );
     }
 

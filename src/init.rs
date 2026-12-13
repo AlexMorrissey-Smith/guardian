@@ -62,6 +62,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         Language::Zig => scaffold_zig(registry, directory)?,
         Language::Rust => scaffold_rust(registry, directory)?,
         Language::Python => scaffold_python(registry, directory)?,
+        Language::TypeScript => return Err("guardian has no TypeScript template yet".to_owned()),
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -85,6 +86,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
                 python_tests = environment.test_command();
                 python_tests.iter().map(String::as_str).collect()
             }
+            Language::TypeScript => vec!["npm", "test"],
         };
         let shown = argv.join(" ");
         eprintln!("guardian: {shown}");
@@ -468,6 +470,7 @@ fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
         Language::Zig => "zig fmt",
         Language::Rust => "cargo fmt",
         Language::Python => "ruff format",
+        Language::TypeScript => "the formatter",
     };
     eprintln!("guardian: git pre-commit hook on ({formatter} and the rules on each commit)");
     Ok(())
