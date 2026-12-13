@@ -104,8 +104,60 @@ fn has_own_config(build_root: &Path) -> bool {
     build_root.join("clippy.toml").is_file() || build_root.join(".clippy.toml").is_file()
 }
 
+/// Lints that turn on a group of others. Cargo wants them at a lower priority, so a single
+/// lint's level overrides its group's.
+const GROUPS: [&str; 6] = [
+    "clippy::all",
+    "clippy::pedantic",
+    "clippy::nursery",
+    "clippy::restriction",
+    "clippy::cargo",
+    "rust_2018_idioms",
+];
+
+/// The `[lints]` table for a new project's Cargo.toml: the levels `check` passes as flags,
+/// so `cargo clippy` and editors report the same. Advice lints stay out: they are
+/// suggestions, which `check` reports without failing.
+pub fn cargo_lints(lints: &LintSettings) -> String {
+    let mut rust = String::new();
+    let mut clippy = String::new();
+    let levels = [
+        ("warn", &lints.warn),
+        ("deny", &lints.deny),
+        ("allow", &lints.allow),
+    ];
+    for (level, names) in levels {
+        for name in names {
+            let value = if GROUPS.contains(&name.as_str()) {
+                format!("{{ level = \"{level}\", priority = -1 }}")
+            } else {
+                format!("\"{level}\"")
+            };
+            let (table, key) = match name.strip_prefix("clippy::") {
+                Some(short) => (&mut clippy, short),
+                None => (&mut rust, name.as_str()),
+            };
+            table.push_str(key);
+            table.push_str(" = ");
+            table.push_str(&value);
+            table.push('\n');
+        }
+    }
+    format!(
+        "# The rules the compiler and Clippy check, from guardian's registry. `guardian check`\n\
+         # passes these same levels itself and fails on any warning. To waive one, use\n\
+         # `#[expect(clippy::name, reason = \"R7 exception: ...\")]`, never `#[allow]`.\n\
+         [lints.rust]\n{rust}\n[lints.clippy]\n{clippy}"
+    )
+}
+
+/// The `clippy.toml` `check` uses when the project has none.
+pub fn config_text(lints: &LintSettings) -> Result<String, String> {
+    toml::to_string(&lints.config).map_err(|error| format!("clippy.toml: {error}"))
+}
+
 fn write_config(directory: &Path, lints: &LintSettings) -> Result<(), String> {
-    let text = toml::to_string(&lints.config).map_err(|error| format!("clippy.toml: {error}"))?;
+    let text = config_text(lints)?;
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let path = directory.join("clippy.toml");

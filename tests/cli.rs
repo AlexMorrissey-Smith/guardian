@@ -462,3 +462,41 @@ fn check_finds_rust_recursion_across_modules() {
         "{report}"
     );
 }
+
+/// A project from `guardian init rust` passes its own check: the template is formatted, lint
+/// clean, Clippy clean with the lints it writes into Cargo.toml, and tests in both profiles.
+#[test]
+fn init_rust_passes_its_own_check() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("cargo isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("init-rust");
+    let init = repo.guardian(&["init", "rust", ".", "--no-check", "--no-git"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    for file in [
+        "Cargo.toml",
+        "clippy.toml",
+        "rustfmt.toml",
+        "src/main.rs",
+        "src/lib.rs",
+        "tests/no_alloc.rs",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".gitignore",
+        ".githooks/pre-commit",
+    ] {
+        assert!(repo.file(file).exists(), "{file}");
+    }
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(0), "{report}");
+    assert!(report.contains("test-release-safe: pass"), "{report}");
+    assert!(report.contains("clippy: pass"), "{report}");
+}

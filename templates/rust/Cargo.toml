@@ -1,0 +1,30 @@
+[package]
+name = "PROJECT_NAME"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# R3 at runtime; see the file. It has its own `main`, so nothing else runs while it counts.
+[[test]]
+name = "no_alloc"
+harness = false
+
+# R10: `guardian check` runs the tests in `dev` and in this profile. It is what ships:
+# optimized, but overflow checks and `debug_assert!` stay on, like Zig's ReleaseSafe.
+# A failed assertion aborts: no unwinding through half-updated state, no `catch_unwind`.
+# (Test binaries always unwind; Cargo ignores `panic` for them.)
+[profile.release-safe]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
+panic = "abort"
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+LINTS

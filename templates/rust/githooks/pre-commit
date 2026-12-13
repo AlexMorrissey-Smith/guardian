@@ -1,0 +1,12 @@
+#!/bin/sh
+# guardian's rules on what is about to be committed: formatting, then every rule on every line
+# changed since HEAD, and every new file. It runs whatever edited the code, so it also catches
+# edits the Claude Code hook can't see. Don't skip it with `git commit --no-verify`: fix what
+# it reports.
+set -e
+if ! command -v guardian >/dev/null 2>&1; then
+    echo "pre-commit: guardian isn't on PATH; install it with cargo install --path <guardian>" >&2
+    exit 1
+fi
+cargo fmt --check
+guardian lint --changed=HEAD

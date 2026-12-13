@@ -117,15 +117,13 @@ What rust-guardrails had (now `legacy/rust`):
     - **Fuzzing.** A `fn fuzz_*` test anywhere runs `cargo test --workspace --profile release-safe fuzz_` (`release` when there is no `release-safe`) with `FUZZ_RUNS`. Each `fuzz/fuzz_targets/<name>.rs` runs `cargo +nightly fuzz run <name> -- -runs=<n>`. The report has a line per run.
     - **The call graph** now reports a generic function once, not once per instance.
     - **Checked:** `guardian check` on a copy of the legacy example with one new untested function: 10.6 s in all. It mutates only that function (4 survivors), finds the 17 R1s in `xtask`, and runs 100,000 fuzz inputs. The Rust lint fuzz target and the seeded fuzz test now check mutants too (667,000 runs, no failures).
-8. **Integration.**
-    - `guardian init rust` writes:
-        - `Cargo.toml` with the lints and the `release-safe` profile
-        - `clippy.toml` and `rustfmt.toml`
-        - a starter `src/main.rs`
-        - `tests/no_alloc.rs`
-        - AGENTS.md, CLAUDE.md and a pre-commit hook running `cargo fmt --check` and `guardian lint --changed`
-    - Fish `init --rust` calls guardian, as `init --zig` does.
-    - The user-level hooks already pick up `.rs` files.
+8. **Done.** Integration.
+    - `guardian init rust` writes `Cargo.toml` (the `release-safe` profile, a `no_alloc` test without the harness, and a `[lints]` table generated from the registry), `clippy.toml` (also from the registry), `rustfmt.toml`, `src/main.rs` and `src/lib.rs`, `tests/no_alloc.rs`, AGENTS.md, CLAUDE.md, `.gitignore` and the pre-commit hook (`cargo fmt --check`, `guardian lint --changed`).
+        - The lints come from the registry rather than a copied file, so the template can't drift from what `check` passes as flags. Advice lints stay out of `Cargo.toml`.
+        - In an existing Cargo project it keeps `Cargo.toml` (and says when it has no `release-safe` profile) and any crate root.
+        - For both languages, an existing `.gitignore` now gains the template's missing lines (`.guardian/`, build output) instead of being left as it is.
+    - A new project passes its own `guardian check`: init in 1.6 s, check in 1.3 s. A test keeps it so.
+    - Fish `init --rust` calls `guardian init rust`, as `init --zig` does; the rust-guardrails version is kept as `__init_lang_rust.fish.before-guardian`.
 9. **Retire** `legacy/rust` and the rust-guardrails checkout. Its GitHub repository stays as it is unless you choose otherwise.
 
 ### Open questions, to settle as we reach them

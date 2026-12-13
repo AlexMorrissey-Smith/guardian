@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig: the rules, the analyser, every check from the old zig-guardrails (per-file, call graph, mutation testing, fuzzing), `guardian init` and the hooks. Rust and C are next.
+**Status:** done for Zig and Rust: the rules, the analyser, every check from the old zig-guardrails and rust-guardrails (per-file, Clippy, call graph, mutation testing, fuzzing), `guardian init` and the hooks. C is next.
 
 ## Layout
 
@@ -13,11 +13,12 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 | `rules/registry.toml`      | Every rule and suggestion: ID, title, fix hint, how each language checks it, limits |
 | `rules/core.md`            | The rules for every language                                                        |
 | `rules/zig.md`             | What Zig adds: examples, Zig specifics, tools, version notes                        |
-| `docs/AGENTS.zig.md`       | The generated AGENTS.md for Zig projects; a test fails if it's stale                |
+| `rules/rust.md`            | What Rust adds                                                                      |
+| `docs/AGENTS.<lang>.md`    | The generated AGENTS.md for each language; a test fails if one is stale             |
 | `docs/power-of-ten-zig.md` | An explainer: how each of the ten rules maps to Zig                                 |
 | `src/`                     | guardian itself, in Rust                                                            |
-| `templates/zig/`           | What `guardian init zig` writes: build.zig, src/main.zig, CLAUDE.md, the pre-commit hook |
-| `tests/fixtures/zig/`      | Zig sources with the findings each must give; keep them byte-exact, unformatted     |
+| `templates/<lang>/`        | What `guardian init <lang>` writes                                                  |
+| `tests/fixtures/<lang>/`   | Sources with the findings each must give; keep them byte-exact, unformatted         |
 
 ## Use
 
@@ -27,11 +28,11 @@ cargo install --path .
 
 | Command                                                     | What it does                                                                                                                                                                                                                |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian init zig [dir] [--no-check] [--no-git]`  | A new project, or guardian added to one: AGENTS.md, a drop-in build.zig, src/main.zig, CLAUDE.md and the pre-commit hook. Existing files are kept |
+| `guardian init <zig\|rust> [dir] [--no-check] [--no-git]`  | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept |
 | `guardian hooks [--install]`                   | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                       |
 | `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                  |
-| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
+| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe (Rust: `dev` and `release-safe`, plus rustfmt and Clippy), every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
 | `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                |
 | `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref`                                                                                                                    |
 | `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                     |
@@ -48,12 +49,18 @@ guardian init zig my-app
 
 This runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig`, a starter `src/main.zig`, CLAUDE.md, a `.gitignore` and a git pre-commit hook. The hook runs `zig fmt --check` and `guardian lint --changed` on every commit. `init --zig` in fish does the same through guardian.
 
+```bash
+guardian init rust my-app
+```
+
+This writes a `Cargo.toml` with the `release-safe` profile and the registry's lints (so `cargo clippy` and editors report what `guardian check` does), `clippy.toml`, `rustfmt.toml`, a starter `src/main.rs` and `src/lib.rs`, `tests/no_alloc.rs` (R3 at runtime), AGENTS.md, CLAUDE.md, a `.gitignore` and the pre-commit hook, which runs `cargo fmt --check` and `guardian lint --changed`. In an existing Cargo project it keeps `Cargo.toml` and the crate roots. `init --rust` in fish does the same through guardian.
+
 ### Opting a project in
 
 `guardian lint` and `guardian check` work in any directory. The hooks act only in projects that opt in, so they can be installed once for every session. A project opts in with either of these at its root:
 
 - a `guardian.toml`, or
-- an AGENTS.md from `guardian agents zig > AGENTS.md`.
+- an AGENTS.md from `guardian agents <language> > AGENTS.md`.
 
 ### Claude Code hooks
 
