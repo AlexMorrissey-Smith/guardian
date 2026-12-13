@@ -4,11 +4,14 @@
 //!   tidy [...]       Per-file rules; `--advice` adds suggestions, including Clippy's;
 //!                    `--changed[=ref]` checks only lines changed since `ref`.
 //!   mutate <file>    Mutation testing with cargo-mutants: finds behavior no test checks.
+//!   check [...]      Everything before done: test, changed lines, mutate, fuzz; writes a
+//!                    report to target/check-report.txt. `--stop` is the Claude Stop hook.
 //!
 //! R3 exception: a short-lived developer tool; it allocates freely and then exits.
 //! R5 exception: command plumbing; each step's result is checked and reported.
 
 mod changed;
+mod check;
 mod errors;
 mod lint;
 mod tidy;
@@ -64,8 +67,9 @@ fn main() -> ExitCode {
         Some("test") => run_test(),
         Some("tidy") => run_tidy(&arguments[1..]),
         Some("mutate") => run_mutate(&arguments[1..]),
+        Some("check") => check::run(&arguments[1..]),
         _ => Err(Failure::Usage(
-            "usage: cargo xtask test | tidy [--advice] | mutate <file>".into(),
+            "usage: cargo xtask test | tidy [--advice] | mutate <file> | check".into(),
         )),
     };
     match result {
@@ -77,14 +81,14 @@ fn main() -> ExitCode {
     }
 }
 
-fn cargo(arguments: &[&str]) -> Command {
+pub(crate) fn cargo(arguments: &[&str]) -> Command {
     let mut command = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     command.args(arguments);
     command
 }
 
 /// R10: every check, every time. Runs them all, then fails if any failed.
-fn run_test() -> Result<ExitCode, Failure> {
+pub(crate) fn run_test() -> Result<ExitCode, Failure> {
     let steps: [(&str, &[&str]); 4] = [
         ("fmt", &["fmt", "--all", "--check"]),
         (

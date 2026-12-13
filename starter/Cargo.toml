@@ -53,7 +53,7 @@ allow_attributes_without_reason = "warn"
 # R7: handle every error. `expect` stays allowed: its message is the proof that it can't fail.
 unwrap_used = "warn"
 let_underscore_must_use = "warn"
-unused_result_ok = "warn"      # `f().ok();` discards the error.
+unused_result_ok = "warn" # `f().ok();` discards the error.
 let_underscore_untyped = "warn"
 map_err_ignore = "warn"
 # R3: no large stack arrays (threshold in clippy.toml).

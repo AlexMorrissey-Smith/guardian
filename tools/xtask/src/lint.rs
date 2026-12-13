@@ -69,6 +69,9 @@ const ALLOCATING_TYPES: [&str; 11] = [
 ];
 const ALLOCATING_METHODS: [&str; 5] = ["to_string", "to_owned", "to_vec", "collect", "repeat"];
 const ALLOCATING_MACROS: [&str; 2] = ["vec", "format"];
+/// R7: a reason for `expect` or `unreachable!` needs at least this many words. "Can't happen"
+/// proves nothing; this is a floor, not a proof.
+const PROOF_WORDS_MIN: usize = 4;
 /// R6: a `static` holding one of these is a mutable global.
 const INTERIOR_MUTABLE_TYPES: [&str; 9] = [
     "Cell",
@@ -170,6 +173,18 @@ pub fn lint_file_source(source: &str, is_test_file: bool) -> Result<Linted, syn:
     findings.extend(line_findings(source));
     findings.extend(crate::errors::error_findings(&file));
     let lines: Vec<&str> = source.lines().collect();
+    for &line in &visitor.unproven_unreachable_lines {
+        if !has_proof_comment(&lines, line) {
+            let message = format!(
+                "`unreachable!` needs a proof: a message or comment of {PROOF_WORDS_MIN}+ words"
+            );
+            findings.push(Finding {
+                line,
+                check: Check::R7,
+                message,
+            });
+        }
+    }
     findings.retain(|finding| !is_waived(&lines, finding));
     findings.sort_by_key(|finding| (finding.line, finding.check));
     let function_lines = visitor
@@ -257,6 +272,9 @@ struct Visitor {
     module_path: Vec<String>,
     /// The types of the `impl` blocks around the current item, innermost last.
     impl_types: Vec<String>,
+    /// Lines of `unreachable!` calls outside tests whose message is too short to be a proof.
+    /// A comment on the line or above may still give the proof; `lint_file_source` checks.
+    unproven_unreachable_lines: Vec<u32>,
     /// Calls between functions, keyed by qualified name (see `Frame::key`), for R1.
     calls: BTreeMap<String, CallSite>,
     findings: Vec<Finding>,
@@ -309,6 +327,13 @@ impl Visitor {
         self.check_parameters(signature);
         if self.trait_impl_depth == 0 {
             self.check_name(line, &name);
+        }
+        let is_setup_name = ALLOCATING_FUNCTION_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        if is_setup_name && name.contains("_and_") && !is_test {
+            let message = format!("`{name}` is setup that also does other work; split the two");
+            self.report(line, Check::R3, message);
         }
         let key = self.qualify(owner, &name);
         self.calls.entry(key.clone()).or_default().line = line;
@@ -519,6 +544,97 @@ impl Visitor {
     }
 }
 
+fn is_proof(text: Option<String>) -> bool {
+    text.is_some_and(|text| text.split_whitespace().count() >= PROOF_WORDS_MIN)
+}
+
+/// The first argument of a macro call, when it is a string literal: `unreachable!("why")`.
+fn first_string_literal(mac: &syn::Macro) -> Option<String> {
+    let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
+    let arguments = parser.parse2(mac.tokens.clone()).ok()?;
+    if let Some(Expr::Lit(literal)) = arguments.first()
+        && let syn::Lit::Str(text) = &literal.lit
+    {
+        return Some(text.value());
+    }
+    None
+}
+
+/// Whether line `line` (1-based), or the comment block directly above it, has a comment of
+/// `PROOF_WORDS_MIN` words or more.
+fn has_proof_comment(lines: &[&str], line: u32) -> bool {
+    let index = usize::try_from(line).expect("u32 fits in usize on supported targets") - 1;
+    let comment_words = |text: &str| {
+        text.find("//")
+            .map_or(0, |start| text[start + 2..].split_whitespace().count())
+    };
+    if lines
+        .get(index)
+        .is_some_and(|text| comment_words(text) >= PROOF_WORDS_MIN)
+    {
+        return true;
+    }
+    let mut word_count = 0;
+    for text in lines.iter().take(index).rev() {
+        if !text.trim_start().starts_with("//") {
+            break;
+        }
+        word_count += comment_words(text);
+    }
+    word_count >= PROOF_WORDS_MIN
+}
+
+/// R5: why an assertion can't fail, or `None`. Catches the obvious cases only: `true`,
+/// both sides the same, `|| true`, and a length compared `>= 0`.
+fn tautology(name: &str, tokens: &proc_macro2::TokenStream) -> Option<&'static str> {
+    let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
+    let arguments = parser.parse2(tokens.clone()).ok()?;
+    let text = |expr: &Expr| expr.to_token_stream().to_string();
+    if name.ends_with("_eq") {
+        let (left, right) = (arguments.first()?, arguments.get(1)?);
+        return (text(left) == text(right)).then_some("both sides are the same expression");
+    }
+    let mut condition = arguments.first()?;
+    if let Expr::Paren(inner) = condition {
+        condition = &inner.expr;
+    }
+    if is_true_literal(condition) {
+        return Some("it is `true`");
+    }
+    let Expr::Binary(binary) = condition else {
+        return None;
+    };
+    let is_or = matches!(binary.op, syn::BinOp::Or(_));
+    let is_reflexive = matches!(
+        binary.op,
+        syn::BinOp::Eq(_) | syn::BinOp::Le(_) | syn::BinOp::Ge(_)
+    );
+    let is_at_least = matches!(binary.op, syn::BinOp::Ge(_));
+    if is_or && (is_true_literal(&binary.left) || is_true_literal(&binary.right)) {
+        return Some("`|| true` is always true");
+    }
+    if is_reflexive && text(&binary.left) == text(&binary.right) {
+        return Some("both sides are the same expression");
+    }
+    let is_length_at_least_zero = is_zero(&binary.right) && is_len_call(&binary.left);
+    (is_at_least && is_length_at_least_zero).then_some("a length is never negative")
+}
+
+fn is_true_literal(expr: &Expr) -> bool {
+    let Expr::Lit(literal) = expr else {
+        return false;
+    };
+    matches!(&literal.lit, syn::Lit::Bool(value) if value.value)
+}
+
+fn is_zero(expr: &Expr) -> bool {
+    matches!(expr, Expr::Lit(l) if matches!(&l.lit, syn::Lit::Int(i) if i.base10_digits() == "0"))
+}
+
+fn is_len_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::MethodCall(call) if call.method == "len")
+}
+
 fn check_compound_assertion(visitor: &mut Visitor, condition: Option<&Expr>) {
     let Some(mut condition) = condition else {
         return;
@@ -718,6 +834,16 @@ impl<'ast> Visit<'ast> for Visitor {
         if ALLOCATING_METHODS.contains(&method.as_str()) {
             self.check_allocation(line_of(node.method.span()), &format!(".{method}()"));
         }
+        if method == "expect"
+            && !self.in_test()
+            && let Some(Expr::Lit(literal)) = node.args.first()
+            && let syn::Lit::Str(text) = &literal.lit
+            && !is_proof(Some(text.value()))
+        {
+            let message =
+                format!("`.expect` message must prove it can't fail: {PROOF_WORDS_MIN}+ words");
+            self.report(line_of(node.method.span()), Check::R7, message);
+        }
         visit::visit_expr_method_call(self, node);
     }
 
@@ -725,10 +851,19 @@ impl<'ast> Visit<'ast> for Visitor {
         let name = node.path.segments.last().map(|last| last.ident.to_string());
         let name = name.unwrap_or_default();
         let line = line_of(node.path.span());
-        if ASSERT_MACROS.contains(&name.as_str())
-            && let Some(frame) = self.frames.last_mut()
-        {
-            frame.assertion_count += 1;
+        if ASSERT_MACROS.contains(&name.as_str()) {
+            if let Some(reason) = tautology(&name, &node.tokens) {
+                self.report(
+                    line,
+                    Check::R5,
+                    format!("assertion checks nothing: {reason}"),
+                );
+            } else if let Some(frame) = self.frames.last_mut() {
+                frame.assertion_count += 1;
+            }
+        }
+        if name == "unreachable" && !self.in_test() && !is_proof(first_string_literal(node)) {
+            self.unproven_unreachable_lines.push(line);
         }
         if ALLOCATING_MACROS.contains(&name.as_str()) {
             self.check_allocation(line, &format!("{name}!"));

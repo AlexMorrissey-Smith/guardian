@@ -4,18 +4,18 @@ Gerard Holzmann's [_Power of Ten_](https://spinroot.com/gerard/pdf/P10.pdf) (NAS
 
 For a full style built on these rules, see TigerBeetle's [TIGER_STYLE.md](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md). `AGENTS.md` turns this page into rules R1–R20.
 
-| #   | Rule                                             | In Rust                                                                       |
-| --- | ------------------------------------------------ | ----------------------------------------------------------------------------- |
-| 1   | Simple control flow, no recursion                | No `goto`. Ban recursion yourself, including types that contain themselves    |
-| 2   | Fixed upper bound on every loop                  | `for _ in 0..LIMIT`; watch for endless iterators and unbounded channels       |
-| 3   | No heap allocation after init                    | Allocation is hidden. Reserve in `new`; count allocations in a test           |
-| 4   | Functions fit on one page (about 60 lines)       | A lint script; Clippy's `too_many_lines` skips comments and blank lines       |
-| 5   | Two or more assertions per function              | `assert!` stays on in release; `const { assert!(...) }` costs nothing         |
-| 6   | Smallest possible scope                          | Immutable by default; ban `static mut` and interior-mutable statics           |
-| 7   | Check every return value and parameter           | `Result` is `#[must_use]`; ban `unwrap`, `let _ =` and `Err(_) => {}`         |
-| 8   | Limit the preprocessor                           | Macros, Cargo features and clever generics are the new preprocessor           |
-| 9   | One level of pointers, no function pointers      | The borrow checker prevents dangling; ban `unsafe`, `dyn` and `Rc<RefCell>`   |
-| 10  | Every warning on, zero warnings, static analysis | Clippy pedantic with `-D warnings`, tests in two profiles, Miri for `unsafe`  |
+| #   | Rule                                             | In Rust                                                                      |
+| --- | ------------------------------------------------ | ---------------------------------------------------------------------------- |
+| 1   | Simple control flow, no recursion                | No `goto`. Ban recursion yourself, including types that contain themselves   |
+| 2   | Fixed upper bound on every loop                  | `for _ in 0..LIMIT`; watch for endless iterators and unbounded channels      |
+| 3   | No heap allocation after init                    | Allocation is hidden. Reserve in `new`; count allocations in a test          |
+| 4   | Functions fit on one page (about 60 lines)       | A lint script; Clippy's `too_many_lines` skips comments and blank lines      |
+| 5   | Two or more assertions per function              | `assert!` stays on in release; `const { assert!(...) }` costs nothing        |
+| 6   | Smallest possible scope                          | Immutable by default; ban `static mut` and interior-mutable statics          |
+| 7   | Check every return value and parameter           | `Result` is `#[must_use]`; ban `unwrap`, `let _ =` and `Err(_) => {}`        |
+| 8   | Limit the preprocessor                           | Macros, Cargo features and clever generics are the new preprocessor          |
+| 9   | One level of pointers, no function pointers      | The borrow checker prevents dangling; ban `unsafe`, `dyn` and `Rc<RefCell>`  |
+| 10  | Every warning on, zero warnings, static analysis | Clippy pedantic with `-D warnings`, tests in two profiles, Miri for `unsafe` |
 
 ---
 
@@ -190,7 +190,7 @@ Also:
 
 - Run `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, and the tests in both `dev` and the profile you ship, in CI on every commit.
 - Run `unsafe` code under Miri (`cargo +nightly miri test`).
-- Fuzz the parsers and anything else that reads outside input, with `cargo-fuzz`.
+- Fuzz the parsers and anything else that reads outside input: with `cargo-fuzz`, or with no dependency, as seeded random `fuzz_*` tests that `cargo xtask check` runs 100,000 times each.
 - Use mutation testing (`cargo-mutants`) to find behavior no test checks.
 - Use a project lint script for what Clippy can't catch: recursion, function length, unbounded loops, and allocation after init. This repository's is `cargo xtask tidy`.
 

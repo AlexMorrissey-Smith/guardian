@@ -81,23 +81,38 @@ fn decoding_every_kind_byte_is_safe_and_round_trips() {
     }
 }
 
+/// The seed for randomized tests: `TEST_SEED` to replay a failing run, else a fixed one.
+fn test_seed() -> u64 {
+    let seed = std::env::var("TEST_SEED").ok();
+    seed.and_then(|text| text.parse().ok())
+        .unwrap_or(0x5EED_1234_ABCD_0001)
+}
+
+/// How many inputs each fuzz test tries: `FUZZ_RUNS`, which `cargo xtask check` sets to
+/// 100,000, else a few, so an ordinary test run stays fast.
+fn fuzz_runs() -> u32 {
+    let runs = std::env::var("FUZZ_RUNS").ok();
+    runs.and_then(|text| text.parse().ok()).unwrap_or(1_000)
+}
+
+/// xorshift64: enough randomness for tests, with no new dependency (R20).
+fn next_random(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
 /// Randomized against a model: random pushes and pops, compared with `VecDeque` after each
 /// step. Set `TEST_SEED` to replay a failing run; the failure message prints the seed.
 #[test]
 fn queue_matches_a_model_under_random_operations() {
-    let seed = std::env::var("TEST_SEED")
-        .ok()
-        .and_then(|text| text.parse().ok());
-    let seed: u64 = seed.unwrap_or(0x5EED_1234_ABCD_0001);
+    let seed = test_seed();
     let mut state = seed;
     let mut queue = Queue::new(8);
     let mut model: VecDeque<Event> = VecDeque::new();
     for step in 0..10_000_u32 {
-        // xorshift64: enough randomness for a model test, with no new dependency (R20).
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        if state.is_multiple_of(3) {
+        if next_random(&mut state).is_multiple_of(3) {
             assert_eq!(queue.pop(), model.pop_front(), "seed {seed}, step {step}");
         } else {
             let event = Event {
@@ -115,5 +130,37 @@ fn queue_matches_a_model_under_random_operations() {
             assert_eq!(queue.push(event), expected, "seed {seed}, step {step}");
         }
         assert_eq!(queue.len(), model.len(), "seed {seed}, step {step}");
+    }
+}
+
+/// Fuzz: random bytes of every length up to two events never panic `decode_event`, and
+/// whatever decodes encodes back to the same first `EVENT_SIZE` bytes. `cargo xtask check`
+/// runs it with `FUZZ_RUNS=100000` in release-safe; `TEST_SEED` replays a failing run.
+#[test]
+fn fuzz_decode_event() {
+    let seed = test_seed();
+    let mut state = seed;
+    for run in 0..fuzz_runs() {
+        let mut bytes = [0_u8; EVENT_SIZE * 2];
+        for byte in &mut bytes {
+            *byte = next_random(&mut state).to_le_bytes()[0];
+        }
+        let length_choices = u64::try_from(bytes.len() + 1).unwrap();
+        let length = usize::try_from(next_random(&mut state) % length_choices).unwrap();
+        let input = &bytes[..length];
+        if let Ok(event) = decode_event(input) {
+            assert_eq!(
+                encode_event(event),
+                input[..EVENT_SIZE],
+                "seed {seed}, run {run}"
+            );
+        } else {
+            let is_short = length < EVENT_SIZE;
+            let is_bad_kind = input.get(EVENT_SIZE - 1).is_some_and(|kind| *kind > 2);
+            assert!(
+                is_short || is_bad_kind,
+                "seed {seed}, run {run}: rejected {input:?}"
+            );
+        }
     }
 }

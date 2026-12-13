@@ -20,12 +20,12 @@ The compiler already enforces much of what Power of Ten asks of C: no null, no u
 | R2  | Every loop, iterator, queue and channel has a fixed bound  | `tidy`: `loop`, `while true`, endless ranges and iterators, unbounded channels       |
 | R3  | No allocation after initialization                         | `tidy`: allocating calls outside setup; `tests/no_alloc.rs` at runtime; Clippy       |
 | R4  | Functions are 60 lines or fewer                            | `tidy`                                                                               |
-| R5  | At least 2 assertions per function, on average             | `tidy`, per file                                                                     |
+| R5  | Every function checks its inputs or result; no filler      | `tidy`: density per file, assertions that can't fail                                 |
 | R6  | Smallest possible scope; no mutable globals                | `tidy`: `static mut`, interior-mutable statics, `thread_local!`; Clippy: shadowing   |
-| R7  | Handle every error; validate every parameter               | Clippy: `unwrap`, ignored results, `_ =>` over enums; `tidy`: `Err(..) => {}`, opaque public errors |
+| R7  | Handle every error; validate every parameter               | Clippy: `unwrap`, ignored results, `_ =>` over enums; `tidy`: `Err(..) => {}`, opaque public errors, proofs for `expect` and `unreachable!` |
 | R8  | Keep macros and generics simple; no reflection or features | `tidy`: `macro_rules!`, proc macros, `Any`/`TypeId`, `#[cfg(feature)]`               |
 | R9  | No `unsafe`; no trait objects, function pointers or graphs | rustc: `unsafe_code`; `tidy`: `dyn`, `fn` types, raw pointers, `&&T`, `Rc<RefCell>` |
-| R10 | Tests pass in `dev` and `release-safe`; every check clean  | `cargo xtask test`                                                                   |
+| R10 | Tests pass in `dev` and `release-safe`; every check clean  | `cargo xtask test`, `cargo xtask check`                                              |
 | R11 | Lines are 100 columns or fewer                             | rustfmt; `tidy` for what rustfmt can't wrap                                          |
 | R12 | Split compound assertions                                  | `tidy`                                                                               |
 | R13 | Simple, positive conditions                                | Review                                                                               |
@@ -56,16 +56,27 @@ The tools only find what they can see mechanically. Rules marked "Review" are ju
 6. Apply the rules to code you add or change. **Don't refactor untouched code** just to make it comply. If a function you're changing already breaks a rule:
     - fix it if the fix is small and local;
     - otherwise leave it and list it in your summary.
-7. **Read the hook's output after every edit.** In Claude Code, a hook runs `tidy` on each `.rs` file you edit. Rule violations come back as an error: fix them before moving on. Suggestions come back as a note: see [section 6](#6-suggestions). The hook doesn't run Clippy, which is too slow per edit; run `cargo clippy --all-targets` yourself as you go.
+7. **Read the hooks' output after every edit.** In Claude Code, a hook runs `tidy` on each `.rs` file you edit, and on the changed lines after each shell command. Rule violations come back as an error: fix them before moving on. Suggestions come back as a note: see [section 6](#6-suggestions). The hooks don't run Clippy, which is too slow per edit; run `cargo clippy --all-targets` yourself as you go.
+    - **The hooks load only when your session started in this project's directory.** If you created the project during your session (with `init --rust`, say), or your session started in a parent folder, no hook is running. Then run `cargo xtask tidy --changed` yourself after every edit, and `cargo xtask check` before you finish.
+    - **Every commit runs `.githooks/pre-commit`**: `cargo fmt --check` and `tidy`'s rules on every changed line. It runs however the code was edited. MUST NOT skip it with `git commit --no-verify`, or turn it off.
 
 ### Before you say you're done
 
-8. Run `cargo xtask test`. It runs `cargo fmt --check`, Clippy with `-D warnings`, the tests in `dev` and `release-safe`, and `tidy`. All of them MUST pass. If you can't run it, say so; never claim it passed.
-9. Run `cargo xtask tidy --changed`. It checks only the lines you changed (against `HEAD`, plus new untracked files), and the baseline doesn't apply, so new code meets every rule even in an old file. Then run `cargo xtask tidy --advice` and act on the suggestions for code you changed, where the fix is cheap. `just check` runs steps 8 and 9 in order.
-10. If you changed logic with branches or arithmetic, run `cargo xtask mutate <file>` and add tests for what survives (S15).
+8. Run `cargo xtask check`. It MUST pass. If you can't run it, say so; never claim it passed. It runs, in order:
+    - `cargo xtask test`: `cargo fmt --check`, Clippy with `-D warnings`, the tests in `dev` and `release-safe`, and `tidy`;
+    - `cargo xtask tidy --changed=<base>`: every rule on every line changed since the last passing check, with no baseline, so new code meets every rule even in an old file;
+    - cargo-mutants on **every** `src/` file changed since then, with no cap on the number of mutants;
+    - the fuzz tests (`#[test] fn fuzz_*`, see R10), when there are any.
+
+    It writes `target/check-report.txt`. It is slow, since cargo-mutants rebuilds and reruns the tests for each change, so run it when the work is done rather than after every edit. A Stop hook won't let you finish while the code differs from the last passing check. Mutation testing needs cargo-mutants (`cargo install --locked cargo-mutants`); if it isn't installed, the check fails and says so.
+9. Deal with every `MISSED` line in the report (S15): add a test or an assertion that fails on it, or name it in your summary as an equivalent mutant and say why it makes no difference. Then run `cargo xtask check` again.
+10. Run `cargo xtask tidy --advice` and act on the suggestions for code you changed, where the fix is cheap.
 11. Go through the [final checklist](#9-before-you-finish), then write your summary in the [required format](#summary-format).
 
-Never weaken a check to make it pass. That includes deleting an assertion, raising a limit, adding an exception, raising a count in `tidy-baseline.txt`, or editing `Cargo.toml`'s `[workspace.lints]`, `clippy.toml`, `rustfmt.toml` or anything in `tools/`. If a check seems wrong, stop and ask.
+Never weaken a check to make it pass. That includes deleting an assertion, raising a limit, adding an exception, raising a count in `tidy-baseline.txt`, skipping the pre-commit hook, or editing `Cargo.toml`'s profiles or `[workspace.lints]`, `clippy.toml`, `rustfmt.toml`, `.cargo/`, `.githooks/`, `.claude/settings.json` or anything in `tools/`.
+
+- **The executable's name:** Cargo names it after the package. When the task names the command (`kv`, `json`), add a `[[bin]]` entry with that `name` and `path = "src/main.rs"` to `Cargo.toml`. That is the one build change you may make.
+- **If a check seems wrong, stop and ask.** When there is no one to ask (you were told questions won't be answered), don't weaken the check. Write the code the check wants if you can. If you can't, record the conflict and what you chose in DECISIONS.md, or in your summary, and go on.
 
 ---
 
@@ -94,9 +105,10 @@ loop {
 
 For both forms:
 
-- `.expect("...")` doesn't take an exception. Its message MUST prove the value can't be missing, for example `.expect("new() reserved a slot for every event")`. "should not fail" is not a proof.
+- `.expect("...")` and `unreachable!` don't take an exception. Each needs a reason that proves the case can't happen: the `.expect` message, or for `unreachable!` its message or a comment on the line or directly above. For example `.expect("new() reserved a slot for every event")`. "should not fail" is not a proof. `tidy` wants at least four words outside tests; that is a floor, not a proof. Say what was checked, and where.
 - MUST NOT add exceptions to code you weren't asked to touch.
 - MUST NOT add an exception just because a tool complained. First try to meet the rule.
+- A **suggestion** you have looked at and judged wrong for this code needs no exception: leave it, and list it under "Suggestions left" in your summary. See [section 6](#6-suggestions).
 - MUST list every new exception in your summary.
 
 **Baseline.** In an older codebase, `tidy-baseline.txt` lists how many violations of each rule each file already has. `tidy` fails only when a count rises above it. MUST NOT add lines to it or raise its counts. When your fixes lower a count, regenerate it with `cargo xtask tidy --write-baseline` and say so in your summary. The baseline never covers lines you change: `--changed` ignores it. Clippy has no baseline: adopt it on an old codebase with `#[expect]` per item, or by turning on one lint group at a time.
@@ -164,6 +176,7 @@ panic!("more hops than nodes: the list has a cycle");
 Rust hides allocation: `Vec::push`, `format!`, `to_string()`, `collect()`, `Box::new` and closures stored in a `Box` all allocate. So this rule is checked three ways:
 
 - **`tidy`** flags allocating constructors (`Vec::with_capacity`, `String::from`, `Box::new`, ...), allocating methods (`to_string`, `to_owned`, `to_vec`, `collect`) and `vec!`/`format!` in any function whose name doesn't start with `new`, `init`, `with_capacity`, `create`, `setup`, `build` or `main`, outside test code.
+- **The name is a promise** that the function runs only during setup. Don't name a function `new*` or `setup*` just so it may allocate: `setup_and_run` breaks R3 in spirit, because the run allocates. Split the setup from the run instead. `tidy` reports a setup name with `_and_` in it.
 - **At runtime**, `tests/no_alloc.rs` installs a counting global allocator and fails if the hot path allocates after setup. Add each new hot path to it. This is what catches `push` past capacity, which `tidy` can't see.
 - **Clippy** fails on a stack array of 4 KiB or more (`large_stack_arrays`).
 
@@ -202,11 +215,14 @@ pub fn push(&mut self, event: Event) -> Result<(), QueueFull> {
 - **Keep state changes in the parent.** Helpers compute and return values; the parent applies them. Leaf functions should be pure: `&self`, not `&mut self`.
 - **Prefer simpler return types:** `()` over `bool`, `bool` over `u32`, `u32` over `Option<u32>`, and `Option<u32>` over `Result<u32, E>`. Each step up adds cases every caller must handle.
 
-### R5: At least two assertions per function, on average
+### R5: Every function checks its inputs or its result
 
 **Why:** assertions turn a hidden bug into an immediate crash at the place where things first went wrong.
 
-- **Assert arguments, return values and invariants.** A function must not work on data it hasn't checked.
+- **Each function over 5 lines asserts something that could be false:** about its arguments, its result, or the state it changes. A function must not work on data it hasn't checked.
+- `tidy` also requires at least 2 assertions per non-test function on average in each file. It reports an assertion that can't fail (`assert!(true)`, `assert!(x == x)`, `assert_eq!(a, a)`, `assert!(ok || true)`, `assert!(v.len() >= 0)`) as a violation, and doesn't count it. Clippy catches most of these too, but the hooks don't run Clippy.
+- **Filler breaks R5 even when `tidy` can't see it.** Examples: asserting what the type already guarantees (a `u32` `>= 0`, a `NonZeroU32` `!= 0`), checking a string literal, or re-checking a value you assigned on the line above. If the only assertions a function can have are filler, it is probably too small to need any; merge it into its caller.
+- **Test code is exempt** (see [Rust notes](#8-rust-notes)): tests check with `assert!` as they need, and don't count toward the density.
 - **Assert the positive space and the negative space:** what must be true, and what must never happen.
 - **Pair assertions.** Check an important property at two different points. For example, validate a record before writing it, and again after reading it back.
 - **Split compound assertions (R12):** write `assert!(a); assert!(b);`, not `assert!(a && b);`.
@@ -225,7 +241,7 @@ const _: () = {
 - **Prefer types that make the assertion unnecessary.** `NonZeroU32`, an enum instead of a `u8` code, or a newtype whose constructor validates. Then assert at the boundary where the type is built.
 - Assertions MUST NOT have side effects.
 - **Assertions catch programmer errors. Errors handle bad input.** Never `assert!` on data from files, the network, users, the environment or FFI. Validate it and return an `Err`.
-- `tidy` counts assertion macros per file and ignores tests and functions of 5 lines or fewer. Meet the rule with useful assertions, never with filler like `assert!(true)`.
+- `tidy` counts assertion macros per file and ignores tests and functions of 5 lines or fewer.
 
 ### R6: Declare data at the smallest possible scope
 
@@ -302,7 +318,10 @@ Every behavior change gets tests of these kinds, as they apply:
 - **Invalid input:** each error variant the code can return gets a test that triggers it.
 - **No allocation:** each hot path runs in `tests/no_alloc.rs` after setup (R3).
 - **Randomized against a model:** for data structures, run random operations from a seeded generator against a simple model (a `Vec` or `VecDeque`), and compare after each step. Print the seed on failure, and read it from `TEST_SEED` to replay.
-- **Fuzz:** parsers, decoders, and anything else that reads outside input SHOULD have a fuzz target. Adding `cargo-fuzz` is a new dependency: ask first (R20). Until then, test every value of small inputs exhaustively, as `decoding_every_kind_byte_is_safe_and_round_trips` does.
+- **Fuzz:** parsers, decoders, and anything else that reads outside input MUST have a fuzz test: a `#[test] fn fuzz_<name>()` that feeds the code random input from a seeded generator, as many times as the `FUZZ_RUNS` environment variable says (a few by default, so plain test runs stay fast). `cargo xtask check` runs every `fuzz_*` test with `FUZZ_RUNS=100000` in release-safe. `fuzz_decode_event` in `src/tests.rs` is an example. Mix random bytes with mutations of valid input, so the fuzzer gets past the first check. A fuzz test never replaces the limit tests. (`cargo-fuzz` would be a new dependency: ask first, R20.)
+- **Failure paths:** test each way an operation can fail by making it fail: inject the error (a writer that fails after N bytes, a read-only or missing directory, a file truncated under the code, a full disk image), and check what the code does next. Generic code over `impl Write` or `impl Read` makes the fault easy to inject without `dyn`. Setting a state field by hand (`store.state = State::Failed`) tests the field, not the path that sets it.
+- **Durability:** a test of crash recovery checks that every write the code acknowledged is still there afterwards, not only that it reopens. When you simulate a crash with a real process (`kill -9`), give the operation under test enough data to take measurable time, or the kill lands before or after it, never during.
+- **Pair data with structure:** when code writes a collection out (a log, a snapshot, a compaction), assert that it wrote as many items as it holds, and test that a reload has every item. A loop that skips one item is the bug that slips through.
 - **Code with an R9 exception** for `unsafe` MUST run under Miri: `cargo +nightly miri test`.
 
 ---
@@ -368,7 +387,7 @@ Every behavior change gets tests of these kinds, as they apply:
 ### R20: No new dependencies, no new TODOs
 
 - MUST NOT add a crate to any `Cargo.toml` without asking. That includes dev-dependencies.
-- MUST NOT leave `TODO`, `FIXME`, `XXX`, `todo!()`, `unimplemented!()`, `dbg!()` or stub code. Finish the work, or stop and report what's left.
+- MUST NOT leave `TODO`, `FIXME`, `XXX`, `todo!()`, `unimplemented!()`, `dbg!()` or stub code. Finish the work, or stop and report what's left. `tidy` checks the comment markers, as whole words.
 - Write scripts and tools in Rust, as `cargo xtask` commands, not shell, so they run the same on every platform.
 
 ---
@@ -393,7 +412,7 @@ Suggestions are advice, not rules. They point at code that is close to breaking 
 | S12 | R7       | (A Clippy rule here: `question_mark`)                                        |                          |
 | S13 | R20      | `println!` or `eprintln!` outside tests                                      | Clippy, with `--advice`  |
 | S14 | R7       | Indexing or slicing that can panic, `a[i]`                                   | Clippy, with `--advice`  |
-| S15 | R5, R10  | A code change that no test or assertion notices                              | `cargo xtask mutate`     |
+| S15 | R5, R10  | A code change that no test or assertion notices                              | `cargo xtask check`      |
 | S16 | R7       | An `Err(_) =>` arm: an error variant added later is handled there silently   | `tidy`                   |
 | S17 | R7       | A variant of an `*Error` enum that nothing in its file constructs            | `tidy`                   |
 | S18 | R7       | A `?` that can return after the function changed `self`                      | `tidy`                   |
@@ -402,8 +421,8 @@ How to treat them:
 
 - **In code you're changing**, act on a suggestion when the fix is cheap and makes the code clearer. Otherwise leave it.
 - **In code you aren't changing**, leave them alone.
-- A suggestion never blocks finishing. Don't add exception comments for suggestions, unless the pattern is deliberate and repeated across a file (for example, a command-line tool that prints: `//! S13 exception: ...`).
-- **S15 is the most valuable.** A surviving change means a behavior nothing checks. Add a test or an assertion that fails on it. Some survivors are "equivalent mutants": changes that really make no difference. Leave those, and say so in your summary.
+- A suggestion never blocks finishing. When you judge one wrong for this code, leave it and list it under "Suggestions left" with the reason. Don't add exception comments for suggestions, unless the pattern is deliberate and repeated across a file (for example, a command-line tool that prints: `//! S13 exception: ...`).
+- **S15 is the most valuable.** A missed mutant means a behavior nothing checks. Add a test or an assertion that fails on it. Some are "equivalent mutants": changes that really make no difference, like starting a ring buffer at index 1 instead of 0. Leave those, and name each one in your summary with the reason. A mutant that doesn't compile ("unviable") says nothing about the tests; the report shows those separately and leaves them out of the score.
 
 ---
 
@@ -417,18 +436,25 @@ How to treat them:
 | `cargo xtask tidy`                   | Per-file rules. Add `--advice` for the suggestions, including Clippy's               |
 | `cargo xtask tidy --write-baseline`  | Records current counts in `tidy-baseline.txt`, for adopting the rules in old code    |
 | `cargo xtask tidy --changed[=ref]`   | Only lines changed since `ref` (default `HEAD`) and untracked files; no baseline     |
-| `just check`                         | `cargo xtask test`, then `--changed`, then `--advice`: everything before handing back |
-| `cargo xtask mutate <file>`          | Mutation testing with `cargo-mutants` (install it with `cargo install cargo-mutants`) |
+| `cargo xtask mutate <file>`          | Mutation testing with cargo-mutants, in a copy of the project                         |
+| `just fuzz <runs>`                   | Runs the `fuzz_*` tests for that many inputs each, in release-safe                   |
+| `cargo xtask check`                  | Everything before done: test, changed lines, mutate, fuzz; writes a report           |
 | `cargo +nightly miri test`           | Checks `unsafe` code for undefined behavior. Required for R9 exceptions              |
 
-`.claude/settings.json` runs `cargo xtask tidy --hook` after each `Edit` or `Write`. It lints only the edited `.rs` file and applies the baseline. Rule violations go back to you as an error (exit status 2). Suggestions go back as a note added to your context.
+The hooks in `.claude/settings.json`:
+
+- After each `Edit` or `Write`, `tidy --hook` lints the edited `.rs` file and applies the baseline. Rule violations go back to you as an error (exit status 2); suggestions go back as a note added to your context.
+- After each shell command, it lints every line changed since `HEAD`, since a command can edit files too. It reports rule violations only, and only when the report changed since the last time.
+- When you stop, `check --stop` blocks you once if code under `src/` changed since the last passing `cargo xtask check`.
+
+The git hook in `.githooks/pre-commit` runs `cargo fmt --check` and `tidy --changed` on every commit.
 
 ---
 
 ## 8. Rust notes
 
 - **`tidy` reads one file at a time**, from syntax alone. It can't see types, calls across files, or calls through traits. Clippy sees types. Review covers the rest.
-- **Test code is code under `tests/`, in a `#[cfg(test)]` module, in a `#[test]` function, or in a file named `tests.rs` or `*_tests.rs`.** Test code may allocate and doesn't count toward assertion density.
+- **Test code is code under `tests/`, in a `#[cfg(test)]` module, in a `#[test]` function, or in a file named `tests.rs` or `*_tests.rs`.** Test code may allocate, may `expect` and `unreachable!` without a proof, and doesn't count toward assertion density. Fuzz tests are `#[test]` functions, so the same holds for them. A file named `*_tests.rs` MUST be a `#[cfg(test)]` module: `tidy` trusts the name.
 - **Edition 2024:** `let` chains (`if let Some(x) = a && x > 0`) are stable; use them instead of nesting.
 - **`cargo test --profile release-safe` ignores `panic = "abort"`:** the test harness needs to unwind. `#[should_panic]` tests still work.
 
@@ -437,10 +463,10 @@ How to treat them:
 ## 9. Before you finish
 
 ```bash
-cargo xtask test
+cargo xtask check
 ```
 
-Then run `cargo xtask tidy --changed` and `cargo xtask tidy --advice` (or `just check` for all three), and for changed logic `cargo xtask mutate <file>`.
+Then run `cargo xtask tidy --advice`.
 
 Then confirm each item for the code you changed:
 
@@ -451,12 +477,13 @@ Then confirm each item for the code you changed:
 - [ ] Every error is handled. No `.unwrap()` outside tests; every `.expect` states its proof.
 - [ ] No new `unsafe`, mutable globals, trait objects, function pointers, macros, features or reflection, unless each has an exception.
 - [ ] Indices, counts and sizes are named and converted explicitly, with `From`/`TryFrom`. Division shows its rounding.
-- [ ] New behavior has tests: valid input, invalid input, and each limit.
-- [ ] Suggestions in changed code are fixed or deliberately left. Surviving mutants are covered by tests, or named as equivalent.
-- [ ] `cargo xtask tidy --changed` passes: every changed line meets every rule.
+- [ ] New behavior has tests: valid input, invalid input, and each limit. Code that reads outside input has a `fuzz_*` test.
+- [ ] Failure paths are tested by making them fail, not by setting state by hand. Crash tests check that acknowledged writes survive.
+- [ ] Suggestions in changed code are fixed or deliberately left.
+- [ ] `cargo xtask check` passes, and you ran it yourself after your last change. Every missed mutant in its report is covered by a test, or named as equivalent with a reason.
 - [ ] `tidy-baseline.txt` has no new lines or raised counts.
 - [ ] No new dependencies, TODOs or stubs.
-- [ ] `cargo xtask test` passes, and you ran it yourself.
+- [ ] You never skipped the pre-commit hook.
 
 ### Summary format
 
@@ -464,7 +491,8 @@ End your work with:
 
 ```markdown
 **Changed:** <what and why, one line per file or area>
-**Verified:** <commands you ran and their result, e.g. "cargo xtask test: pass">
+**Verified:** <commands you ran and their result, e.g. "cargo xtask check: pass">
+**Check report:** <from target/check-report.txt: the result; each file's mutation score; each missed mutant and what you did about it; the fuzz runs>
 **Exceptions added:** <ID, file:line, reason>, or "none"
 **Suggestions left:** <ID, file:line, why>, or "none"
 **Existing rule breaks left alone:** <RULE, file:line>, or "none"

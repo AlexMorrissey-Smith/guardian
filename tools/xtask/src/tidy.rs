@@ -4,7 +4,11 @@
 //!   tidy [--advice] [path...]     Lint; exit 1 on rule violations. Default paths: src tests tools.
 //!   tidy --write-baseline [path...]  Record current counts in tidy-baseline.txt.
 //!   tidy --changed[=ref] [path...]  Only lines changed since `ref` (default HEAD); no baseline.
-//!   tidy --hook                   Claude Code `PostToolUse` hook; reads JSON on stdin.
+//!   tidy --hook                   Claude Code `PostToolUse` hook; reads JSON on stdin. After an
+//!                                 edit it lints that file; after a shell command, the lines
+//!                                 changed since HEAD.
+//!
+//! `--advice` leaves out suggestions for files under `tools/` unless they are named.
 //!
 //! When tidy-baseline.txt exists, a file fails only when a rule's count rises above it.
 //!
@@ -26,6 +30,8 @@ const DIRECTORIES_SKIPPED: [&str; 3] = ["target", ".git", "mutants.out"];
 /// Bounds the directory walk (R2): more files than any project here will have.
 const FILES_MAX: usize = 100_000;
 const HOOK_INPUT_BYTES_MAX: u64 = 4 * 1024 * 1024;
+/// The last report of the hook that runs after shell commands, so it doesn't repeat itself.
+const BASH_HOOK_STATE_PATH: &str = "target/tidy-bash-hook.txt";
 
 /// Allowed violation counts, keyed by (rule, path).
 type Baseline = BTreeMap<(String, String), u32>;
@@ -67,21 +73,14 @@ pub fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
         [] => DEFAULT_PATHS.to_vec(),
         paths => paths.iter().map(String::as_str).collect(),
     };
-    let mut files = lint_paths(&roots)?;
     if is_write_baseline {
-        return write_baseline(&files);
+        return write_baseline(&lint_paths(&roots)?);
     }
     // New code meets every rule, even in an old file, so `--changed` ignores the baseline.
-    let baseline = if let Some(base) = changed_base {
-        let changes = changed::read_changes(base)?;
-        for file in &mut files {
-            let findings = std::mem::take(&mut file.findings);
-            let changed_file = changes.get(&file.path);
-            file.findings = changed::keep_changed(findings, &file.function_lines, changed_file);
-        }
-        Baseline::new()
+    let (files, baseline) = if let Some(base) = changed_base {
+        (lint_changed(base, &roots)?, Baseline::new())
     } else {
-        read_baseline()?
+        (lint_paths(&roots)?, read_baseline()?)
     };
     let mut output = String::new();
     let mut totals = Totals::default();
@@ -89,7 +88,7 @@ pub fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
         let file_totals = render_file(&mut output, file, &baseline, Show::Rules);
         totals.shown += file_totals.shown;
         totals.improved += file_totals.improved;
-        if is_advice {
+        if is_advice && shows_suggestions(&file.path, &roots) {
             render_file(&mut output, file, &baseline, Show::Suggestions);
         }
     }
@@ -105,6 +104,24 @@ pub fn run(arguments: &[String]) -> Result<ExitCode, Failure> {
         return Ok(ExitCode::FAILURE);
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The template's own tools: their suggestions are noise in a project's advice, so they show
+/// only when a file under `tools/` is named on the command line.
+fn shows_suggestions(path: &str, named: &[&str]) -> bool {
+    !path.starts_with("tools/") || named.contains(&path)
+}
+
+/// The files under `roots`, keeping only findings on lines changed since `base`.
+fn lint_changed(base: &str, roots: &[&str]) -> Result<Vec<FileFindings>, Failure> {
+    let changes = changed::read_changes(base)?;
+    let mut files = lint_paths(roots)?;
+    for file in &mut files {
+        let findings = std::mem::take(&mut file.findings);
+        let changed_file = changes.get(&file.path);
+        file.findings = changed::keep_changed(findings, &file.function_lines, changed_file);
+    }
+    Ok(files)
 }
 
 fn lint_paths(roots: &[&str]) -> Result<Vec<FileFindings>, Failure> {
@@ -262,7 +279,8 @@ fn render_file(
                 check,
                 message,
             } = finding;
-            writeln!(output, "{}:{line}: {check:?}: {message}", file.path).expect("String write");
+            writeln!(output, "{}:{line}: {check:?}: {message}", file.path)
+                .expect("writing to a String never fails");
             totals.shown += 1;
         }
     }
@@ -277,8 +295,11 @@ fn run_hook() -> Result<ExitCode, Failure> {
         .take(HOOK_INPUT_BYTES_MAX)
         .read_to_string(&mut input)?;
     let Ok(event) = serde_json::from_str::<serde_json::Value>(&input) else {
-        return Ok(ExitCode::SUCCESS); // Not a file-tool event; nothing to lint.
+        return Ok(ExitCode::SUCCESS); // Not a tool event; nothing to lint.
     };
+    if event["tool_name"].as_str() == Some("Bash") {
+        return Ok(run_bash_hook());
+    }
     let Some(file_path) = event["tool_input"]["file_path"].as_str() else {
         return Ok(ExitCode::SUCCESS);
     };
@@ -310,4 +331,41 @@ fn run_hook() -> Result<ExitCode, Failure> {
     }});
     writeln!(std::io::stdout(), "{output}")?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// After a shell command, which may have edited files any way it liked: the rules on every line
+/// changed since `HEAD`. It reports only when the report differs from the last one, so an
+/// unrelated command doesn't repeat it; the Stop hook and the pre-commit hook still enforce it.
+fn run_bash_hook() -> ExitCode {
+    let roots: Vec<&str> = DEFAULT_PATHS
+        .iter()
+        .copied()
+        .filter(|root| Path::new(root).exists())
+        .collect();
+    // Outside a git repository there is nothing to compare against.
+    let Ok(files) = lint_changed("HEAD", &roots) else {
+        return ExitCode::SUCCESS;
+    };
+    let mut report = String::new();
+    for file in &files {
+        render_file(&mut report, file, &Baseline::new(), Show::Rules);
+    }
+    let previous = std::fs::read_to_string(BASH_HOOK_STATE_PATH).unwrap_or_default();
+    if previous == report {
+        return ExitCode::SUCCESS;
+    }
+    let saved = Path::new(BASH_HOOK_STATE_PATH)
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(BASH_HOOK_STATE_PATH, &report));
+    if let Err(error) = saved {
+        // Without the state the hook still works; it just repeats itself.
+        eprintln!("tidy: could not save {BASH_HOOK_STATE_PATH} ({error})");
+    }
+    if report.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    eprint!("{report}");
+    eprintln!("tidy: a command changed code that breaks these rules (AGENTS.md); fix them first.");
+    ExitCode::from(2)
 }

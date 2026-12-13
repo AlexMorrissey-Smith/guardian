@@ -46,16 +46,28 @@ changed base="HEAD":
 baseline:
     cargo xtask tidy --write-baseline
 
-# Mutation testing: which changes to a file do the tests miss? Needs cargo-mutants.
+# Mutation testing (cargo-mutants, in a copy of the project): which changes do the tests miss?
 mutate file="src/lib.rs":
     cargo xtask mutate {{ file }}
+
+# Run the fuzz tests (`#[test] fn fuzz_*`) for this many inputs each, in release-safe.
+fuzz runs="100000":
+    FUZZ_RUNS={{ runs }} cargo test --workspace --profile release-safe fuzz_
 
 # Check `unsafe` code for undefined behavior. Needs nightly with Miri.
 miri:
     cargo +nightly miri test
 
-# What to run before handing work back: every check, the changed lines, then the suggestions.
-check: test changed advice
+# Everything before done: tests, changed lines, mutate, fuzz. Slow. Writes target/check-report.txt.
+check *args:
+    cargo xtask check {{ args }}
+
+# The suggestions for the code you changed: act on the cheap ones.
+review: advice
+
+# Turn on the git pre-commit hook in .githooks/: fmt and the rules on every commit.
+hooks:
+    git config core.hooksPath .githooks
 
 # Delete build outputs.
 clean:

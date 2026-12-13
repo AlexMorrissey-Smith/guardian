@@ -255,3 +255,75 @@ fn exceptions_waive_on_the_line_above_or_file_wide() {
         Check::R2
     ));
 }
+
+#[test]
+fn r5_assertions_that_cannot_fail_are_reported_and_not_counted() {
+    for filler in [
+        "assert!(true)",
+        "assert!(x == x)",
+        "assert!((a.len() >= 0))",
+        "assert!(ready || true)",
+        "assert_eq!(count, count)",
+        "debug_assert!(n <= n)",
+    ] {
+        assert!(
+            fires(&format!("fn f() {{ {filler}; }}"), Check::R5),
+            "{filler}"
+        );
+    }
+    assert!(!fires("fn f(x: u8) { assert!(x > 0); }", Check::R5));
+    assert!(!fires(
+        "fn f(a: &[u8]) { assert!(a.len() >= 1); }",
+        Check::R5
+    ));
+    // Six lines, two assertions, but one is filler: below the density floor.
+    let padded =
+        "fn f(x: u8) {\n    assert!(x > 0);\n    assert!(true);\n    g(x);\n    g(x);\n}\n";
+    let findings = lint_source(padded, false).unwrap();
+    let r5_count = findings
+        .iter()
+        .filter(|finding| finding.check == Check::R5)
+        .count();
+    assert_eq!(
+        r5_count, 2,
+        "the filler, and the density it no longer meets"
+    );
+}
+
+#[test]
+fn r7_expect_and_unreachable_need_a_proof() {
+    assert!(fires("fn f() { g().expect(\"failed\"); }", Check::R7));
+    assert!(!fires(
+        "fn f() { g().expect(\"new reserved a slot for every event\"); }",
+        Check::R7
+    ));
+    assert!(fires("fn f() { unreachable!(); }", Check::R7));
+    assert!(fires(
+        "fn f() { unreachable!(\"can't happen\"); }",
+        Check::R7
+    ));
+    assert!(!fires(
+        "fn f() { unreachable!(\"the match above covers every kind\"); }",
+        Check::R7
+    ));
+    let commented =
+        "fn f() {\n    // The loop above returns for every byte value.\n    unreachable!()\n}";
+    assert!(!fires(commented, Check::R7));
+    assert!(!fires(
+        "fn f() { unreachable!() } // parse rejected every other case",
+        Check::R7
+    ));
+    // Tests may expect and unwrap freely.
+    assert!(!fires(
+        "#[test]\nfn t() { g().expect(\"x\"); unreachable!(); }",
+        Check::R7
+    ));
+}
+
+#[test]
+fn r3_setup_names_that_also_run() {
+    assert!(fires("fn setup_and_run() {}", Check::R3));
+    assert!(fires("fn new_and_fill() {}", Check::R3));
+    assert!(!fires("fn new_with_capacity() {}", Check::R3));
+    assert!(!fires("fn run_and_report() {}", Check::R3));
+}
