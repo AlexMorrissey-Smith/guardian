@@ -108,26 +108,25 @@ pub fn capabilities(language: Language) -> Capabilities {
             mutation: true,
             fuzzing: true,
         },
-        // Rust's call graph is phase 6; mutation testing and fuzzing are phase 7.
+        // Rust's mutation testing and fuzzing are phase 7.
         Language::Rust => Capabilities {
-            call_graph: false,
+            call_graph: true,
             mutation: false,
             fuzzing: false,
         },
     }
 }
 
-/// Builds the LLVM IR of the project's test build at `output`, for the call graph.
+/// Builds the LLVM IR of the project's test build into `directory`, for the call graph, and
+/// returns the `.ll` files: one per root file or crate.
 pub fn emit_ir(
     language: Language,
     root: &std::path::Path,
-    output: &std::path::Path,
-) -> Result<(), String> {
+    directory: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
     match language {
-        Language::Zig => zig::emit_ir(root, output),
-        Language::Rust => {
-            unreachable!("callers check capabilities() first, and Rust has none of these yet")
-        }
+        Language::Zig => zig::emit_ir(root, directory),
+        Language::Rust => rust::emit_ir(root, directory),
     }
 }
 

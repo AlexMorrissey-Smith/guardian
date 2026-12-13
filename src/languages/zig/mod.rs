@@ -21,10 +21,11 @@ pub const TEST_ROOTS: [&str; 2] = ["src/root.zig", "src/main.zig"];
 /// The last lines of the compiler's output shown when the IR can't be built.
 const ERROR_LINES_SHOWN_MAX: usize = 20;
 
-/// Builds the LLVM IR of the project's debug test build, at `output`. `zig test` on the
+/// Builds the LLVM IR of the project's debug test build, as `zig.ll` in `directory`. `zig test` on the
 /// root file needs no change to the project's build, but it can't see modules that only
 /// `build.zig` provides; a project that imports those can't have its call graph checked.
-pub fn emit_ir(root: &Path, output: &Path) -> Result<(), String> {
+pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let output = directory.join("zig.ll");
     let entry = TEST_ROOTS
         .into_iter()
         .find(|entry| root.join(entry).is_file())
@@ -36,7 +37,7 @@ pub fn emit_ir(root: &Path, output: &Path) -> Result<(), String> {
         .output()
         .map_err(|error| format!("zig: {error}"))?;
     if result.status.success() {
-        return Ok(());
+        return Ok(vec![output]);
     }
     let stderr = String::from_utf8_lossy(&result.stderr);
     let lines: Vec<&str> = stderr.lines().collect();

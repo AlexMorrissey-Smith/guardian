@@ -99,7 +99,16 @@ What rust-guardrails had (now `legacy/rust`):
     - **`#[expect]` reasons:** an `#[expect]` whose reason doesn't start `<ID> exception:` is R10. This is a `syn` check, so the edit hook catches it at once. `#[allow]` is Clippy's `allow_attributes`, also R10.
     - **Checked:** guardian finds no rule violations on the legacy example, which passes its own `-D warnings`. On a scratch crate, `unwrap` is R7, `as` is R16, `#[allow]` is R10, division is S5 and `println!` is S13.
     - **Formatting:** `cargo fmt --check` follows the machine's own rustfmt settings when the project has none, as `cargo fmt` does. A failing step's report now keeps stdout, where rustfmt writes its diff.
-6. **Call graph** from rustc's LLVM IR: build the IR, demangle names, and recognize test code by `::tests::` paths and `#[test]` functions.
+6. **Done.** The call graph from rustc's LLVM IR.
+    - **One module per package.** `cargo metadata` lists the packages, then `cargo rustc -p <package> --lib -- --emit=llvm-ir=…` writes each one's IR (the first binary for a package without a library).
+        - It uses the library build because a test build is an executable, and generates code only for what its tests reach. A crate with no tests showed no functions at all.
+        - Cargo skips a crate it thinks is up to date and then writes no IR, so a missing file triggers `cargo clean -p` and a rebuild.
+    - **Modules merge.** The analysis reads several modules now: each resolves locations against its own metadata (which numbers from `!0` in every module), then calls join across modules by symbol name. Zig emits one module.
+    - **Names:** demangled with `rustc-demangle` (v0 and legacy schemes), and shortened in messages (`<T as Trait>::f` becomes `T::f`, generic arguments dropped). A cycle shows its size and four names. Test code is recognized by `::tests::` paths.
+    - **Checked:** a crate with recursion across modules and an 8 KiB array gives the two R1s and the R3, with readable names.
+        - **On the legacy workspace** it finds what the legacy tools couldn't: 19 R1s in `xtask/src/errors.rs`, which recurses through `syn`'s `Visit` trait and has no exception.
+        - `lint.rs`, which recurses the same way, carries a file-wide `R1 exception`, and is correctly waived.
+    - **Speed:** 4.5 s on the legacy workspace when it rebuilds, 0.2 s when the build is current.
 7. **Mutation testing and fuzzing.**
     - The Rust mutants.
     - Per-worker target directories.

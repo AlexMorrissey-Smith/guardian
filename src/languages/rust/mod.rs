@@ -4,8 +4,10 @@
 mod checks;
 pub mod clippy;
 mod errors;
+mod ir;
 mod lexer;
 
+pub use ir::emit_ir;
 pub use lexer::comments;
 
 use crate::finding::Finding;

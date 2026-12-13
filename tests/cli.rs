@@ -291,8 +291,7 @@ fn check_finds_recursion_across_files() {
         "{report}"
     );
     assert!(
-        report
-            .contains("src/other.zig:3:1: R1 other.odd is recursive (cycle: other.odd, root.even)"),
+        report.contains("src/other.zig:3:1: R1 other.odd is recursive (a cycle of 2 function(s): other.odd, root.even)"),
         "{report}"
     );
     assert!(report.contains("stack depth is unbounded"), "{report}");
@@ -380,7 +379,7 @@ fn check_runs_a_rust_project() {
         "{report}"
     );
     assert!(
-        report.contains("callgraph: skipped: guardian doesn't run the call graph for rust yet"),
+        report.contains("callgraph: pass (0 rule violation(s))"),
         "{report}"
     );
     assert!(
@@ -421,6 +420,45 @@ fn check_fails_on_clippy_rule_findings() {
     );
     assert!(
         report.contains("src/lib.rs:2:5: R7 used `unwrap()`"),
+        "{report}"
+    );
+}
+
+/// The call graph finds recursion that crosses modules in a Rust crate, which no per-file
+/// check can see, and names the functions readably.
+#[test]
+fn check_finds_rust_recursion_across_modules() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("cargo isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("rust-callgraph");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "mod other;\n\npub fn even(n: u32) -> bool {\n    if n == 0 {\n        return true;\n    }\n    other::odd(n - 1)\n}\n",
+    );
+    repo.write(
+        "src/other.rs",
+        "pub fn odd(n: u32) -> bool {\n    if n == 0 {\n        return false;\n    }\n    crate::even(n - 1)\n}\n",
+    );
+    repo.write(".gitignore", "target/\n");
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("callgraph: fail (2 rule violation(s))"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "src/other.rs:1:1: R1 demo::other::odd is recursive (a cycle of 2 function(s)"
+        ),
         "{report}"
     );
 }

@@ -21,30 +21,39 @@ use std::path::Path;
 use std::process::ExitCode;
 
 /// Names shown for one cycle, and for the deepest chain, before "...".
-const CYCLE_NAMES_SHOWN_MAX: usize = 6;
+const CYCLE_NAMES_SHOWN_MAX: usize = 4;
 const CHAIN_NAMES_SHOWN_MAX: usize = 8;
 /// A depth that recursion makes unbounded.
 const UNBOUNDED: u64 = u64::MAX;
-/// Where guardian writes the IR, inside the project.
-pub const IR_PATH: &str = ".guardian/callgraph.ll";
+/// Where guardian writes the IR, inside the project: one `.ll` file per compiled crate or
+/// root file.
+pub const IR_DIRECTORY: &str = ".guardian/ir";
 
 /// One function defined in the IR.
 #[derive(Debug, Default)]
 struct IrFunction<'a> {
     name: &'a str,
-    /// The `!dbg` metadata that names its source file and line.
+    /// The `!dbg` metadata that names its source file and line, within its module.
     subprogram: Option<u32>,
+    /// Its source file's absolute path and line, resolved within its module.
+    source: Option<(String, usize)>,
     /// The sum of its `alloca` sizes, where the type's size is known.
     frame_bytes: u64,
     largest_array_bytes: u64,
     callee_names: Vec<&'a str>,
 }
 
+/// Every module's functions, with calls joined across modules by symbol name.
 #[derive(Debug, Default)]
 struct Program<'a> {
     functions: Vec<IrFunction<'a>>,
     /// Each function's callees that are defined here, by index.
     calls: Vec<Vec<usize>>,
+}
+
+/// One module's debug metadata, which numbers from `!0` in every module.
+#[derive(Debug, Default)]
+struct Metadata {
     /// Subprogram metadata: its file's metadata ID, and its line.
     subprograms: HashMap<u32, (u32, usize)>,
     /// File metadata: the absolute path.
@@ -77,21 +86,29 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 
 /// Builds the IR of the project's test build, from `build_root`, and analyzes it.
 pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
-    let output = project.root.join(IR_PATH);
-    let parent = output.parent().expect("the IR path is inside .guardian");
-    std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    let directory = project.root.join(IR_DIRECTORY);
+    // Each language's `emit_ir` lists the files this run wrote; only those are read, so a
+    // file left from an earlier run never joins the graph.
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
-    crate::languages::emit_ir(language, build_root, &output)?;
-    let ir = std::fs::read_to_string(&output)
-        .map_err(|error| format!("{}: {error}", output.display()))?;
-    let program = parse(&ir);
+    let paths = crate::languages::emit_ir(language, build_root, &directory)?;
+    let mut modules = Vec::with_capacity(paths.len());
+    for path in &paths {
+        modules.push(
+            std::fs::read_to_string(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?,
+        );
+    }
+    let program = parse(&modules);
     Ok(analyze(&program, &registry.limits, project))
 }
 
 /// Parses IR and analyzes its call graph without a project: the number of functions, and
 /// how many lie on a cycle. What the fuzz targets exercise, since a project would read files.
 pub fn shape(ir: &str) -> (usize, usize) {
-    let program = parse(ir);
+    let modules = [ir.to_owned()];
+    let program = parse(&modules);
     assert_eq!(program.calls.len(), program.functions.len());
     assert!(
         program
@@ -114,8 +131,20 @@ pub fn shape(ir: &str) -> (usize, usize) {
     (program.functions.len(), cyclic)
 }
 
-fn parse(ir: &str) -> Program<'_> {
+/// Parses each module, resolving its functions' sources against its own metadata, then joins
+/// calls across modules by symbol name.
+fn parse(modules: &[String]) -> Program<'_> {
     let mut program = Program::default();
+    for ir in modules {
+        program.functions.extend(parse_module(ir));
+    }
+    resolve_calls(&mut program);
+    program
+}
+
+fn parse_module(ir: &str) -> Vec<IrFunction<'_>> {
+    let mut functions = Vec::new();
+    let mut metadata = Metadata::default();
     let mut current: Option<IrFunction<'_>> = None;
     for line in ir.lines() {
         if line.starts_with("define ") {
@@ -127,16 +156,22 @@ fn parse(ir: &str) -> Program<'_> {
             });
         } else if let Some(function) = &mut current {
             if line == "}" {
-                program.functions.extend(current.take());
+                functions.extend(current.take());
             } else {
                 parse_instruction(line, function);
             }
         } else if line.starts_with('!') {
-            parse_metadata(line, &mut program);
+            parse_metadata(line, &mut metadata);
         }
     }
-    resolve_calls(&mut program);
-    program
+    for function in &mut functions {
+        let place = function
+            .subprogram
+            .and_then(|id| metadata.subprograms.get(&id));
+        function.source =
+            place.and_then(|&(file, line)| Some((metadata.files.get(&file)?.clone(), line)));
+    }
+    functions
 }
 
 fn parse_instruction<'a>(line: &'a str, function: &mut IrFunction<'a>) {
@@ -192,7 +227,7 @@ fn leading_number(text: &str) -> Option<u32> {
     text[..end].parse().ok()
 }
 
-fn parse_metadata(line: &str, program: &mut Program<'_>) {
+fn parse_metadata(line: &str, metadata: &mut Metadata) {
     let Some(id) = leading_number(&line[1..]) else {
         return;
     };
@@ -201,14 +236,14 @@ fn parse_metadata(line: &str, program: &mut Program<'_>) {
         let number =
             parse_reference(line, ", line: ").and_then(|number| usize::try_from(number).ok());
         if let (Some(file), Some(number)) = (file, number) {
-            program.subprograms.insert(id, (file, number));
+            metadata.subprograms.insert(id, (file, number));
         }
     } else if line.contains("= !DIFile(") {
         let filename = quoted_field(line, "filename: \"");
         let directory = quoted_field(line, "directory: \"");
         if let (Some(filename), Some(directory)) = (filename, directory) {
             let path = Path::new(directory).join(filename);
-            program
+            metadata
                 .files
                 .insert(id, path.to_string_lossy().into_owned());
         }
@@ -279,17 +314,81 @@ fn resolve_calls(program: &mut Program<'_>) {
 }
 
 /// True for a test, the test runner, or a test helper: a part of the qualified name is
-/// `test`, or starts with `test` or `Test` (`table.test.full`, `Store.TestContext.open`).
+/// `test`, or starts with `test` or `Test` (`table.test.full`, `Store.TestContext.open`,
+/// Rust's `crate::tests::works`).
 fn is_test_name(name: &str) -> bool {
-    name.split('.')
+    display_name(name)
+        .split(['.', ':'])
         .any(|part| part.starts_with("test") || part.starts_with("Test"))
+}
+
+/// A name short enough to read in a message: generic arguments dropped, and Rust's
+/// `<Type as Trait>::method` written `Type::method`. `<demo::Visitor as syn::Visit>::visit_expr`
+/// becomes `demo::Visitor::visit_expr`.
+fn short_name(name: &str) -> String {
+    let full = display_name(name);
+    let mut text = full.as_str();
+    let qualified;
+    if let Some(inner) = text.strip_prefix('<')
+        && let Some(close) = matching_close(inner)
+    {
+        let self_type = inner[..close]
+            .split(" as ")
+            .next()
+            .unwrap_or(&inner[..close]);
+        qualified = format!("{self_type}{}", &inner[close + 1..]);
+        text = &qualified;
+    }
+    let mut short = String::with_capacity(text.len());
+    let mut depth: usize = 0;
+    for character in text.chars() {
+        match character {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => short.push(character),
+            _ => {}
+        }
+    }
+    // A turbofish (`f::<T>`) leaves `f::` behind once its arguments are gone.
+    short
+        .replace("::::", "::")
+        .trim_end_matches("::")
+        .to_owned()
+}
+
+/// The index of the `>` that closes a `<` just before `text` starts.
+fn matching_close(text: &str) -> Option<usize> {
+    let mut depth: usize = 1;
+    for (index, character) in text.char_indices() {
+        match character {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A symbol as people write it: Rust's mangled names (`_RNv...`, `_ZN...`) demangled without
+/// their hash, as `irdemo::even`; every other name as it is.
+fn display_name(name: &str) -> String {
+    if name.starts_with("_R") || name.starts_with("_ZN") {
+        format!("{:#}", rustc_demangle::demangle(name))
+    } else {
+        name.to_owned()
+    }
 }
 
 fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome {
     let locations: Vec<Option<(String, usize)>> = program
         .functions
         .iter()
-        .map(|function| location(program, function, project))
+        .map(|function| location(function, project))
         .collect();
     let components = graph::components(&program.calls);
     let mut findings: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
@@ -297,20 +396,21 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
         .iter()
         .filter(|component| graph::is_cycle(&program.calls, component))
     {
-        let mut names: Vec<&str> = component
+        let mut names: Vec<String> = component
             .iter()
-            .map(|&member| program.functions[member].name)
+            .map(|&member| short_name(program.functions[member].name))
             .collect();
-        if names.len() > CYCLE_NAMES_SHOWN_MAX {
+        let count = names.len();
+        if count > CYCLE_NAMES_SHOWN_MAX {
             names.truncate(CYCLE_NAMES_SHOWN_MAX);
-            names.push("...");
+            names.push(format!("and {} more", count - CYCLE_NAMES_SHOWN_MAX));
         }
-        let cycle = names.join(", ");
+        let cycle = format!("{count} function(s): {}", names.join(", "));
         for &member in component {
             if let Some((path, line)) = &locations[member] {
                 let message = format!(
-                    "{} is recursive (cycle: {cycle})",
-                    program.functions[member].name
+                    "{} is recursive (a cycle of {cycle})",
+                    short_name(program.functions[member].name)
                 );
                 findings
                     .entry(path.clone())
@@ -327,7 +427,10 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
             continue;
         };
         let id = if bytes >= maximum { "R3" } else { "S14" };
-        let message = format!("{} puts a {bytes}-byte array on the stack", function.name);
+        let message = format!(
+            "{} puts a {bytes}-byte array on the stack",
+            display_name(function.name)
+        );
         findings
             .entry(path.clone())
             .or_default()
@@ -361,13 +464,10 @@ fn waive(project: &Project, path: &str, findings: Vec<Finding>) -> Vec<Finding> 
 
 /// The project-relative path and line of a function in the project's own source, or None
 /// for code outside it: the standard library, dependencies, generated code.
-fn location(
-    program: &Program<'_>,
-    function: &IrFunction<'_>,
-    project: &Project,
-) -> Option<(String, usize)> {
-    let &(file, line) = program.subprograms.get(&function.subprogram?)?;
-    let path = project.relative(Path::new(program.files.get(&file)?))?;
+fn location(function: &IrFunction<'_>, project: &Project) -> Option<(String, usize)> {
+    let (file, line) = function.source.as_ref()?;
+    let line = *line;
+    let path = project.relative(Path::new(file))?;
     crate::languages::detect(&path)
         .is_some()
         .then_some((path, line))
@@ -429,7 +529,7 @@ fn deepest_chain(
             &mut text,
             format_args!(
                 "stack depth is unbounded: {} reaches recursion\n",
-                functions[first].name
+                display_name(functions[first].name)
             ),
         );
     } else {
@@ -450,7 +550,8 @@ fn deepest_chain(
             &mut text,
             format_args!(
                 "  {} ({} bytes)\n",
-                functions[index].name, functions[index].frame_bytes
+                display_name(functions[index].name),
+                functions[index].frame_bytes
             ),
         );
         cursor = next[index];
@@ -520,10 +621,52 @@ define void @c() !dbg !3 {
   call void %1(ptr @a)
 }
 ";
-        let program = parse(ir);
+        let modules = [ir.to_owned()];
+        let program = parse(&modules);
         assert_eq!(program.functions.len(), 3);
         assert_eq!(program.functions[1].largest_array_bytes, 2048);
         assert_eq!(graph::in_cycles(&program.calls), [true, true, false]);
+    }
+
+    /// Each module resolves its sources against its own metadata, which numbers from `!0`
+    /// in every module; calls then join across modules by symbol name.
+    #[test]
+    fn modules_keep_their_own_metadata() {
+        let first = "define void @a() !dbg !1 {\n  call void @b()\n}\n\
+            !1 = distinct !DISubprogram(name: \"a\", file: !2, line: 3)\n\
+            !2 = !DIFile(filename: \"src/a.rs\", directory: \"/p\")\n";
+        let second = "define void @b() !dbg !1 {\n  call void @a()\n}\n\
+            !1 = distinct !DISubprogram(name: \"b\", file: !2, line: 7)\n\
+            !2 = !DIFile(filename: \"src/b.rs\", directory: \"/p\")\n";
+        let modules = [first.to_owned(), second.to_owned()];
+        let program = parse(&modules);
+        let sources: Vec<_> = program
+            .functions
+            .iter()
+            .map(|function| function.source.clone())
+            .collect();
+        assert_eq!(
+            sources,
+            [
+                Some(("/p/src/a.rs".to_owned(), 3)),
+                Some(("/p/src/b.rs".to_owned(), 7))
+            ]
+        );
+        assert_eq!(graph::in_cycles(&program.calls), [true, true]);
+    }
+
+    /// Long Rust names shorten to type and method, without generic arguments.
+    #[test]
+    fn names_shorten_for_messages() {
+        assert_eq!(
+            short_name("<xtask::errors::ErrorVisitor as syn::gen::visit::Visit>::visit_meta_list"),
+            "xtask::errors::ErrorVisitor::visit_meta_list"
+        );
+        assert_eq!(
+            short_name("syn::gen::visit::visit_meta_list::<xtask::errors::ErrorVisitor>"),
+            "syn::gen::visit::visit_meta_list"
+        );
+        assert_eq!(short_name("root.Pool.init"), "root.Pool.init");
     }
 
     #[test]
