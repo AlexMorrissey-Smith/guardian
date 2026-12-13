@@ -2,72 +2,109 @@
 
 ## Decisions
 
-- **One standalone tool.** guardian runs on any source tree. A project needs nothing from it: no `tools/`, no build changes. At most it has an AGENTS.md (from `guardian agents`), and a `guardian-baseline.txt` if it adopted the rules late. Claude Code hooks go in the user's `~/.claude/settings.json` and call `guardian hook`, so they work in every project, wherever the session started.
-- **Written in Rust.** It parses Zig with tree-sitter (`tree-sitter-zig`), and Rust and C later the same way. It parallelises across files with threads. The Zig checks in `legacy/zig/tools/` get rewritten, not moved; their tests become language-neutral fixtures, so we know when the rewrite matches.
-- **Zig first.** Rust and C come once Zig's analyser is in daily use.
+- **One standalone tool.** guardian runs on any source tree. A project needs nothing from it: no `tools/`, no build changes. At most it has an AGENTS.md (from `guardian agents` or `guardian init`), and a `guardian-baseline.txt` if it adopted the rules late. The Claude Code hooks live in the user's `~/.claude/settings.json` and call `guardian hook`, so they work in every opted-in project, wherever the session started.
+- **Written in Rust.** It parallelises across files with threads. A language's legacy checks are rewritten, not moved, and their tests become fixtures recording the legacy tool's own findings, so we know when the rewrite matches.
 - **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit. The generated AGENTS.md and the analyser both read it.
-- **guardian runs the project's own tests.** It doesn't own them: `guardian check` runs `zig build test` in Debug and with `-Doptimize=ReleaseSafe`.
+- **guardian runs the project's own tests.** It doesn't own them.
+- **One language at a time.** Zig is done. Rust is next, then C.
 
 ## Speed budgets
 
-Feedback has to be fast enough that nobody waits for it. Each check runs at the point where it's cheap enough.
+Feedback has to be fast enough that nobody waits for it. Each check runs at the point where it's cheap enough. These hold for every language.
 
-| When                             | What                                                       | Budget          |
-| -------------------------------- | ---------------------------------------------------------- | --------------- |
-| Each edit (hook, editor on save) | One file: parse, every per-file rule                       | < 50 ms         |
-| Each shell command or commit     | Changed files, in parallel, with unchanged results cached  | < 500 ms        |
-| On demand: `guardian callgraph`  | Recursion across files and stack arrays, from LLVM IR      | about 1 s       |
-| `guardian check`, before done    | Tests in both modes, IR call graph, mutation testing, fuzz | seconds–minutes |
+| When                             | What                                                      | Budget          |
+| -------------------------------- | --------------------------------------------------------- | --------------- |
+| Each edit (hook, editor on save) | One file: parse, every per-file rule                      | < 50 ms         |
+| Each shell command or commit     | Changed files, in parallel                                | < 500 ms        |
+| On demand: `guardian callgraph`  | Recursion across files and stack arrays, from LLVM IR     | seconds         |
+| `guardian check`, before done    | Tests, compiler lints, call graph, mutation testing, fuzz | seconds–minutes |
 
-- Results are cached in `.guardian/` by content hash.
-- Mutation testing touches only changed functions, runs mutants in parallel, and filters tests where it can.
 - Each finding gives `file:line:col`, ID, title and the registry's hint. The hook puts rule findings first and caps the count.
-- `guardian bench` times each step on a fixed sample, and its test fails when a budget is broken.
+- Anything slower than a parse (a compiler, Clippy, a test run) stays out of the edit hook and goes in `check`.
 
-## Phases
+## Zig: done
 
-1. **Done.** Repository with zig-guardrails' history; the old template moved to `legacy/zig`; the duplicate `zig-power-of-ten.md` removed.
-2. **Done.** Registry, rules rewritten (the Zig AGENTS.md is about 30% shorter, with R22, R24 and R25 added), unified suggestion IDs, and the `guardian agents` generator.
-3. **Done.** The core:
-    - `guardian lint`, `baseline`, `check` and `hook`.
-    - Findings, exception comments, the baseline, `--changed` from `git diff`, and the Claude Code edit, Bash and Stop hooks.
-    - The check report and its fingerprint, and files linted in parallel.
-    - The only checks so far are text checks for R11 and R20, which run on every language.
-    - Measured on a release build: the edit hook takes 2–5 ms on a 2,100-line file, the Bash hook 17–23 ms, and all 563 files of Zig's standard library lint in 20 ms. A results cache isn't needed yet; revisit once the parser-based checks land.
-4. **Done.** The Zig checks.
-    - Every check in the legacy `tidy.zig` and `errors.zig` now runs in Rust on a tree-sitter-zig parse: R1–R9, R11, R12, R20, S1–S13 and S16–S18.
-    - The legacy tests are fixtures in `tests/fixtures/zig`, each with the legacy tool's own findings recorded by line. All 28 match exactly.
+1. **Repository.** Started from zig-guardrails' history; the old template lived in `legacy/zig` while it was ported.
+2. **Rules.** The registry, the rules rewritten (the Zig AGENTS.md is about 30% shorter, with R22, R24 and R25 added), suggestion IDs that mean one thing in every language, and the `guardian agents` generator.
+3. **Core.** `guardian lint`, `baseline`, `check` and `hook`: findings, exception comments, the baseline, `--changed` from `git diff`, the Claude Code edit, Bash and Stop hooks, the fingerprinted check report, and parallel linting.
+4. **Zig checks.** Every legacy per-file check, on tree-sitter-zig.
+    - All 28 fixtures match the legacy tool exactly.
     - On all of Zig 0.17's standard library, guardian and the legacy tool agree on every one of 32,824 findings wherever tree-sitter parses the code.
-    - **Grammar gaps:** tree-sitter-zig 1.1.2 doesn't yet parse three things from 0.17: inline `asm` with the new clobber syntax, `async` used as an ordinary name, and `error{…}` as a field's type. 73 of std's 600 files hit one. guardian drops findings inside an unparsed region, and skips the function checks for any function containing one, rather than guess. To do: fix these in the grammar (upstream, or a vendored copy).
-    - Measured on a release build:
-        - the edit hook takes about 10 ms on a 2,100-line file
-        - the Bash hook takes about 27 ms
-        - a 13,700-line file takes about 51 ms, of which 28 ms is tree-sitter's parse
-        - all 563 files of std take about 270 ms
-5. **Done.** The whole-program checks, from LLVM IR.
-    - `guardian callgraph`, and a step in `guardian check`, report three things: R1 recursion across files and through callbacks, R3 and S14 stack arrays, and the deepest call chain with its estimated stack use.
-    - The IR comes from `zig test src/root.zig -femit-llvm-ir -fno-emit-bin`, so the project's build needs no changes. A project whose root imports modules only `build.zig` provides can't be compiled that way; `check` then reports the call graph as skipped, not passed. A `guardian.toml` setting for those projects is a possible follow-up.
-    - The IR analysis is language-neutral; only producing the IR is per language, so Rust and C can reuse it.
-    - It matches the legacy `callgraph` exactly on the legacy example project (deepest chain included) and on a project with cross-file recursion and large stack arrays.
-    - It takes about 1 s on the legacy example: about 0.65 s for Zig to compile, and the rest to read 24 MB of IR.
-    - The planned source-level recursion index is dropped. The IR graph is already about 1 s, and source alone can't resolve method calls without types.
-6. **Done.** Mutation testing and fuzzing.
-    - `guardian mutate` and `guardian fuzz`, and both as steps in `guardian check`. Survivors are listed but don't fail the check, as before; tests failing before any change do.
-    - The mutant rules are the legacy tool's, on tree-sitter tokens.
-    - On the legacy example's `src/root.zig` the results are identical: 23 mutants, 20 caught, the same survivor, and 2 that don't compile.
-    - **Speed-ups**, all measured on the legacy example on a 12-core machine:
-        - Mutants run in parallel, in one project copy per worker. Two-thirds of the cores, at most 8, is the default.
-        - `zig test src/root.zig` is used before `zig build test`, which skips the build runner.
-        - In `check`, only functions that changed are mutated.
-        - A hung run is cut off at 20 times the baseline test time (at least 60 s), not after 10 minutes, and its whole process group is killed.
-    - **Results:** the whole file took 41 s under legacy, 30 s on one guardian worker, and 5.3 s on eight. A full `guardian check` after editing one function took 3.8 s with warm caches.
-    - `check` passes `-Doptimize=ReleaseSafe` only to builds that offer that option; a build that picks its own modes is recorded as doing so.
-      6a. **Done.** Fuzzing guardian itself. A cargo-fuzz harness in `fuzz/` has four targets: the Zig lint, the git diff parser, the LLVM IR analysis and the baseline parser. Seeded random-input tests also run in `cargo test`. Within seconds the fuzzer found a crash in the diff parser: a hunk whose new side started at line 0, with an overflow next to it. Both are fixed, and the crash input is a regression test. guardian is now a library plus a thin binary, so the fuzz targets can call it.
-7. **Done.** Integration.
-    - `guardian init zig` writes a project from templates compiled into guardian. It runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig` (tests in Debug and ReleaseSafe, `unit`, `run`, `fmt`, and `--release` meaning ReleaseSafe), a starter `src/main.zig` with no library until one is needed, CLAUDE.md, a `.gitignore` and `.githooks/pre-commit`. It never overwrites a file.
-    - The pre-commit hook runs `zig fmt --check` and `guardian lint --changed=HEAD`. Tested: it passes a clean commit and blocks one that adds a TODO.
-    - `guardian hooks` shows the user-level Claude Code hook entries, and `--install` merges them into `~/.claude/settings.json`, keeping every other setting in order and backing the file up first.
-    - The fish `init --zig` now calls `guardian init zig`. The old handler is saved as `__init_lang_zig.fish.before-guardian`.
-8. **Done.** Retired the legacy Zig tools. `legacy/zig` is removed (it remains in the git history), and the `/Volumes/Code/zig-guardrails` checkout is in the Trash. Every commit of both its branches is in guardian's history; its GitHub repository has only `main`.
+    - **Grammar gaps:** tree-sitter-zig 1.1.2 can't parse 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). guardian drops findings in unparsed regions rather than guess. To do: fix the grammar, upstream or vendored.
+    - The edit hook takes about 10 ms on a 2,100-line file.
+5. **Call graph** from LLVM IR (`zig test src/root.zig -femit-llvm-ir -fno-emit-bin`): R1 recursion across files, R3/S14 stack arrays, the deepest chain. It matches the legacy tool exactly and takes about 1 s. The IR analysis is language-neutral.
+6. **Mutation testing and fuzzing.** Identical results to the legacy tool. Changed functions only, in parallel copies, with scaled hang timeouts: 41 s became 5.3 s on the legacy example.
+    - 6a. **Fuzzing guardian itself:** a cargo-fuzz harness, plus seeded random tests in `cargo test`. It found and fixed a diff-parser crash.
+7. **Integration.** `guardian init zig` (starter is `src/main.zig` only), the pre-commit hook, `guardian hooks --install`, and fish `init --zig` calling guardian.
+8. **Retired** `legacy/zig` and the zig-guardrails checkout (in the Trash).
 
-Later: Rust (`rust` column of the registry, Clippy output mapped onto IDs), then C (compiler warnings and sanitizers mapped the same way). `/Volumes/Code/rust-guardrails` and `c-guardrails` stay as they are until then.
+## Rust: next
+
+What `/Volumes/Code/rust-guardrails` has, all pushed to GitHub on one branch (`master`):
+
+- **Per-file linter:** `tools/xtask/src/lint.rs` (1,118 lines, on `syn`), `errors.rs` (S16–S18) and `tidy.rs` (baseline, `--changed`, hooks), with 23 tests.
+- **Clippy** with the `all` and `pedantic` groups plus a list of restriction lints, set in `Cargo.toml`'s `[lints]` and `clippy.toml`.
+- **`tests/no_alloc.rs`:** a counting global allocator that fails if a hot path allocates after setup (R3 at run time).
+- **cargo-mutants** for mutation testing.
+- **Fuzzing:** `#[test] fn fuzz_*` tests driven by `FUZZ_RUNS`.
+- **Build profiles:** `dev` and `release-safe` (overflow checks and debug assertions on, `panic = "abort"`).
+- **No call graph.** "Review covers" recursion across files and through traits.
+
+### Approach
+
+- **Parse with `syn`, not tree-sitter.** It is Rust's own parser crate, as exact for Rust as `std.zig.Ast` was for Zig, and the legacy linter already uses it, so the port is mostly moving code. guardian is written in Rust, so there's no grammar to lag behind the language. `syn` drops comments, so a small Rust comment lexer handles R20 and exceptions. It has to cope with raw strings (`r#"…"#`), nested block comments, and `'a` lifetimes versus character literals.
+- **Clippy is a check-time step.** `guardian check` runs `cargo clippy --message-format=json` with guardian's lint set passed as flags, so a project needs no `[lints]` table. guardian maps each lint to its rule ID through a new registry table. `guardian init rust` still writes `[lints]`, so editors show the same warnings. Clippy takes seconds, so it stays out of the edit hook, which runs only the `syn` checks.
+- **Exceptions:** `// <ID> exception:` comments for guardian's findings, and `#[expect(lint, reason = "<ID> exception: …")]` for Clippy's. guardian checks that each `#[expect]` reason names a rule. It reports `#[allow]` as R10, as the legacy setup did.
+- **Call graph from IR:** `cargo rustc --profile test -- --emit=llvm-ir`, with names demangled by the `rustc-demangle` crate. The existing analysis does the rest. That gives Rust cross-file recursion and stack-array checks, which the legacy setup never had.
+- **Mutation testing with guardian's own engine,** not cargo-mutants: one tool, one report format, changed functions only. Rust's mutants are the same set as Zig's, with `&&`/`||` for `and`/`or`.
+- **Compile cost is the risk.** Each Rust mutant rebuilds the crate, and each worker needs its own target directory. The plan is to seed each worker's target directory from a warm build (hard-linked, not copied), and measure against cargo-mutants on the legacy example before settling on it.
+- **Fuzzing:** if the project has a cargo-fuzz `fuzz/` directory, run each target for a fixed time. Otherwise run the `fuzz_*` tests with `FUZZ_RUNS`, as the legacy setup did.
+- **Two builds, as with Zig:**
+    - The tests run in `dev` and in `release-safe` when the project defines that profile.
+    - `guardian init rust` defines it.
+- **Finding the build root:** the nearest `Cargo.toml` with a `[workspace]`, else the nearest `Cargo.toml`. A workspace is tested as a whole.
+
+### Phases
+
+1. **Bring in the history.** Merge rust-guardrails' history into guardian under `legacy/rust`, as zig-guardrails' was, so the port works from it and nothing is lost when it is retired.
+2. **Rules.**
+    - `rules/rust.md`: rust-guardrails' AGENTS.md, tightened and split into what `core.md` already says and what Rust adds.
+    - Registry: the `rust` column now names guardian's checks, plus `Language::Rust`, its setup prefixes (`new`, `init`, `with_capacity`, `create`, `setup`, `build`, `test`) and its commands.
+    - Generate `docs/AGENTS.rust.md`.
+3. **Language plumbing.**
+    - `.rs` files are detected, and `target/` skipped.
+    - Each place that assumes Zig picks the language from the build root instead: `check`, `callgraph`, `mutate` and `fuzz`.
+    - The comment lexer.
+4. **The per-file checks.**
+    - Port `lint.rs` and `errors.rs`, and turn the 23 legacy tests into fixtures holding the legacy tool's own findings.
+    - The parity gate: compare guardian with the legacy `cargo xtask tidy` on Rust's standard library source and a sample of the 61,564 registry files, as with Zig's std.
+    - Confirm the edit hook stays under 50 ms.
+5. **Clippy** in `check`:
+    - The lint set as flags, and the lint-to-ID table in the registry.
+    - Findings in guardian's report format.
+    - The `#[expect]`-reason and `#[allow]` checks.
+6. **Call graph** from rustc's LLVM IR: build the IR, demangle names, and recognize test code by `::tests::` paths and `#[test]` functions.
+7. **Mutation testing and fuzzing.**
+    - The Rust mutants.
+    - Per-worker target directories.
+    - Parity and speed against cargo-mutants on the legacy example.
+    - The fuzz step.
+8. **Integration.**
+    - `guardian init rust` writes:
+        - `Cargo.toml` with the lints and the `release-safe` profile
+        - `clippy.toml` and `rustfmt.toml`
+        - a starter `src/main.rs`
+        - `tests/no_alloc.rs`
+        - AGENTS.md, CLAUDE.md and a pre-commit hook running `cargo fmt --check` and `guardian lint --changed`
+    - Fish `init --rust` calls guardian, as `init --zig` does.
+    - The user-level hooks already pick up `.rs` files.
+9. **Retire** `legacy/rust` and the rust-guardrails checkout. Its GitHub repository stays as it is unless you choose otherwise.
+
+### Open questions, to settle as we reach them
+
+- **Mutation speed.** If Rust mutation testing is still far slower than Zig's after per-worker target directories, the fallbacks are fewer mutants (changed lines rather than changed functions) or `cargo test` filtered to the changed module.
+- **New dependencies.** `rustc-demangle` for the call graph. Anything else needs agreeing first.
+
+## C: later
+
+After Rust. The same shape: per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's will be, the IR call graph from clang, and `/Volumes/Code/c-guardrails` retired at the end.
