@@ -106,14 +106,17 @@ What rust-guardrails had (now `legacy/rust`):
     - **Modules merge.** The analysis reads several modules now: each resolves locations against its own metadata (which numbers from `!0` in every module), then calls join across modules by symbol name. Zig emits one module.
     - **Names:** demangled with `rustc-demangle` (v0 and legacy schemes), and shortened in messages (`<T as Trait>::f` becomes `T::f`, generic arguments dropped). A cycle shows its size and four names. Test code is recognized by `::tests::` paths.
     - **Checked:** a crate with recursion across modules and an 8 KiB array gives the two R1s and the R3, with readable names.
-        - **On the legacy workspace** it finds what the legacy tools couldn't: 19 R1s in `xtask/src/errors.rs`, which recurses through `syn`'s `Visit` trait and has no exception.
+        - **On the legacy workspace** it finds what the legacy tools couldn't: 17 R1s in `xtask/src/errors.rs`, which recurses through `syn`'s `Visit` trait and has no exception.
         - `lint.rs`, which recurses the same way, carries a file-wide `R1 exception`, and is correctly waived.
     - **Speed:** 4.5 s on the legacy workspace when it rebuilds, 0.2 s when the build is current.
-7. **Mutation testing and fuzzing.**
-    - The Rust mutants.
-    - Per-worker target directories.
-    - Parity and speed against cargo-mutants on the legacy example.
-    - The fuzz step.
+7. **Done.** Mutation testing and fuzzing.
+    - **Mutants** come from `syn`'s tree: the same operator and `0`/`1` changes as Zig's, plus whole-body replacement as cargo-mutants does (`bool` bodies become `{ true }` and `{ false }`, unit bodies `{}`), which finds functions no test calls.
+        - Not mutated: test code, `const` and `static` items, `const` blocks, macro arguments (so `assert!` conditions), `main`, and async or const function bodies.
+    - **Warm workers.** Each worker's copy gets a copy-on-write clone of `target` (`cp -c` on APFS, `--reflink=auto` elsewhere), so its first build recompiles only the mutated crate. Cloning 264 MB takes 0.1 s.
+    - **Against cargo-mutants** on the legacy example's `lib.rs`: cargo-mutants tries 25 mutants in 3.9 s and misses 3. Two of those are `Display` bodies, which guardian leaves alone; the third, the untested `Queue::is_empty`, guardian finds too (7 mutants, 2.4 s, after the baseline run).
+    - **Fuzzing.** A `fn fuzz_*` test anywhere runs `cargo test --workspace --profile release-safe fuzz_` (`release` when there is no `release-safe`) with `FUZZ_RUNS`. Each `fuzz/fuzz_targets/<name>.rs` runs `cargo +nightly fuzz run <name> -- -runs=<n>`. The report has a line per run.
+    - **The call graph** now reports a generic function once, not once per instance.
+    - **Checked:** `guardian check` on a copy of the legacy example with one new untested function: 10.6 s in all. It mutates only that function (4 survivors), finds the 17 R1s in `xtask`, and runs 100,000 fuzz inputs. The Rust lint fuzz target and the seeded fuzz test now check mutants too (667,000 runs, no failures).
 8. **Integration.**
     - `guardian init rust` writes:
         - `Cargo.toml` with the lints and the `release-safe` profile

@@ -352,7 +352,10 @@ fn check_runs_a_rust_project() {
     repo.commit();
     repo.write(
         "src/lib.rs",
-        "// TODO: halve too\npub fn double(x: u32) -> u32 {\n    x * 2\n}\n",
+        "// TODO: halve too\npub fn double(x: u32) -> u32 {\n    x + x\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn fuzz_double() {\n        \
+         let runs: u32 = std::env::var(\"FUZZ_RUNS\").map_or(10, |runs| runs.parse().expect(\"a count\"));\n        \
+         for x in 1..=runs {\n            assert!(super::double(x) > x);\n        }\n    }\n}\n",
     );
     // Formatted by the machine's own rustfmt settings, which `cargo fmt --check` then uses.
     let formatted = Command::new("cargo")
@@ -383,13 +386,10 @@ fn check_runs_a_rust_project() {
         "{report}"
     );
     assert!(
-        report.contains("mutate: skipped: guardian doesn't run mutation testing for rust yet"),
+        report.contains("mutate src/lib.rs: 1 of 1 caught"),
         "{report}"
     );
-    assert!(
-        report.contains("fuzz: skipped: guardian doesn't run fuzzing for rust yet"),
-        "{report}"
-    );
+    assert!(report.contains("fuzz tests 100000 runs: pass"), "{report}");
 }
 
 /// Clippy's findings fail `check` with the rule each lint maps to: `unwrap` is R7.

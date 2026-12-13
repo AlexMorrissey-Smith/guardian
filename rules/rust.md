@@ -145,7 +145,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 - `{{check}}` runs the tests in `dev` and in `release-safe`: optimized, with overflow checks and debug assertions on, and `panic = "abort"`. That profile is what ships.
 - Dead code is a warning, so it fails: every public item is used by a test.
-- **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input as many times as `FUZZ_RUNS` says (a few by default). Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory. `{{check}}` runs whichever the project has.
+- **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input as many times as `FUZZ_RUNS` says (a few by default). Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory (it needs a nightly toolchain). `{{check}}` runs whichever the project has: the `fuzz_*` tests in `release-safe` with `FUZZ_RUNS=100000`, and each cargo-fuzz target for as many runs.
 - **No allocation:** each hot path runs in `tests/no_alloc.rs` after setup (R3).
 - Generic code over `impl Write` or `impl Read` makes failures easy to inject without `dyn`.
 

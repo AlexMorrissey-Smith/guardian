@@ -187,7 +187,7 @@ pub fn targets(
         let Ok(text) = std::fs::read_to_string(&absolute) else {
             continue; // Deleted since the base.
         };
-        let mut mutants = languages::mutants(language, &text);
+        let mut mutants = languages::mutants(language, path, &text);
         if let Some(lines) = changed.and_then(|changed| changed.get(path)) {
             mutants.retain(|mutant| touches_change(mutant, lines));
         }
@@ -242,7 +242,7 @@ pub fn run(
     }
     let (command, timeout) = choose_command(language, build_root)?;
     let workers = workers.clamp(1, jobs.len());
-    let copies = make_copies(build_root, workers)?;
+    let copies = make_copies(language, build_root, workers)?;
     eprintln!(
         "guardian: {} mutant(s), {workers} worker(s), with `{}`",
         jobs.len(),
@@ -463,7 +463,11 @@ fn reap(child: &mut std::process::Child) {
 }
 
 /// One copy of the build root per worker, without build outputs, caches or `.git`.
-fn make_copies(build_root: &Path, workers: usize) -> Result<Vec<PathBuf>, String> {
+fn make_copies(
+    language: Language,
+    build_root: &Path,
+    workers: usize,
+) -> Result<Vec<PathBuf>, String> {
     remove_copies(build_root);
     let files = source_files(build_root)?;
     let mut copies = Vec::with_capacity(workers);
@@ -477,9 +481,34 @@ fn make_copies(build_root: &Path, workers: usize) -> Result<Vec<PathBuf>, String
             std::fs::copy(build_root.join(relative), &target)
                 .map_err(|error| format!("{}: {error}", target.display()))?;
         }
+        for cache in languages::cache_directories(language) {
+            clone_cache(&build_root.join(cache), &copy.join(cache));
+        }
         copies.push(copy);
     }
     Ok(copies)
+}
+
+/// Gives a worker's copy the warm build cache, so its first test run compiles only what the
+/// mutant changed. A copy-on-write clone (APFS, Btrfs, XFS) is near instant and takes no
+/// space. Where cloning fails, the worker builds cold, which is slower but no less correct.
+fn clone_cache(source: &Path, target: &Path) {
+    if !source.is_dir() {
+        return;
+    }
+    let mut command = Command::new("cp");
+    if cfg!(target_os = "macos") {
+        command.arg("-cR");
+    } else {
+        command.args(["-R", "--reflink=auto"]);
+    }
+    let cloned = command.arg(source).arg(target).output();
+    if !cloned.is_ok_and(|output| output.status.success()) {
+        eprintln!(
+            "guardian: couldn't clone {}; that worker builds cold",
+            source.display()
+        );
+    }
 }
 
 fn source_files(build_root: &Path) -> Result<Vec<PathBuf>, String> {

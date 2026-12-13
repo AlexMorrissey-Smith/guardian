@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(finding.column >= 1, "{finding:?}");
         assert!(REGISTRY.find(finding.id).is_some(), "{finding:?}");
     }
-    for mutant in languages::mutants(Language::Zig, text) {
+    for mutant in languages::mutants(Language::Zig, "src/fuzz.zig", text) {
         assert!(mutant.start < mutant.end, "{mutant:?}");
         assert_eq!(
             text.get(mutant.start..mutant.end),

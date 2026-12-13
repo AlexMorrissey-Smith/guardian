@@ -103,16 +103,10 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
 
 pub fn capabilities(language: Language) -> Capabilities {
     match language {
-        Language::Zig => Capabilities {
+        Language::Zig | Language::Rust => Capabilities {
             call_graph: true,
             mutation: true,
             fuzzing: true,
-        },
-        // Rust's mutation testing and fuzzing are phase 7.
-        Language::Rust => Capabilities {
-            call_graph: true,
-            mutation: false,
-            fuzzing: false,
         },
     }
 }
@@ -130,13 +124,41 @@ pub fn emit_ir(
     }
 }
 
-/// The one-token changes mutation testing tries in a file.
-pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
+/// The one-token changes mutation testing tries in a file at `path`.
+pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
-        Language::Rust => {
-            unreachable!("callers check capabilities() first, and Rust has none of these yet")
-        }
+        Language::Rust => rust::mutants(path, text),
+    }
+}
+
+/// Asserts that `mutant` points at the text it replaces: the token itself, or for a
+/// replaced body (labelled `fn <name> { … }`), a braced block. For fuzzing; `context` goes
+/// in the failure message, to replay it.
+pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
+    assert!(mutant.start < mutant.end, "{context}: {mutant:?}");
+    assert!(mutant.line >= 1, "{context}: {mutant:?}");
+    let replaced = text.get(mutant.start..mutant.end);
+    if mutant.original.starts_with("fn ") {
+        assert!(
+            replaced.is_some_and(|body| body.starts_with('{') && body.ends_with('}')),
+            "{context}: {mutant:?}"
+        );
+    } else {
+        assert_eq!(
+            replaced,
+            Some(mutant.original.as_str()),
+            "{context}: {mutant:?}"
+        );
+    }
+}
+
+/// The build caches a project copy for mutation testing starts from: Zig's local cache, and
+/// Cargo's `target`, which holds the compiled dependencies.
+pub fn cache_directories(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::Zig => &[".zig-cache"],
+        Language::Rust => &["target"],
     }
 }
 
@@ -158,13 +180,30 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
     }
 }
 
-/// The command that fuzzes a project's fuzz tests for `runs` inputs, if its source has any.
-pub fn fuzz_command(language: Language, sources: &[String], runs: u64) -> Option<Vec<String>> {
+/// One fuzz run: a name for the report (empty when there is one run) and its command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzCommand {
+    pub name: String,
+    pub argv: Vec<String>,
+}
+
+/// The fuzz runs for a build at `root` whose sources are `sources`, each trying `runs`
+/// inputs; empty when it has no fuzz tests.
+pub fn fuzz_commands(
+    language: Language,
+    root: &std::path::Path,
+    sources: &[String],
+    runs: u64,
+) -> Vec<FuzzCommand> {
     match language {
-        Language::Zig => zig::fuzz_command(sources, runs),
-        Language::Rust => {
-            unreachable!("callers check capabilities() first, and Rust has none of these yet")
-        }
+        Language::Zig => zig::fuzz_command(sources, runs)
+            .map(|argv| FuzzCommand {
+                name: String::new(),
+                argv,
+            })
+            .into_iter()
+            .collect(),
+        Language::Rust => rust::fuzz_commands(root, sources, runs),
     }
 }
 
@@ -419,7 +458,7 @@ mod tests {
                     "GUARDIAN_SEED={seed}: {finding:?}"
                 );
             }
-            for mutant in mutants(Language::Zig, &text) {
+            for mutant in mutants(Language::Zig, "src/fixture.zig", &text) {
                 assert_eq!(
                     text.get(mutant.start..mutant.end),
                     Some(mutant.original.as_str()),
@@ -429,8 +468,9 @@ mod tests {
         }
     }
 
-    /// Seeded random edits of every Rust fixture, through the lexer, syn and the checks:
-    /// nothing panics, and findings point inside the file.
+    /// Seeded random edits of every Rust fixture, through the lexer, syn, the checks and the
+    /// mutant finder: nothing panics, findings point inside the file, and mutants at the text
+    /// they replace.
     #[test]
     fn fuzz_rust_lint() {
         use crate::testing::{Random, fuzz_runs, fuzz_seed};
@@ -468,6 +508,9 @@ mod tests {
                     finding.line_last >= finding.line,
                     "GUARDIAN_SEED={seed}: {finding:?}"
                 );
+            }
+            for mutant in mutants(Language::Rust, "src/fuzz.rs", &text) {
+                check_mutant(&text, &mutant, &format!("GUARDIAN_SEED={seed}"));
             }
         }
     }

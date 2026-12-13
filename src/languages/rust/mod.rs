@@ -4,11 +4,15 @@
 mod checks;
 pub mod clippy;
 mod errors;
+mod fuzz;
 mod ir;
 mod lexer;
+mod mutants;
 
+pub use fuzz::{fuzz_commands, has_release_safe};
 pub use ir::emit_ir;
 pub use lexer::comments;
+pub use mutants::mutants;
 
 use crate::finding::Finding;
 use crate::registry::{Language, Registry};

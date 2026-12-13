@@ -1,5 +1,6 @@
-//! Any text through the whole Rust lint: the lexer, syn and the ported checks. Nothing may
-//! panic, and every finding must point inside the file at a registered ID.
+//! Any text through the whole Rust lint: the lexer, syn and the ported checks, and through
+//! the mutant finder. Nothing may panic, every finding must point inside the file at a
+//! registered ID, and every mutant at the text it replaces.
 
 #![no_main]
 
@@ -26,5 +27,8 @@ fuzz_target!(|data: &[u8]| {
         assert!(finding.line_last >= finding.line, "{finding:?}");
         assert!(finding.column >= 1, "{finding:?}");
         assert!(REGISTRY.find(finding.id).is_some(), "{finding:?}");
+    }
+    for mutant in languages::mutants(Language::Rust, "src/fuzz.rs", text) {
+        languages::check_mutant(text, &mutant, "");
     }
 });

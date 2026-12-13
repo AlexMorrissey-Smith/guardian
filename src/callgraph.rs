@@ -396,10 +396,14 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
         .iter()
         .filter(|component| graph::is_cycle(&program.calls, component))
     {
-        let mut names: Vec<String> = component
-            .iter()
-            .map(|&member| short_name(program.functions[member].name))
-            .collect();
+        // A generic function's instances share one short name: each name counts once.
+        let mut names: Vec<String> = Vec::with_capacity(component.len());
+        for &member in component {
+            let name = short_name(program.functions[member].name);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         let count = names.len();
         if count > CYCLE_NAMES_SHOWN_MAX {
             names.truncate(CYCLE_NAMES_SHOWN_MAX);
@@ -429,7 +433,7 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
         let id = if bytes >= maximum { "R3" } else { "S14" };
         let message = format!(
             "{} puts a {bytes}-byte array on the stack",
-            display_name(function.name)
+            short_name(function.name)
         );
         findings
             .entry(path.clone())
@@ -438,10 +442,20 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
     }
     let files = findings
         .into_iter()
-        .map(|(path, findings)| FileFindings {
-            notes: Vec::new(),
-            findings: waive(project, &path, findings),
-            path,
+        .map(|(path, mut findings)| {
+            // A generic function's instances share its line and message: report it once.
+            let mut seen = Vec::with_capacity(findings.len());
+            findings.retain(|finding| {
+                let key = (finding.id, finding.line, finding.message.clone());
+                let fresh = !seen.contains(&key);
+                seen.push(key);
+                fresh
+            });
+            FileFindings {
+                notes: Vec::new(),
+                findings: waive(project, &path, findings),
+                path,
+            }
         })
         .collect();
     Outcome {

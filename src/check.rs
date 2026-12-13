@@ -109,11 +109,7 @@ fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
 /// `cargo test` in `dev`, and in `release-safe` (what ships) when the project defines it.
 fn run_rust_tests(root: &Path, steps: &mut String) -> bool {
     let mut passed = run_step(root, "test-dev", &["cargo", "test", "--all-targets"], steps);
-    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
-    if manifest
-        .lines()
-        .any(|line| line.trim() == "[profile.release-safe]")
-    {
+    if languages::rust::has_release_safe(root) {
         let argv = [
             "cargo",
             "test",

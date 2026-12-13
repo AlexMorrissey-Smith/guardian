@@ -55,27 +55,47 @@ pub fn run(
         .iter()
         .filter_map(|path| std::fs::read_to_string(project.root.join(path)).ok())
         .collect();
-    let Some(command) = languages::fuzz_command(language, &texts, runs) else {
+    let commands = languages::fuzz_commands(language, build_root, &texts, runs);
+    if commands.is_empty() {
         report.push_str("fuzz: none (no fuzz tests)\n");
         return Ok(true);
-    };
-    eprintln!("guardian: {}", command.join(" "));
-    let output = Command::new(&command[0])
-        .args(&command[1..])
+    }
+    let mut passed = true;
+    for command in &commands {
+        passed &= run_one(build_root, &command.name, &command.argv, runs, report)?;
+    }
+    Ok(passed)
+}
+
+/// Runs one fuzz command and records it as `fuzz [<name>] <runs> runs: pass` or `fail`, with
+/// the end of its output on failure. `FUZZ_RUNS` tells seeded fuzz tests how many inputs to
+/// try; commands that take the count as a flag ignore it.
+fn run_one(
+    build_root: &Path,
+    name: &str,
+    argv: &[String],
+    runs: u64,
+    report: &mut String,
+) -> Result<bool, String> {
+    eprintln!("guardian: {}", argv.join(" "));
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("FUZZ_RUNS", runs.to_string())
         .current_dir(build_root)
         .output()
-        .map_err(|error| format!("{}: {error}", command[0]))?;
+        .map_err(|error| format!("{}: {error}", argv[0]))?;
     let passed = output.status.success();
-    append(
-        report,
-        format_args!(
-            "fuzz {runs} runs: {}\n",
-            if passed { "pass" } else { "fail" }
-        ),
-    );
+    let label = if name.is_empty() {
+        String::new()
+    } else {
+        format!("{name} ")
+    };
+    let outcome = if passed { "pass" } else { "fail" };
+    append(report, format_args!("fuzz {label}{runs} runs: {outcome}\n"));
     if !passed {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let lines: Vec<&str> = stderr.lines().collect();
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let lines: Vec<&str> = text.lines().collect();
         for line in &lines[lines.len().saturating_sub(FAILURE_LINES_MAX)..] {
             append(report, format_args!("    {line}\n"));
         }
