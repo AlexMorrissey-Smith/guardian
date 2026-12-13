@@ -101,7 +101,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 - No recursion, direct or indirect. Use a loop over an explicit stack of fixed size.
 
-- That includes recursion through callbacks, `.map` and `.forEach`, and calls on variables, which the call graph can't follow. It does follow `this.`, `super.`, `new` and imported names across modules.
+- That includes recursion through parameters, variables and objects of functions, which the call graph can't follow. It follows plain calls, `this.`, `super`, `new`, and names imported by relative path or `require`, across modules. A callback's calls count as the calls of the function it is written in, so `.forEach(() => walk(child))` inside `walk` is recursion.
 - A recursive type is fine: the garbage collector frees it without recursing. Walking it recursively is not: walk it with an explicit stack.
 - `JSON.parse` and `JSON.stringify` recurse into nested input: bound the depth of what they see, or parse untrusted input with a parser that does.
 

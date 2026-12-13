@@ -105,8 +105,12 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
-    if language == crate::registry::Language::Python {
-        return python(registry, project, build_root);
+    match language {
+        crate::registry::Language::Python => return python(registry, project, build_root),
+        crate::registry::Language::TypeScript => {
+            return typescript(registry, project, build_root);
+        }
+        crate::registry::Language::Zig | crate::registry::Language::Rust => {}
     }
     let paths = crate::languages::emit_ir(language, build_root, &directory)?;
     let mut modules = Vec::with_capacity(paths.len());
@@ -124,6 +128,14 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
 fn python(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
     use crate::languages::python::{calls, tools};
     let paths = tools::build_sources(project, build_root)?;
+    let files = read_sources(build_root, paths)?;
+    let graph = calls::build(&files);
+    let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);
+    Ok(analyze(&program, &registry.limits, project))
+}
+
+/// Each path relative to `build_root`, with its text.
+fn read_sources(build_root: &Path, paths: Vec<String>) -> Result<Vec<(String, String)>, String> {
     let mut files = Vec::with_capacity(paths.len());
     for path in paths {
         let absolute = build_root.join(&path);
@@ -131,11 +143,19 @@ fn python(registry: &Registry, project: &Project, build_root: &Path) -> Result<O
             .map_err(|error| format!("{}: {error}", absolute.display()))?;
         files.push((path, text));
     }
-    let graph = calls::build(&files);
-    let functions = graph
-        .names
+    Ok(files)
+}
+
+/// A graph read from source as a program: one frame per function, counted in calls.
+fn source_program<'a>(
+    build_root: &Path,
+    names: &'a [String],
+    sources: &[(String, usize)],
+    calls: Vec<Vec<usize>>,
+) -> Program<'a> {
+    let functions = names
         .iter()
-        .zip(&graph.sources)
+        .zip(sources)
         .map(|(name, (path, line))| IrFunction {
             name,
             source: Some((build_root.join(path).to_string_lossy().into_owned(), *line)),
@@ -143,11 +163,24 @@ fn python(registry: &Registry, project: &Project, build_root: &Path) -> Result<O
             ..IrFunction::default()
         })
         .collect();
-    let program = Program {
+    Program {
         functions,
-        calls: graph.calls,
+        calls,
         unit: FrameUnit::Calls,
-    };
+    }
+}
+
+/// TypeScript's and JavaScript's graph, from the build's source. Each function is one frame.
+fn typescript(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+) -> Result<Outcome, String> {
+    use crate::languages::typescript::{calls, tools};
+    let paths = tools::sources(project, build_root)?;
+    let files = read_sources(build_root, paths)?;
+    let graph = calls::build(&files);
+    let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);
     Ok(analyze(&program, &registry.limits, project))
 }
 

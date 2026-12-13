@@ -153,9 +153,9 @@ pub fn capabilities(language: Language) -> Capabilities {
             mutation: true,
             fuzzing: true,
         },
-        // TypeScript's call graph is phase 4, its mutation testing and fuzzing phase 5.
+        // TypeScript's mutation testing and fuzzing are phase 5.
         Language::TypeScript => Capabilities {
-            call_graph: false,
+            call_graph: true,
             mutation: false,
             fuzzing: false,
         },

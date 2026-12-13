@@ -297,6 +297,37 @@ fn check_finds_recursion_across_files() {
     assert!(report.contains("stack depth is unbounded"), "{report}");
 }
 
+/// `callgraph` follows TypeScript imports across files, through a re-export and a `.js`
+/// specifier, and needs no tools to do it.
+#[test]
+fn callgraph_finds_typescript_recursion_across_files() {
+    let repo = Repo::new("typescript-callgraph");
+    repo.write(
+        "package.json",
+        "{\"name\": \"demo\", \"type\": \"module\"}\n",
+    );
+    repo.write("src/index.ts", "export { odd } from \"./odd.js\";\n");
+    repo.write(
+        "src/even.ts",
+        "import { odd } from \"./index.js\";\n\n\
+         export function even(n: number): boolean {\n  return n === 0 ? true : odd(n - 1);\n}\n",
+    );
+    repo.write(
+        "src/odd.ts",
+        "import * as parity from \"./even.js\";\n\n\
+         export function odd(n: number): boolean {\n  return n === 0 ? false : parity.even(n - 1);\n}\n",
+    );
+    repo.commit();
+    let output = repo.guardian(&["callgraph"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}{}", stderr(&output));
+    assert!(
+        text.contains("src/odd.ts:3:1: R1 src/odd.odd is recursive (a cycle of 2 function(s): src/odd.odd, src/even.even)"),
+        "{text}"
+    );
+    assert!(text.contains("src/even.ts:3:1: R1"), "{text}");
+}
+
 /// `mutate` reports a change no test notices: the tests check far from the boundary, so
 /// `x > 10` becoming `x >= 10` survives. Needs `zig` on the PATH.
 #[test]

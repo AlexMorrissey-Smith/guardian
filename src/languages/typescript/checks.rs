@@ -58,6 +58,9 @@ struct Function<'a> {
     name: String,
     /// The bare name calls use.
     short_name: &'a str,
+    /// Whether a bare `f()` can reach it: a declaration or a variable, not an object's
+    /// property.
+    is_bound_to_name: bool,
     /// The class it is a method of, by index into `classes`.
     class: Option<usize>,
     line_first: usize,
@@ -317,6 +320,7 @@ impl<'a, 'r> Checker<'a, 'r> {
         self.functions.push(Function {
             name,
             short_name,
+            is_bound_to_name: name_node.kind() == "identifier",
             class,
             line_first: Source::line(node),
             line_last: Source::line_last(node),
@@ -904,8 +908,12 @@ impl<'a, 'r> Checker<'a, 'r> {
         // A table is kept, to be looked up later. An object passed or returned is a set of
         // callbacks or an API namespace, called in plain sight.
         let is_stored = node.parent().is_some_and(|parent| {
-            ["variable_declarator", "public_field_definition", "assignment_expression"]
-                .contains(&parent.kind())
+            [
+                "variable_declarator",
+                "public_field_definition",
+                "assignment_expression",
+            ]
+            .contains(&parent.kind())
         });
         if self.in_test_code() || !is_stored || !is_function_object(node) {
             return;
@@ -1049,7 +1057,7 @@ impl<'a, 'r> Checker<'a, 'r> {
                         callee.short_name == name
                             && match (through_this, callee.class) {
                                 (true, Some(class)) => caller.class == Some(class),
-                                (false, None) => true,
+                                (false, None) => callee.is_bound_to_name,
                                 (true, None) | (false, Some(_)) => false,
                             }
                     });

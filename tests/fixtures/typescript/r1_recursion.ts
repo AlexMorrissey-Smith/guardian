@@ -23,3 +23,10 @@ function visit(): void {}
 function loop(): void {
     [1, 2].forEach(() => loop());
 }
+
+// An object's function can't be called by its bare name: `lookup` here is the parameter.
+export function resolver(lookup: (host: string) => string): { lookup: (host: string) => string } {
+    return {
+        lookup: (host: string): string => lookup(host),
+    };
+}

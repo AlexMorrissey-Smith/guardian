@@ -1,6 +1,7 @@
 //! TypeScript and JavaScript: every per-file check from tree-sitter-typescript's syntax tree,
 //! comments included.
 
+pub mod calls;
 mod checks;
 mod signature;
 pub(crate) mod syntax;

@@ -102,7 +102,11 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
     - oxlint's config is generated from the registry: categories `correctness` and `suspicious` plus named rules fail; `no-console` is advice. node:test's `test` and `describe` are known-safe promises. The `any` rules are off for JavaScript, where every untyped value is `any`.
     - tsc runs with `--strict`, `--noUncheckedIndexedAccess`, `--exactOptionalPropertyTypes`, `--noImplicitOverride` and `--noFallthroughCasesInSwitch`. TypeScript without a `tsconfig.json` fails; JavaScript, with or without `.d.ts` files, skips tsc.
     - A small sample project checks clean in 0.8 s. On a copy of a real JavaScript client, the type-aware `any` rules first gave 3,428 findings; turning them off for JavaScript left 153, which sampled as real.
-4. **Call graph** from the source, across modules.
+4. **Call graph** from the source, across modules. **Done.**
+    - A function is a declaration, a method, a class field holding a function, a function bound to a variable, or a named function expression. A callback's calls belong to the function it is written in.
+    - Calls resolve through nested functions, the module, `import` (named, default, namespace), `export { … } from`, `export *`, `export default`, CommonJS `require`, `this.`, `super`, `new` and class bases in other modules. `./a.js` finds `a.ts`, and a folder finds its `index`. Class expressions (`module.exports = class Agent {}`) count.
+    - On npm's source the graph finds all 170 cycles the per-file check finds, plus 18 it can't: recursion through `new` in constructors, and cycles across files. It takes 0.2 s.
+    - The comparison turned up a per-file false positive, now fixed: a function stored as an object property was taken to be called by a bare call of the same name.
 5. **Mutation testing and fuzzing,** measured against StrykerJS.
 6. **Integration:** `guardian init typescript` and fish `init --ts`.
     - The template runs on Node, which runs `.ts` files directly (type stripping) and has `node:test`, so the tests need no extra dependency.
@@ -115,6 +119,8 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
 - **C:** per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's are, and the IR call graph from clang. `/Volumes/Code/c-guardrails` is retired at the end.
 
 ## Known gaps and possible follow-ups
+
+- **TypeScript's call graph** doesn't follow package names, workspace packages or `tsconfig` path aliases: only relative imports.
 
 - **TypeScript's per-file checks** can't see types, so these are left to tsc, oxlint or review: computed property writes on objects (R8), shadowing (R6), and `/` on integers (S5).
 - **tree-sitter-zig 1.1.2** can't parse Zig 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). guardian drops findings in unparsed regions. The grammar needs fixing, upstream or vendored.
