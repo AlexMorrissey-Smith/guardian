@@ -408,6 +408,8 @@ Each behavior change gets the tests that apply:
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
 | `npm test`                              | The project's tests: the fast loop while you work                                                  |
 
+`guardian check` runs the project's `test` script through its package manager, with deprecations thrown. It runs `oxfmt --check`, `oxlint --type-aware` and `tsc --noEmit` with `--strict`, `--noUncheckedIndexedAccess` and `--exactOptionalPropertyTypes`, on top of the project's `tsconfig.json`. The tools come from the project's `node_modules/.bin`, then `PATH`; a missing tool fails the check. oxlint's rules come from guardian, written to `.guardian/oxlintrc.json`; a project's own `.oxlintrc.json` can't loosen them. In JavaScript, the rules about `any` are off: tsc's `checkJs` checks JSDoc types.
+
 The edit hook doesn't run `tsc` or oxlint's type-aware rules, which take seconds; `guardian check` does. Run `tsc --noEmit` yourself as you go. `guardian check` writes `.guardian/check-report.txt`; it mutation-tests only the functions you changed, so run it when the work is done.
 
 ## 9. TypeScript notes

@@ -56,10 +56,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
             run_tests(language, &build_root, &mut steps),
             rust_lints(registry, &project, &build_root, &mut steps),
         ),
-        // TypeScript's tests, tsc, ESLint and formatter come in its phase 3.
-        Some(Language::Zig | Language::TypeScript) | None => {
-            (run_tests(language, &build_root, &mut steps), true)
-        }
+        Some(Language::TypeScript) => typescript_steps(registry, &project, &build_root, &mut steps),
+        Some(Language::Zig) | None => (run_tests(language, &build_root, &mut steps), true),
     };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
@@ -94,12 +92,8 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
             );
             true
         }
-        Some(Language::TypeScript) => {
-            steps.push_str("test: skipped: guardian doesn't run TypeScript's tests yet\n");
-            true
-        }
-        // Python's tests run with its other tools, in its environment.
-        Some(Language::Python) => true,
+        // Python's and TypeScript's tests run with their other tools.
+        Some(Language::Python | Language::TypeScript) => true,
         Some(Language::Zig) => run_zig_tests(root, steps),
         Some(Language::Rust) => run_rust_tests(root, steps),
     }
@@ -152,12 +146,23 @@ fn run_step(root: &Path, name: &str, argv: &[&str], steps: &mut String) -> bool 
     run_checked(root, name, argv, |status| status == Some(0), steps)
 }
 
-/// Runs `argv` as a step that passes when `passes` accepts its exit status. `PYTHONOPTIMIZE`
-/// is cleared: it would strip the assertions the tests rely on.
 fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
     root: &Path,
     name: &str,
     argv: &[S],
+    passes: impl Fn(Option<i32>) -> bool,
+    steps: &mut String,
+) -> bool {
+    run_in(root, name, argv, &[], passes, steps)
+}
+
+/// Runs `argv` as a step, with `environment` set, that passes when `passes` accepts its exit
+/// status. `PYTHONOPTIMIZE` is cleared: it would strip the assertions the tests rely on.
+fn run_in<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
+    root: &Path,
+    name: &str,
+    argv: &[S],
+    environment: &[(String, String)],
     passes: impl Fn(Option<i32>) -> bool,
     steps: &mut String,
 ) -> bool {
@@ -166,6 +171,7 @@ fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
     let output = Command::new(&argv[0])
         .args(&argv[1..])
         .env_remove("PYTHONOPTIMIZE")
+        .envs(environment.iter().map(|(key, value)| (key, value)))
         .current_dir(root)
         .output();
     let (ok, detail) = match output {
@@ -261,6 +267,77 @@ fn python_steps(
     let mypy = tools::mypy(registry, &environment, project, build_root);
     let mypy_clean = tool_findings(registry, steps, "mypy", mypy);
     (tested, formatted && ruff_clean && mypy_clean)
+}
+
+/// TypeScript's tools, from the project's `node_modules`: its `test` script with deprecations
+/// thrown, then `oxfmt --check`, oxlint with `--type-aware`, and `tsc --noEmit` when there is
+/// a `tsconfig.json`. Returns whether the tests passed, and whether the rest was clean.
+fn typescript_steps(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    steps: &mut String,
+) -> (bool, bool) {
+    use crate::languages::typescript::tools;
+    let environment = tools::Environment::find(project, build_root);
+    let files = match tools::sources(project, build_root) {
+        Ok(files) => files,
+        Err(reason) => {
+            failed_step(steps, "typescript", &reason);
+            return (false, false);
+        }
+    };
+    let tested = match environment.test_command(build_root) {
+        Ok(argv) => run_in(
+            build_root,
+            "test",
+            &argv,
+            &tools::test_environment(),
+            |status| status == Some(0),
+            steps,
+        ),
+        Err(reason) => failed_step(steps, "test", &reason),
+    };
+    let formatted = match tools::format_command(registry, &environment, project, build_root, &files) {
+        Ok(argv) => run_checked(
+            build_root,
+            "format",
+            &argv,
+            |status| status == Some(0),
+            steps,
+        ),
+        Err(reason) => failed_step(steps, "format", &reason),
+    };
+    eprintln!("guardian: oxlint --type-aware");
+    let oxlint = tools::oxlint(registry, &environment, project, build_root, &files);
+    let oxlint_clean = tool_findings(registry, steps, "oxlint", oxlint);
+    let typed = if tools::has_tsconfig(build_root) {
+        eprintln!("guardian: tsc --noEmit");
+        let tsc = tools::tsc(registry, &environment, project, build_root);
+        tool_findings(registry, steps, "tsc", tsc)
+    } else if files.iter().any(|path| is_typescript(path)) {
+        failed_step(
+            steps,
+            "tsc",
+            "TypeScript sources and no tsconfig.json: add one",
+        )
+    } else {
+        steps.push_str("tsc: skipped: JavaScript only, no tsconfig.json\n");
+        true
+    };
+    (tested, formatted && oxlint_clean && typed)
+}
+
+/// Whether a file is TypeScript, as opposed to JavaScript. Declaration files (`.d.ts`) don't
+/// count: a JavaScript package ships them for its users.
+fn is_typescript(path: &str) -> bool {
+    let is_declaration = [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|extension| path.ends_with(extension));
+    !is_declaration
+        && [".ts", ".tsx", ".mts", ".cts"]
+            .iter()
+            .any(|extension| path.ends_with(extension))
 }
 
 fn failed_step(steps: &mut String, name: &str, reason: &str) -> bool {

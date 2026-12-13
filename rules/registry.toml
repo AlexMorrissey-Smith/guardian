@@ -115,6 +115,72 @@ advice = "guardian lint --advice"
 baseline = "guardian baseline"
 unit = "npm test"
 
+# oxlint, as `guardian check` runs it: `--type-aware`, from a config guardian writes to
+# `.guardian/`, so the project's own `.oxlintrc.json` can't loosen it. `warn` holds the
+# categories and rules that fail the check, `allow` turns rules off, and `advice` rules are
+# suggestions. An `ids` key matches a rule (`scope/name`) or a prefix, the longest winning;
+# a rule missing from `ids` counts as R10.
+[languages.typescript.lints]
+warn = [
+	"correctness",
+	"suspicious",
+	"eslint/no-var",
+	"eslint/no-shadow",
+	"eslint/eqeqeq",
+	"eslint/no-eval",
+	"eslint/no-proto",
+	"eslint/no-extend-native",
+	"typescript/no-explicit-any",
+	"typescript/no-non-null-assertion",
+	"typescript/ban-ts-comment",
+	"typescript/no-floating-promises",
+	"typescript/no-misused-promises",
+	"typescript/only-throw-error",
+	"typescript/prefer-promise-reject-errors",
+	"typescript/use-unknown-in-catch-callback-variable",
+	"typescript/await-thenable",
+	"typescript/switch-exhaustiveness-check",
+	"typescript/strict-boolean-expressions",
+	"typescript/no-unsafe-argument",
+	"typescript/no-unsafe-assignment",
+	"typescript/no-unsafe-call",
+	"typescript/no-unsafe-member-access",
+	"typescript/no-unsafe-return",
+	"typescript/no-implied-eval",
+	"typescript/restrict-plus-operands",
+	"typescript/restrict-template-expressions",
+	"typescript/no-deprecated",
+]
+deny = []
+allow = []
+advice = ["eslint/no-console"]
+ids = { "eslint/no-var" = "R6", "eslint/no-shadow" = "R6", "eslint/eqeqeq" = "R13", "eslint/no-eval" = "R8", "eslint/no-proto" = "R8", "eslint/no-extend-native" = "R8", "eslint/no-with" = "R8", "typescript/no-implied-eval" = "R8", "typescript/no-explicit-any" = "R9", "typescript/no-non-null-assertion" = "R9", "typescript/no-unsafe-" = "R9", "typescript/no-floating-promises" = "R7", "typescript/no-misused-promises" = "R7", "typescript/only-throw-error" = "R7", "typescript/prefer-promise-reject-errors" = "R7", "typescript/use-unknown-in-catch-callback-variable" = "R7", "typescript/await-thenable" = "R7", "eslint/no-unsafe-finally" = "R7", "typescript/switch-exhaustiveness-check" = "R13", "typescript/strict-boolean-expressions" = "R13", "typescript/restrict-plus-operands" = "R16", "typescript/restrict-template-expressions" = "R16", "eslint/no-debugger" = "R20", "eslint/no-console" = "S13" }
+
+# Written into guardian's oxlint config, beside the rules above. `options` gives a rule its
+# options; the rule keeps the level the lists above give it.
+[languages.typescript.lints.config.options]
+# node:test's `test` and `describe` return promises the runner awaits.
+"typescript/no-floating-promises" = { allowForKnownSafeCalls = [{ from = "package", package = "node:test", name = ["test", "it", "describe", "suite", "before", "after", "beforeEach", "afterEach"] }] }
+
+# In JavaScript, a value with no JSDoc type is `any`, so the rules about `any` would flag
+# nearly every line. tsc's `checkJs` is where JavaScript's types get checked.
+[[languages.typescript.lints.config.overrides]]
+files = ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"]
+rules = { "typescript/no-unsafe-argument" = "off", "typescript/no-unsafe-assignment" = "off", "typescript/no-unsafe-call" = "off", "typescript/no-unsafe-member-access" = "off", "typescript/no-unsafe-return" = "off", "typescript/strict-boolean-expressions" = "off" }
+
+# tsc, as `guardian check` runs it: `--noEmit` on the project's `tsconfig.json`, with these
+# flags on top. A code missing from `ids` counts as `default`.
+[languages.typescript.types]
+flags = [
+	"--strict",
+	"--noUncheckedIndexedAccess",
+	"--exactOptionalPropertyTypes",
+	"--noImplicitOverride",
+	"--noFallthroughCasesInSwitch",
+]
+default = "R16"
+ids = { "TS2532" = "R22", "TS18048" = "R22", "TS7005" = "R9", "TS7006" = "R9", "TS7031" = "R9", "TS7008" = "R9", "TS2578" = "R10", "TS6133" = "R10", "TS6196" = "R10", "TS7027" = "R10", "TS7029" = "R13" }
+
 [languages.rust]
 name = "Rust"
 setup_prefixes = ["new", "init", "with_capacity", "create", "setup", "build", "test"]

@@ -95,7 +95,13 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
     - R9's dispatch tables are objects of functions stored in a variable, field or assignment. An object passed or returned is callbacks, which the rules allow.
     - 22 hand-marked fixtures (`.ts`, `.tsx`, `.js`), a seeded fuzz test and the `typescript_lint` cargo-fuzz target (300,000 runs clean).
     - The corpus is npm's own source, already on the machine: 1,145 files in 0.24 s with no crash. Sampled findings were real, such as a recursion npm's own comment admits.
-3. **Check-time tools:** tsc, oxlint `--type-aware`, `oxfmt --check` and the tests, with tool discovery and the rule-to-ID map.
+3. **Check-time tools:** tsc, oxlint `--type-aware`, `oxfmt --check` and the tests, with tool discovery and the rule-to-ID map. **Done.**
+    - Tools come from `node_modules/.bin` in the build root or the workspace above it, then `PATH`. The package manager comes from the lockfile, and a missing tool's message says how to add it with that manager.
+    - The tests are the `test` script, run with `--throw-deprecation`. A package with no `test` script fails.
+    - oxfmt and oxlint get the files guardian lints, by name: both read ignore patterns relative to their config file, which lives in `.guardian/`.
+    - oxlint's config is generated from the registry: categories `correctness` and `suspicious` plus named rules fail; `no-console` is advice. node:test's `test` and `describe` are known-safe promises. The `any` rules are off for JavaScript, where every untyped value is `any`.
+    - tsc runs with `--strict`, `--noUncheckedIndexedAccess`, `--exactOptionalPropertyTypes`, `--noImplicitOverride` and `--noFallthroughCasesInSwitch`. TypeScript without a `tsconfig.json` fails; JavaScript, with or without `.d.ts` files, skips tsc.
+    - A small sample project checks clean in 0.8 s. On a copy of a real JavaScript client, the type-aware `any` rules first gave 3,428 findings; turning them off for JavaScript left 153, which sampled as real.
 4. **Call graph** from the source, across modules.
 5. **Mutation testing and fuzzing,** measured against StrykerJS.
 6. **Integration:** `guardian init typescript` and fish `init --ts`.

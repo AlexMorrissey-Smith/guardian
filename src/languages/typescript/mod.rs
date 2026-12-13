@@ -4,6 +4,7 @@
 mod checks;
 mod signature;
 pub(crate) mod syntax;
+pub mod tools;
 
 use super::Comment;
 use crate::finding::Finding;
