@@ -6,7 +6,7 @@
 - **Written in Rust.** It parallelises across files with threads.
 - **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit, and each language's linter settings (Clippy, Ruff, mypy). The generated AGENTS.md, the analyser and `guardian init` all read it.
 - **guardian runs the project's own tests.** It doesn't own them.
-- **One language at a time.** Zig, Rust and Python are done. C is next.
+- **One language at a time.** Zig, Rust and Python are done. TypeScript is under way, then C.
 - **New dependencies are agreed first.**
 
 ## Speed budgets
@@ -36,6 +36,65 @@ The details are in the git history.
     - Mutation testing from tree-sitter: each worker imports its own copy and writes no bytecode. On a sample project it finds the same real gaps as mutmut.
     - `test_fuzz_*` tests with `FUZZ_RUNS`.
     - `guardian init python`, a uv project whose tool settings come from the registry. A new project passes its own `check` in 1.3 s, and a test keeps it so. Fish has `init --python`.
+
+## Now: TypeScript
+
+TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `.cts`, and `.js`, `.mjs`, `.cjs`, `.jsx`. As with Python, there is no legacy tool, so the checks are written from the rules, and fixtures record what each must find.
+
+### How the rules map
+
+`rules/typescript.md` says how each rule applies.
+
+- **Kept as they are:** R1, R2, R4, R5, R11–R15, R17, R18, R20, and the suggestions that read syntax.
+- **R2:** `while (true)`, `for (;;)`, and `setInterval` with no matching `clearInterval`.
+- **R3 becomes "bounded memory"**, as in Python: collections are made with their bound in setup. `guardian init` writes a test that fails when a hot path's heap grows (`process.memoryUsage`, after `--expose-gc`).
+- **R5:** assertions are `assert` from `node:assert`, or the project's own `assert`/`invariant` function. They count, and a tautology is a finding.
+- **R6:** `var`, module-level `let`, and exported mutable objects or arrays.
+- **R7:** an empty `catch`, a promise nobody awaits or returns, `.catch(() => {})`, and a non-`Error` thrown.
+- **R8:** `eval`, `new Function`, `with`, `Proxy`, `Reflect` writes, prototype changes, and computed `import()`.
+- **R9 becomes "dispatch the reader can follow":** no `any`, no `as unknown as`, no non-null `!`, and no object or `Map` of functions dispatched by key. A `switch` over a union, checked exhaustive with `never`, replaces the table.
+- **R10:** `tsc --noEmit` with `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes` and `noImplicitOverride`, plus type-aware lint, plus the formatter, plus the tests. All must be clean.
+- **R16 becomes "fully typed":** exported functions have explicit parameter and return types. Outside data is checked where it enters (a parser that returns a typed value or throws).
+
+### Approach
+
+- **Parse with tree-sitter-typescript:** its TypeScript grammar for `.ts`, and its TSX grammar for `.tsx` and the JavaScript files. It is the same plumbing as Zig and Python, it keeps comments as nodes, and it recovers from errors, so a half-typed file still gets checked in the edit hook.
+- **Exceptions:**
+    - `// <ID> exception: <reason>` comments, as in Rust.
+    - For ESLint, `// eslint-disable-next-line <rule> -- <ID> exception: <reason>`.
+    - For tsc, `// @ts-expect-error <ID> exception: <reason>`.
+    - A bare `eslint-disable`, a `@ts-ignore` or `@ts-nocheck`, or a `@ts-expect-error` with no rule is R10.
+- **Type-aware lint is TypeScript's Clippy:** ESLint with typescript-eslint's `strict-type-checked` rules. That is where R7's floating promises, R9's `no-unsafe-*` and R13's `switch-exhaustiveness-check` come from.
+    - guardian writes its own flat config to `.guardian/` and passes it with `--config`, so a project needs no ESLint setup.
+    - A registry table maps each rule to its ID.
+    - oxlint is the fast alternative, but its type-aware mode is newer. Measure both in phase 3 and decide.
+- **tsc in `check` only:** it takes seconds. The project's own `typescript` comes first, and if that is TypeScript 7 (the native compiler), all the better. guardian's strict flags go on the command line, over the project's `tsconfig.json`.
+- **Formatting:** the project's own formatter, Prettier or Biome, in check mode. With neither, Prettier.
+- **Finding the tools:**
+    - The package manager comes from the lockfile: `package-lock.json` is npm, `pnpm-lock.yaml` is pnpm, `bun.lock` is Bun.
+    - Tools come from `node_modules/.bin`, else `PATH`, else the package manager's `exec` or `dlx`.
+    - The tests are the project's `test` script, through its package manager.
+- **Finding the build root:** the nearest `package.json`. A workspace root (a `workspaces` field, or `pnpm-workspace.yaml`) is the build for the packages under it. Detection skips `node_modules`, `dist`, `coverage`, `.next` and `.turbo`.
+- **Call graph from the source,** as for Python. ES `import`/`export` are resolved through relative paths, index files and `tsconfig.json` `paths`. Classes resolve through `this.` and `super.`, and `new Class()` through the constructor.
+- **Mutation testing:** the same mutants as Python, with `&&`/`||`, `===`/`!==`, `true`/`false` and `void` bodies. Worker copies hold the sources, with `node_modules` cloned copy-on-write as Rust's `target` is. Compare with StrykerJS.
+- **Fuzzing:** `fuzz_*` and `test_fuzz_*` tests (or `fuzz` in the name) with `FUZZ_RUNS`, through the test script.
+- **Checks of correctness:**
+    - Fixtures for every check.
+    - A large real codebase must lint without a crash and inside the budget, for example the TypeScript compiler's own `src/`. Getting it needs a download, which I'll ask about when we get there.
+    - A seeded fuzz test and a cargo-fuzz target, as for the other languages.
+
+### Phases
+
+1. **Rules and plumbing:** `rules/typescript.md`, the registry's `typescript` column, `Language::TypeScript`, detection, build roots, and `docs/AGENTS.typescript.md`.
+2. **Per-file checks** on tree-sitter-typescript, with exceptions, fixtures, the corpus run and fuzz targets.
+3. **Check-time tools:** tsc, ESLint with typescript-eslint (or oxlint), the formatter and the tests, with tool discovery and the rule-to-ID maps.
+4. **Call graph** from the source, across modules.
+5. **Mutation testing and fuzzing,** measured against StrykerJS.
+6. **Integration:** `guardian init typescript` and fish `init --ts`.
+    - The template runs on Node, which runs `.ts` files directly (type stripping) and has `node:test`, so the tests need no extra dependency.
+    - It has a `package.json` with `typescript`, `eslint` and `typescript-eslint` as dev dependencies, and a `tsconfig.json` and `eslint.config.js` generated from the registry.
+    - It also has `src/`, a test, and the shared files.
+    - Bun as the runtime is the open choice, to settle at phase 6.
 
 ## Next
 
