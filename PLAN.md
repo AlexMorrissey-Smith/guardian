@@ -34,10 +34,16 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
     - The check report and its fingerprint, and files linted in parallel.
     - The only checks so far are text checks for R11 and R20, which run on every language.
     - Measured on a release build: the edit hook takes 2–5 ms on a 2,100-line file, the Bash hook 17–23 ms, and all 563 files of Zig's standard library lint in 20 ms. A results cache isn't needed yet; revisit once the parser-based checks land.
-4. **Zig checks.**
-    - Turn the tests in `legacy/zig/tools/{tidy,errors}.zig` into fixtures: Zig snippets with their expected findings.
-    - Confirm `tree-sitter-zig` parses 0.17 syntax across them. This is the gate: if it can't, decide then between patching the grammar and another parser.
-    - Rewrite the checks until every fixture passes.
+4. **Done.** The Zig checks.
+    - Every check in the legacy `tidy.zig` and `errors.zig` now runs in Rust on a tree-sitter-zig parse: R1–R9, R11, R12, R20, S1–S13 and S16–S18.
+    - The legacy tests are fixtures in `tests/fixtures/zig`, each with the legacy tool's own findings recorded by line. All 28 match exactly.
+    - On all of Zig 0.17's standard library, guardian and the legacy tool agree on every one of 32,824 findings wherever tree-sitter parses the code.
+    - **Grammar gaps:** tree-sitter-zig 1.1.2 doesn't yet parse three things from 0.17: inline `asm` with the new clobber syntax, `async` used as an ordinary name, and `error{…}` as a field's type. 73 of std's 600 files hit one. guardian drops findings inside an unparsed region, and skips the function checks for any function containing one, rather than guess. To do: fix these in the grammar (upstream, or a vendored copy).
+    - Measured on a release build:
+        - the edit hook takes about 10 ms on a 2,100-line file
+        - the Bash hook takes about 27 ms
+        - a 13,700-line file takes about 51 ms, of which 28 ms is tree-sitter's parse
+        - all 563 files of std take about 270 ms
 5. **Whole program.** The fast cross-file recursion index, then the LLVM IR call graph (recursion, stack frames, deepest chain) in `check`.
 6. **Mutation and fuzzing** in `check`, with the speedups above.
 7. **Integration.**

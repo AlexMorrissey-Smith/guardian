@@ -37,7 +37,9 @@ pub fn lint(registry: &Registry, language: Language, text: &str) -> Vec<Finding>
     let comments = match language {
         Language::Zig => zig::comments(text),
     };
-    let mut findings = Vec::new();
+    let mut findings = match language {
+        Language::Zig => zig::check(registry, text, &comments),
+    };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
 
@@ -79,9 +81,12 @@ fn check_debt_markers(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
     }
 }
 
-/// Every check ID this module can report, so a test can confirm each is in the registry.
+/// Every check ID Zig's lint can report, so a test can confirm each is in the registry.
 #[cfg(test)]
-pub const REPORTED_IDS: [&str; 2] = ["R11", "R20"];
+pub const REPORTED_IDS: [&str; 27] = [
+    "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R11", "R12", "R20", "S1", "S2", "S3",
+    "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S16", "S17",
+];
 
 #[cfg(test)]
 mod tests {
@@ -141,6 +146,54 @@ mod tests {
         assert_eq!(
             ids("    \\\\ multiline // TODO string\n"),
             Vec::<&str>::new()
+        );
+    }
+
+    /// Every fixture in tests/fixtures/zig gets exactly the findings the legacy Zig tidy
+    /// gave it, by line and ID: `<name>.expected` holds tidy's output, one `line ID` a line.
+    #[test]
+    fn fixtures_match_the_legacy_tidy() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zig");
+        let mut entries: Vec<_> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        let mut failures = Vec::new();
+        let mut checked = 0;
+        for path in entries
+            .iter()
+            .filter(|path| path.extension().is_some_and(|extension| extension == "zig"))
+        {
+            let text = std::fs::read_to_string(path).expect("a fixture is readable");
+            let expected_text = std::fs::read_to_string(path.with_extension("expected"))
+                .expect("each fixture has expectations");
+            let mut expected: Vec<String> = expected_text.lines().map(str::to_owned).collect();
+            let mut found: Vec<String> = lint(&registry, Language::Zig, &text)
+                .iter()
+                .map(|finding| format!("{} {}", finding.line, finding.id))
+                .collect();
+            expected.sort();
+            found.sort();
+            checked += 1;
+            if found != expected {
+                let name = path
+                    .file_name()
+                    .expect("a fixture has a name")
+                    .to_string_lossy();
+                failures.push(format!(
+                    "{name}\n  expected {expected:?}\n  found    {found:?}"
+                ));
+            }
+        }
+        assert!(checked >= 28, "only {checked} fixtures found");
+        assert!(
+            failures.is_empty(),
+            "{} fixture(s) differ:\n{}",
+            failures.len(),
+            failures.join("\n")
         );
     }
 
