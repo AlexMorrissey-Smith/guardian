@@ -273,7 +273,7 @@ Each behavior change gets the tests that apply:
 - **Invalid input:** each error the code can throw.
 - **Bounded memory:** each hot path in `tests/no_alloc.test.ts` (R3).
 - **Model:** random operations on a data structure, from a printed, replayable seed (`TEST_SEED`), compared with a simple model. `Math.random` can't be seeded: use a small seeded generator.
-- **Fuzz:** every parser or decoder of outside input gets a test named `fuzz <name>` that feeds it seeded random input as many times as `FUZZ_RUNS` says (a few by default). Mix random bytes with mutations of valid input. Fuzzing never replaces the limit tests.
+- **Fuzz:** every parser or decoder of outside input gets a test named `fuzz <name>` that feeds it seeded random input as many times as `FUZZ_RUNS` says (a few by default). Mix random bytes with mutations of valid input. Fuzzing never replaces the limit tests. `guardian fuzz` runs the `test` script with `FUZZ_RUNS` set, narrowed to the `fuzz` tests under node:test, Vitest and Jest.
 - **Failure paths:** inject each failure and check what happens next: a writer that throws after N bytes, a missing or read-only directory, a truncated file, a rejected promise. Setting a state field by hand tests the field, not the path.
 - **Durability:** after a crash, every acknowledged write survived.
 - **Data and structure:** writing a collection out writes every item, and a reload has every item.

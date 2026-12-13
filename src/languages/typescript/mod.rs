@@ -3,6 +3,8 @@
 
 pub mod calls;
 mod checks;
+mod mutants;
+pub use mutants::mutants;
 mod signature;
 pub(crate) mod syntax;
 pub mod tools;

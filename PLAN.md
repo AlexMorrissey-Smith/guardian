@@ -107,7 +107,11 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
     - Calls resolve through nested functions, the module, `import` (named, default, namespace), `export { … } from`, `export *`, `export default`, CommonJS `require`, `this.`, `super`, `new` and class bases in other modules. `./a.js` finds `a.ts`, and a folder finds its `index`. Class expressions (`module.exports = class Agent {}`) count.
     - On npm's source the graph finds all 170 cycles the per-file check finds, plus 18 it can't: recursion through `new` in constructors, and cycles across files. It takes 0.2 s.
     - The comparison turned up a per-file false positive, now fixed: a function stored as an object property was taken to be called by a bare call of the same name.
-5. **Mutation testing and fuzzing,** measured against StrykerJS.
+5. **Mutation testing and fuzzing,** measured against StrykerJS. **Done.**
+    - Mutants come from the syntax tree: comparisons, `&&`/`||`, `+`/`-`, shifts, `0`/`1`, `true`/`false`, strings compared for equality, and the bodies of `: boolean` and `: void` functions. Types, declaration files, test files, assertion arguments, `main` and `toString` aren't mutated.
+    - Each worker's copy sits under the build root, so Node finds the project's `node_modules` by walking up: nothing is copied or cloned for dependencies.
+    - Fuzz tests are tests named `fuzz…`, run through the `test` script with `FUZZ_RUNS`, narrowed by name under node:test, Vitest and Jest.
+    - Against StrykerJS 9 on a sample: guardian makes 6 mutants where Stryker makes 16, and their survivors fall on the same lines, with strong tests and weak. guardian takes 0.8 s, Stryker 2.5 s. Stryker can't rewrite a tsconfig under TypeScript 7, which has no JavaScript API; it ran with that step off.
 6. **Integration:** `guardian init typescript` and fish `init --ts`.
     - The template runs on Node, which runs `.ts` files directly (type stripping) and has `node:test`, so the tests need no extra dependency.
     - It has a `package.json` with `typescript`, `oxlint`, `oxlint-tsgolint` and `oxfmt` as dev dependencies, and a `tsconfig.json`, `.oxlintrc.json` and `.oxfmtrc.json` generated from the registry.

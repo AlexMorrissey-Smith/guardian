@@ -148,16 +148,10 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
 pub fn capabilities(language: Language) -> Capabilities {
     match language {
         // Every language guardian has so far runs every step; C may start with fewer.
-        Language::Zig | Language::Rust | Language::Python => Capabilities {
+        Language::Zig | Language::Rust | Language::Python | Language::TypeScript => Capabilities {
             call_graph: true,
             mutation: true,
             fuzzing: true,
-        },
-        // TypeScript's mutation testing and fuzzing are phase 5.
-        Language::TypeScript => Capabilities {
-            call_graph: true,
-            mutation: false,
-            fuzzing: false,
         },
     }
 }
@@ -182,7 +176,7 @@ pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate:
         Language::Zig => zig::mutants(text),
         Language::Rust => rust::mutants(path, text),
         Language::Python => python::mutants(path, text),
-        Language::TypeScript => Vec::new(),
+        Language::TypeScript => typescript::mutants(path, text),
     }
 }
 
@@ -194,7 +188,7 @@ pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
     assert!(mutant.start < mutant.end, "{context}: {mutant:?}");
     assert!(mutant.line >= 1, "{context}: {mutant:?}");
     let replaced = text.get(mutant.start..mutant.end);
-    if mutant.original.starts_with("fn ") {
+    if mutant.original.starts_with("fn ") || mutant.original.starts_with("function ") {
         assert!(
             replaced.is_some_and(|body| body.starts_with('{') && body.ends_with('}')),
             "{context}: {mutant:?}"
@@ -233,7 +227,11 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
             |_| Vec::new(),
             |environment| vec![environment.test_command()],
         ),
-        Language::TypeScript => Vec::new(),
+        Language::TypeScript => {
+            let project = crate::project::Project::containing(build_root);
+            let environment = typescript::tools::Environment::find(&project, build_root);
+            environment.test_command(build_root).into_iter().collect()
+        }
     }
 }
 
@@ -243,7 +241,8 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
 /// stale `.pyc` files.
 pub fn test_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
     match language {
-        Language::Zig | Language::Rust | Language::TypeScript => Vec::new(),
+        Language::Zig | Language::Rust => Vec::new(),
+        Language::TypeScript => typescript::tools::test_environment(),
         Language::Python => {
             let mut paths = Vec::new();
             if copy.join("src").is_dir() {
@@ -270,7 +269,12 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
         Language::Rust => output.contains("error[E") || output.contains("error: could not compile"),
         // A mutant that doesn't parse fails at import.
         Language::Python => output.contains("SyntaxError") || output.contains("IndentationError"),
-        Language::TypeScript => false,
+        // A mutant Node can't parse or strip the types from fails at import.
+        Language::TypeScript => {
+            output.contains("SyntaxError:")
+                || output.contains("ERR_INVALID_TYPESCRIPT_SYNTAX")
+                || output.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")
+        }
     }
 }
 
@@ -299,7 +303,7 @@ pub fn fuzz_commands(
             .collect(),
         Language::Rust => rust::fuzz_commands(root, sources, runs),
         Language::Python => python::tools::fuzz_commands(root, sources),
-        Language::TypeScript => Vec::new(),
+        Language::TypeScript => typescript::tools::fuzz_commands(root, sources),
     }
 }
 

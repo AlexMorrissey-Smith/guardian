@@ -119,13 +119,7 @@ impl Environment {
 
     /// The argv for the project's `test` script.
     pub fn test_command(&self, build_root: &Path) -> Result<Vec<String>, String> {
-        let manifest = std::fs::read_to_string(build_root.join("package.json"))
-            .map_err(|error| format!("package.json: {error}"))?;
-        let manifest: serde_json::Value =
-            serde_json::from_str(&manifest).map_err(|error| format!("package.json: {error}"))?;
-        if manifest["scripts"]["test"].as_str().is_none() {
-            return Err("package.json has no `test` script: add one that runs the tests".into());
-        }
+        test_script(build_root)?;
         let manager = self.manager.command().to_owned();
         // `bun test` is Bun's own runner; `bun run test` is the script.
         Ok(match self.manager {
@@ -135,6 +129,63 @@ impl Environment {
             }
         })
     }
+}
+
+/// The text of the project's `test` script.
+fn test_script(build_root: &Path) -> Result<String, String> {
+    let manifest = std::fs::read_to_string(build_root.join("package.json"))
+        .map_err(|error| format!("package.json: {error}"))?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest).map_err(|error| format!("package.json: {error}"))?;
+    manifest["scripts"]["test"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "package.json has no `test` script: add one that runs the tests".into())
+}
+
+/// Whether a source holds a fuzz test: a `test`, `it` or `describe` whose name starts with
+/// `fuzz`.
+fn has_fuzz_test(text: &str) -> bool {
+    ["test(", "it(", "describe("].iter().any(|call| {
+        ["\"fuzz", "'fuzz", "`fuzz"]
+            .iter()
+            .any(|name| text.contains(&format!("{call}{name}")))
+    })
+}
+
+/// The fuzz run for a build whose sources are `sources`: the `test` script, narrowed to the
+/// tests named `fuzz…` when guardian knows the runner (node:test, Vitest, Jest), else whole.
+/// `fuzz::run` passes `FUZZ_RUNS`. None when there are no fuzz tests or no `test` script.
+pub fn fuzz_commands(build_root: &Path, sources: &[String]) -> Vec<crate::languages::FuzzCommand> {
+    if !sources.iter().any(|text| has_fuzz_test(text)) {
+        return Vec::new();
+    }
+    let project = Project::containing(build_root);
+    let environment = Environment::find(&project, build_root);
+    let (Ok(mut argv), Ok(script)) = (
+        environment.test_command(build_root),
+        test_script(build_root),
+    ) else {
+        return Vec::new();
+    };
+    let filter: &[&str] = if script.contains("vitest") || script.contains("jest") {
+        &["-t", "^fuzz"]
+    } else if script.contains("--test") {
+        &["--test-name-pattern=^fuzz"]
+    } else {
+        &[]
+    };
+    if !filter.is_empty() {
+        // npm passes arguments to a script only after `--`.
+        if environment.manager == PackageManager::Npm {
+            argv.push("--".to_owned());
+        }
+        argv.extend(filter.iter().map(|&part| part.to_owned()));
+    }
+    vec![crate::languages::FuzzCommand {
+        name: String::new(),
+        argv,
+    }]
 }
 
 fn on_path(name: &str) -> bool {
@@ -215,13 +266,18 @@ pub fn oxlint_config(registry: &Registry) -> Result<serde_json::Value, String> {
             config.insert(key.clone(), value);
             continue;
         }
-        let options = value.as_object().ok_or("oxlint's `options` isn't a table")?;
+        let options = value
+            .as_object()
+            .ok_or("oxlint's `options` isn't a table")?;
         let configured = config
             .get_mut("rules")
             .and_then(serde_json::Value::as_object_mut)
             .ok_or("oxlint's config has no rules")?;
         for (rule, option) in options {
-            let level = configured.get(rule).cloned().unwrap_or_else(|| "error".into());
+            let level = configured
+                .get(rule)
+                .cloned()
+                .unwrap_or_else(|| "error".into());
             configured.insert(rule.clone(), serde_json::json!([level, option]));
         }
     }
@@ -444,7 +500,10 @@ mod tests {
         dir.write("node_modules/.bin/oxlint", "");
         dir.write("node_modules/.bin/tsc", "");
         dir.write("packages/a/node_modules/.bin/tsc", "");
-        dir.write("packages/a/package.json", "{\"scripts\": {\"test\": \"vitest\"}}");
+        dir.write(
+            "packages/a/package.json",
+            "{\"scripts\": {\"test\": \"vitest\"}}",
+        );
         dir.write("packages/b/package.json", "{\"name\": \"b\"}");
         let project = Project {
             root: dir.path().to_path_buf(),
@@ -456,10 +515,16 @@ mod tests {
         let tsc = environment.tool("tsc", "typescript").expect("installed");
         assert!(tsc.ends_with("packages/a/node_modules/.bin/tsc"));
         let oxlint = environment.tool("oxlint", "oxlint").expect("installed");
-        assert_eq!(Path::new(&oxlint), dir.path().join("node_modules/.bin/oxlint"));
+        assert_eq!(
+            Path::new(&oxlint),
+            dir.path().join("node_modules/.bin/oxlint")
+        );
         let missing = environment.tool("guardian-no-such-tool", "nothing");
         assert!(missing.is_err_and(|reason| reason.contains("pnpm add --save-dev nothing")));
-        assert_eq!(environment.test_command(&a).expect("a script"), ["pnpm", "test"]);
+        assert_eq!(
+            environment.test_command(&a).expect("a script"),
+            ["pnpm", "test"]
+        );
         let b = dir.path().join("packages/b");
         let reason = environment.test_command(&b).expect_err("no script");
         assert!(reason.contains("no `test` script"));
@@ -527,6 +592,9 @@ mod tests {
         assert_eq!(config["rules"]["eslint/no-console"], "warn");
         let floating = &config["rules"]["typescript/no-floating-promises"];
         assert_eq!(floating[0], "error");
-        assert_eq!(floating[1]["allowForKnownSafeCalls"][0]["package"], "node:test");
+        assert_eq!(
+            floating[1]["allowForKnownSafeCalls"][0]["package"],
+            "node:test"
+        );
     }
 }
