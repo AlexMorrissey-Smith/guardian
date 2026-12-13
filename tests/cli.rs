@@ -1,0 +1,250 @@
+//! End-to-end: the guardian binary run on scratch git repositories, as a developer, a git
+//! hook and Claude Code's hooks would run it.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A scratch repository, removed when the test ends.
+struct Repo {
+    path: PathBuf,
+}
+
+impl Repo {
+    fn new(name: &str) -> Repo {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "guardian-cli-{}-{number}-{name}",
+            std::process::id()
+        ));
+        if path.exists() {
+            std::fs::remove_dir_all(&path).expect("a leftover scratch directory can be removed");
+        }
+        std::fs::create_dir_all(&path).expect("the temporary directory is writable");
+        let repo = Repo {
+            path: path.canonicalize().expect("the directory exists"),
+        };
+        repo.git(&["init", "-q"]);
+        repo
+    }
+
+    /// A repository that opted in to the hooks with a generated AGENTS.md.
+    fn opted_in(name: &str) -> Repo {
+        let repo = Repo::new(name);
+        repo.write(
+            "AGENTS.md",
+            "# AGENTS.md: Zig engineering rules (guardian)\n",
+        );
+        repo
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.path.join(relative);
+        std::fs::create_dir_all(path.parent().expect("files have parents")).expect("writable");
+        std::fs::write(path, contents).expect("writable");
+    }
+
+    fn git(&self, arguments: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&self.path)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(arguments)
+            .output()
+            .expect("git runs");
+        assert!(output.status.success(), "git {arguments:?}: {output:?}");
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "--allow-empty", "-m", "work"]);
+    }
+
+    fn guardian(&self, arguments: &[&str]) -> Output {
+        self.guardian_with_input(arguments, "")
+    }
+
+    fn guardian_with_input(&self, arguments: &[&str], input: &str) -> Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_guardian"))
+            .args(arguments)
+            .current_dir(&self.path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("guardian runs");
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(input.as_bytes())
+            .expect("stdin accepts input");
+        child.wait_with_output().expect("guardian finishes")
+    }
+
+    fn hook(&self, event: &serde_json::Value) -> Output {
+        self.guardian_with_input(&["hook"], &event.to_string())
+    }
+
+    fn file(&self, relative: &str) -> PathBuf {
+        self.path.join(relative)
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            eprintln!("{}: {error}", self.path.display());
+        }
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn edit_event(path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": path },
+        "cwd": "/",
+    })
+}
+
+/// `lint` fails on a rule finding, shows where and how to fix it, and passes once the
+/// baseline records it.
+#[test]
+fn lint_reports_findings_and_honours_the_baseline() {
+    let repo = Repo::new("lint");
+    repo.write("src/a.zig", "const a = 1;\n// TODO: finish\n");
+    let failed = repo.guardian(&["lint"]);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(
+        stdout(&failed).contains("src/a.zig:2:4: R20 TODO comment"),
+        "{}",
+        stdout(&failed)
+    );
+    assert!(stdout(&failed).contains("R20 No new dependencies, no new TODOs: Finish the work"));
+
+    assert!(repo.guardian(&["baseline"]).status.success());
+    let passed = repo.guardian(&["lint"]);
+    assert!(passed.status.success(), "{}", stdout(&passed));
+
+    // The baseline doesn't cover a new violation in the same file.
+    repo.write("src/a.zig", "// TODO: one\n// TODO: two\n");
+    assert_eq!(repo.guardian(&["lint"]).status.code(), Some(1));
+}
+
+/// `lint --changed` holds changed lines to every rule and leaves old lines alone.
+#[test]
+fn lint_changed_checks_only_changed_lines() {
+    let repo = Repo::new("changed");
+    repo.write("src/a.zig", "// TODO: old\n");
+    repo.commit();
+    assert!(repo.guardian(&["lint", "--changed"]).status.success());
+    repo.write("src/a.zig", "// TODO: old\n// FIXME: new\n");
+    let output = repo.guardian(&["lint", "--changed"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("src/a.zig:2:4: R20 FIXME"));
+    assert!(!stdout(&output).contains(":1:"));
+}
+
+/// The edit hook blocks on a rule finding in an opted-in project, and stays silent in a
+/// project that didn't opt in, or on a clean file.
+#[test]
+fn edit_hook_blocks_only_in_opted_in_projects() {
+    let repo = Repo::opted_in("edit-hook");
+    repo.write("src/a.zig", "// XXX: hack\n");
+    let blocked = repo.hook(&edit_event(&repo.file("src/a.zig")));
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(stderr(&blocked).contains("src/a.zig:1:4: R20 XXX comment"));
+
+    repo.write("src/a.zig", "const a = 1;\n");
+    let clean = repo.hook(&edit_event(&repo.file("src/a.zig")));
+    assert!(clean.status.success());
+    assert_eq!(stdout(&clean), "");
+
+    let other = Repo::new("not-opted-in");
+    other.write("src/a.zig", "// XXX: hack\n");
+    let ignored = other.hook(&edit_event(&other.file("src/a.zig")));
+    assert!(ignored.status.success());
+    assert_eq!(stderr(&ignored), "");
+}
+
+/// The Bash hook reports a broken rule once, not after every later command.
+#[test]
+fn bash_hook_reports_each_change_once() {
+    let repo = Repo::opted_in("bash-hook");
+    repo.commit();
+    repo.write("src/a.zig", "// TODO: from a script\n");
+    let event = serde_json::json!({
+        "hook_event_name": "PostToolUse", "tool_name": "Bash", "cwd": repo.path,
+    });
+    assert_eq!(repo.hook(&event).status.code(), Some(2));
+    assert!(
+        repo.hook(&event).status.success(),
+        "the same report isn't repeated"
+    );
+}
+
+/// The Stop hook blocks while source changed since the last passing check, lets a second
+/// stop through, and is satisfied by a passing `guardian check`.
+#[test]
+fn stop_hook_wants_a_passing_check() {
+    let repo = Repo::opted_in("stop-hook");
+    repo.commit();
+    let stop = serde_json::json!({ "hook_event_name": "Stop", "cwd": repo.path });
+    assert_eq!(stdout(&repo.hook(&stop)), "", "nothing changed yet");
+
+    repo.write("src/a.zig", "const a = 1;\n");
+    let blocked = stdout(&repo.hook(&stop));
+    assert!(blocked.contains("\"decision\":\"block\""), "{blocked}");
+    assert!(blocked.contains("src/a.zig"));
+    let again = serde_json::json!({ "hook_event_name": "Stop", "cwd": repo.path, "stop_hook_active": true });
+    assert_eq!(stdout(&repo.hook(&again)), "");
+
+    let check = repo.guardian(&["check"]);
+    assert!(check.status.success(), "{}", stderr(&check));
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert!(report.contains("result: pass"));
+    assert_eq!(
+        stdout(&repo.hook(&stop)),
+        "",
+        "a passing check satisfies the hook"
+    );
+
+    repo.write("src/a.zig", "const a = 2;\n");
+    assert!(
+        stdout(&repo.hook(&stop)).contains("block"),
+        "a later edit needs a new check"
+    );
+}
+
+/// `check` fails on a rule broken in changed code, and says so in its report.
+#[test]
+fn check_fails_on_changed_lines_that_break_rules() {
+    let repo = Repo::new("check");
+    repo.commit();
+    repo.write("src/a.zig", "// TODO: unfinished\n");
+    let check = repo.guardian(&["check"]);
+    assert_eq!(check.status.code(), Some(1));
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert!(report.contains("result: fail"));
+    assert!(report.contains("lint-changed: fail (1 rule violation(s))"));
+}

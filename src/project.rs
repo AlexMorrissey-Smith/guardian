@@ -1,0 +1,226 @@
+//! The project being checked: its root, whether it opted in to guardian's hooks, and its
+//! source files. Paths inside guardian are relative to the root, with `/` separators.
+
+use crate::git;
+use crate::languages;
+use std::path::{Path, PathBuf};
+
+/// Directories never checked when walking a tree without git: build outputs and caches.
+const DIRECTORIES_SKIPPED: [&str; 8] = [
+    ".git",
+    ".zig-cache",
+    "zig-out",
+    "zig-pkg",
+    "target",
+    "node_modules",
+    ".guardian",
+    "build",
+];
+/// More files than this in one walk means the walk started in the wrong place.
+const FILES_MAX: usize = 200_000;
+/// How far up the tree guardian looks for a project root.
+const ANCESTORS_MAX: usize = 64;
+
+#[derive(Debug)]
+pub struct Project {
+    pub root: PathBuf,
+    /// The root holds a git repository, so changed lines and ignore rules are available.
+    pub git: bool,
+}
+
+impl Project {
+    /// The project containing `start`: the nearest ancestor with a `.git`, else `start`.
+    pub fn containing(start: &Path) -> Project {
+        let found = start
+            .ancestors()
+            .take(ANCESTORS_MAX)
+            .find(|dir| dir.join(".git").exists());
+        match found {
+            Some(root) => Project {
+                root: root.to_path_buf(),
+                git: true,
+            },
+            None => Project {
+                root: start.to_path_buf(),
+                git: false,
+            },
+        }
+    }
+
+    /// The opted-in project containing `start`, for the hooks, which run in every session.
+    /// A project opts in with a `guardian.toml`, or an AGENTS.md that guardian generated.
+    pub fn opted_in(start: &Path) -> Option<Project> {
+        let root = start
+            .ancestors()
+            .take(ANCESTORS_MAX)
+            .find(|dir| is_opted_in(dir))?;
+        Some(Project {
+            root: root.to_path_buf(),
+            git: root.join(".git").exists(),
+        })
+    }
+
+    /// `path` relative to the root, or None when it lies outside the project.
+    pub fn relative(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        let parts: Vec<&str> = relative.iter().filter_map(|part| part.to_str()).collect();
+        Some(if parts.is_empty() {
+            ".".to_owned()
+        } else {
+            parts.join("/")
+        })
+    }
+
+    /// The checked source files under each root-relative pathspec. In a git repository that
+    /// is tracked and untracked files, minus ignored ones; elsewhere, a walk of the tree.
+    pub fn sources(&self, pathspecs: &[String]) -> Result<Vec<String>, String> {
+        let mut paths = Vec::new();
+        for pathspec in pathspecs {
+            let mut found = if self.git {
+                self.listed(pathspec)?
+            } else {
+                Vec::new()
+            };
+            // A path git lists nothing under (an ignored directory, or no git) is walked:
+            // it was named on purpose.
+            if found.is_empty() {
+                found = self.walk(std::slice::from_ref(pathspec))?;
+            }
+            paths.extend(found);
+        }
+        // A tracked file deleted from the working tree is still listed by git.
+        paths.retain(|path| languages::detect(path).is_some() && self.root.join(path).is_file());
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    /// Tracked and untracked files under the pathspec, minus ignored ones.
+    fn listed(&self, pathspec: &str) -> Result<Vec<String>, String> {
+        let arguments = [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            pathspec,
+        ];
+        let listed = git::run(&self.root, &arguments)?;
+        Ok(listed
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn walk(&self, pathspecs: &[String]) -> Result<Vec<String>, String> {
+        let mut pending: Vec<PathBuf> = pathspecs.iter().map(|spec| self.root.join(spec)).collect();
+        let mut files = Vec::new();
+        for _ in 0..FILES_MAX {
+            let Some(path) = pending.pop() else {
+                return Ok(files);
+            };
+            if path.is_file() {
+                files.extend(self.relative(&path));
+                continue;
+            }
+            let entries =
+                std::fs::read_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !DIRECTORIES_SKIPPED.iter().any(|skipped| name == *skipped) {
+                    pending.push(entry.path());
+                }
+            }
+        }
+        Err(format!(
+            "more than {FILES_MAX} files under {}",
+            self.root.display()
+        ))
+    }
+}
+
+fn is_opted_in(dir: &Path) -> bool {
+    if dir.join("guardian.toml").is_file() {
+        return true;
+    }
+    let Ok(agents) = std::fs::read_to_string(dir.join("AGENTS.md")) else {
+        return false;
+    };
+    agents
+        .lines()
+        .next()
+        .is_some_and(|first| first.contains("(guardian)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    /// The walk without git finds checked files and skips build outputs.
+    #[test]
+    fn walk_skips_build_outputs() {
+        let dir = TempDir::new("walk");
+        dir.write("src/a.zig", "");
+        dir.write("src/notes.md", "");
+        dir.write("zig-out/b.zig", "");
+        dir.write(".zig-cache/c.zig", "");
+        dir.write("build.zig", "");
+        let project = Project {
+            root: dir.path().to_path_buf(),
+            git: false,
+        };
+        assert_eq!(
+            project.sources(&[".".to_owned()]),
+            Ok(vec!["src/a.zig".to_owned()])
+        );
+    }
+
+    /// A directory git ignores is still checked when named: it was asked for.
+    #[test]
+    fn named_ignored_directories_are_walked() {
+        let dir = TempDir::new("ignored");
+        dir.git(&["init", "-q"]);
+        dir.write(".gitignore", "vendor/\n");
+        dir.write("src/a.zig", "");
+        dir.write("vendor/lib/b.zig", "");
+        let project = Project::containing(dir.path());
+        assert_eq!(
+            project.sources(&[".".to_owned()]),
+            Ok(vec!["src/a.zig".to_owned()])
+        );
+        assert_eq!(
+            project.sources(&["vendor".to_owned()]),
+            Ok(vec!["vendor/lib/b.zig".to_owned()])
+        );
+    }
+
+    /// A project opts in with guardian.toml or a guardian AGENTS.md, and is found from below.
+    #[test]
+    fn opt_in_is_found_from_a_nested_file() {
+        let dir = TempDir::new("opt-in");
+        dir.write("src/deep/a.zig", "");
+        assert!(Project::opted_in(&dir.path().join("src/deep")).is_none());
+        dir.write(
+            "AGENTS.md",
+            "# AGENTS.md: Zig engineering rules (guardian)\n",
+        );
+        let project = Project::opted_in(&dir.path().join("src/deep")).expect("opted in");
+        assert_eq!(project.root, dir.path());
+        assert_eq!(
+            project
+                .relative(&dir.path().join("src/deep/a.zig"))
+                .as_deref(),
+            Some("src/deep/a.zig")
+        );
+    }
+
+    #[test]
+    fn other_agents_files_do_not_opt_in() {
+        let dir = TempDir::new("no-opt-in");
+        dir.write("AGENTS.md", "# AGENTS.md: house rules\n");
+        assert!(Project::opted_in(dir.path()).is_none());
+    }
+}

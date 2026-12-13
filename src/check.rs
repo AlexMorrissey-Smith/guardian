@@ -1,0 +1,292 @@
+//! `guardian check`: everything to run before calling work done, and a record that it ran.
+//!
+//! 1. The project's tests, in a debug build and in the safe release build that ships.
+//! 2. Every rule on every line changed since the base, with no baseline.
+//!
+//! The call graph, mutation testing and fuzzing join in later phases (see PLAN.md).
+//!
+//! It writes `REPORT`: the commit, a fingerprint of the working tree, and each step's result.
+//! The base is the commit of the last passing report, else the first commit, so each run
+//! covers what changed since the last one that passed. The Stop hook reads the report.
+
+use crate::git::{self, Fingerprint};
+use crate::languages;
+use crate::lint;
+use crate::project::Project;
+use crate::registry::Registry;
+use crate::report::{self, Show, append};
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+pub const REPORT: &str = ".guardian/check-report.txt";
+/// The last lines of a failing step's output that go in the report and on screen.
+const FAILURE_LINES_MAX: usize = 40;
+
+/// What a report says, as far as the Stop hook and the next check need it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Report {
+    pub commit: String,
+    pub fingerprint: String,
+    pub passed: bool,
+}
+
+pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
+    let base_option = match arguments {
+        [] => None,
+        [flag] if flag.starts_with("--base=") => Some(flag["--base=".len()..].to_owned()),
+        _ => return Err("usage: guardian check [--base=<ref>]".to_owned()),
+    };
+    let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
+    let project = Project::containing(&cwd.map_err(|error| format!("working directory: {error}"))?);
+    if !project.git {
+        return Err("check needs a git repository, to know what changed".to_owned());
+    }
+    let base = match base_option {
+        Some(base) => base,
+        None => default_base(&project.root),
+    };
+    eprintln!("guardian: checking changes since {base}");
+    let mut steps = String::new();
+    let tested = run_tests(&project.root, &mut steps);
+    let linted = lint_changed(registry, &project, &base, &mut steps)?;
+    steps.push_str("callgraph: not yet\nmutate: not yet\nfuzz: not yet\n");
+
+    let passed = tested && linted;
+    let report = Report {
+        commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
+        fingerprint: fingerprint(&project.root),
+        passed,
+    };
+    write_report(&project.root, &report, &base, &steps)?;
+    eprintln!(
+        "guardian: check {}; report in {REPORT}",
+        if passed { "passed" } else { "FAILED" }
+    );
+    Ok(if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// The project's tests in both builds. A project guardian can't build is a failure, not a
+/// skip, unless it has no build at all.
+fn run_tests(root: &Path, steps: &mut String) -> bool {
+    if !root.join("build.zig").is_file() {
+        steps.push_str("test: skipped, no build.zig\n");
+        return true;
+    }
+    let mut passed = true;
+    for (name, arguments) in [
+        ("test-debug", &["build", "test"][..]),
+        (
+            "test-safe",
+            &["build", "test", "-Doptimize=ReleaseSafe"][..],
+        ),
+    ] {
+        eprintln!("guardian: zig {}", arguments.join(" "));
+        let output = Command::new("zig")
+            .args(arguments)
+            .current_dir(root)
+            .output();
+        let (ok, detail) = match output {
+            Ok(output) if output.status.success() => (true, String::new()),
+            Ok(output) => (false, tail(&String::from_utf8_lossy(&output.stderr))),
+            Err(error) => (false, format!("zig: {error}\n")),
+        };
+        append(
+            steps,
+            format_args!("{name}: {}\n", if ok { "pass" } else { "fail" }),
+        );
+        steps.push_str(&detail);
+        eprint!("{detail}");
+        passed &= ok;
+    }
+    passed
+}
+
+fn lint_changed(
+    registry: &Registry,
+    project: &Project,
+    base: &str,
+    steps: &mut String,
+) -> Result<bool, String> {
+    let files = lint::changed(registry, project, base, &[".".to_owned()])?;
+    let rendered = report::render(registry, &files, Show::Rules, None);
+    let passed = rendered.rules == 0;
+    append(
+        steps,
+        format_args!(
+            "lint-changed: {} ({} rule violation(s))\n",
+            if passed { "pass" } else { "fail" },
+            rendered.rules
+        ),
+    );
+    steps.push_str(&rendered.text);
+    eprint!("{}", rendered.text);
+    Ok(passed)
+}
+
+/// The last lines of a step's output.
+fn tail(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let start = lines.len().saturating_sub(FAILURE_LINES_MAX);
+    let mut text = String::new();
+    for line in &lines[start..] {
+        append(
+            &mut text,
+            format_args!(
+                "    {line}
+"
+            ),
+        );
+    }
+    text
+}
+
+/// The commit of the last passing report, else the first commit, else the empty tree.
+pub fn default_base(root: &Path) -> String {
+    if let Some(report) = read_report(root) {
+        let exists = git::run(
+            root,
+            &["cat-file", "-e", &format!("{}^{{commit}}", report.commit)],
+        )
+        .is_ok();
+        if report.passed && exists {
+            return report.commit;
+        }
+    }
+    let roots = git::run(root, &["rev-list", "--max-parents=0", "HEAD"]).unwrap_or_default();
+    roots
+        .lines()
+        .next()
+        .map_or_else(|| git::EMPTY_TREE.to_owned(), str::to_owned)
+}
+
+fn write_report(root: &Path, report: &Report, base: &str, steps: &str) -> Result<(), String> {
+    let text = format!(
+        "# guardian check: what ran, and what it found. Regenerate with `guardian check`.\n\
+         commit: {}\nfingerprint: {}\nbase: {base}\nresult: {}\n{steps}",
+        report.commit,
+        report.fingerprint,
+        if report.passed { "pass" } else { "fail" },
+    );
+    let path = root.join(REPORT);
+    let parent = path.parent().expect("the report is inside .guardian");
+    std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn read_report(root: &Path) -> Option<Report> {
+    parse_report(&std::fs::read_to_string(root.join(REPORT)).ok()?)
+}
+
+fn parse_report(text: &str) -> Option<Report> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(str::to_owned)
+    };
+    Some(Report {
+        commit: field("commit: ")?,
+        fingerprint: field("fingerprint: ")?,
+        passed: text.lines().any(|line| line == "result: pass"),
+    })
+}
+
+/// A hash of the commit, the diff from it, and every untracked source file: equal
+/// fingerprints mean the source is exactly what was checked.
+pub fn fingerprint(root: &Path) -> String {
+    let mut fingerprint = Fingerprint::new();
+    let head = git::head(root);
+    fingerprint.update(head.as_deref().unwrap_or("none").as_bytes());
+    let pathspecs = languages::PATHSPECS;
+    if head.is_some() {
+        let mut arguments = vec![
+            "diff",
+            "HEAD",
+            "--binary",
+            "--no-color",
+            "--no-ext-diff",
+            "--",
+        ];
+        arguments.extend(pathspecs);
+        fingerprint.update(git::run(root, &arguments).unwrap_or_default().as_bytes());
+    }
+    for path in untracked_sources(root) {
+        fingerprint.update(path.as_bytes());
+        fingerprint.update(&std::fs::read(root.join(&path)).unwrap_or_default());
+    }
+    fingerprint.hex()
+}
+
+/// Source files changed since `since`, including untracked ones.
+pub fn changed_sources(root: &Path, since: &str) -> Vec<String> {
+    let mut arguments = vec!["diff", "--name-only", "--no-renames", since, "--"];
+    arguments.extend(languages::PATHSPECS);
+    let diff = git::run(root, &arguments).unwrap_or_default();
+    let mut paths: Vec<String> = diff.lines().map(str::to_owned).collect();
+    paths.extend(untracked_sources(root));
+    paths.retain(|path| languages::detect(path).is_some() && root.join(path).is_file());
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn untracked_sources(root: &Path) -> Vec<String> {
+    let mut arguments = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+    arguments.extend(languages::PATHSPECS);
+    let listed = git::run(root, &arguments).unwrap_or_default();
+    listed
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn reports_round_trip_through_text() {
+        let text =
+            "# comment\ncommit: abc123\nfingerprint: f00d\nbase: 0000\nresult: pass\ntest: pass\n";
+        let report = parse_report(text).expect("a full report parses");
+        assert_eq!(
+            report,
+            Report {
+                commit: "abc123".to_owned(),
+                fingerprint: "f00d".to_owned(),
+                passed: true
+            }
+        );
+        assert!(
+            !parse_report("commit: a\nfingerprint: b\nresult: fail\n")
+                .expect("parses")
+                .passed
+        );
+        assert!(parse_report("result: pass\n").is_none());
+    }
+
+    /// The fingerprint changes when a source file changes, tracked or not, and not when
+    /// another file does.
+    #[test]
+    fn fingerprints_follow_source_changes() {
+        let dir = TempDir::new("fingerprint");
+        dir.git(&["init", "-q"]);
+        dir.write("a.zig", "const a = 1;\n");
+        dir.git(&["add", "."]);
+        dir.git(&["commit", "-qm", "start"]);
+        let clean = fingerprint(dir.path());
+        dir.write("notes.md", "unrelated\n");
+        assert_eq!(fingerprint(dir.path()), clean);
+        dir.write("a.zig", "const a = 2;\n");
+        let edited = fingerprint(dir.path());
+        assert_ne!(edited, clean);
+        dir.write("b.zig", "const b = 1;\n");
+        assert_ne!(fingerprint(dir.path()), edited);
+        assert_eq!(changed_sources(dir.path(), "HEAD"), ["a.zig", "b.zig"]);
+    }
+}

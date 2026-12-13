@@ -4,15 +4,37 @@
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
 
 mod agents;
+mod baseline;
+mod check;
+mod finding;
+mod git;
+mod hook;
+mod languages;
+mod lint;
+mod project;
 mod registry;
+mod report;
+#[cfg(test)]
+mod testing;
 
 use registry::Language;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
-usage: guardian agents <language> [--verify <path>]
+usage: guardian <command> [options]
 
-  agents   Print the language's AGENTS.md. With --verify, check that <path> matches it.
+  lint [--advice] [--changed[=<ref>]] [<path>...]
+           The rules, per file. --advice adds the suggestions. --changed keeps only
+           lines changed since <ref> (default HEAD) and untracked files, with no baseline.
+  baseline [<path>...]
+           Record today's rule violations in guardian-baseline.txt.
+  check [--base=<ref>]
+           Everything before calling work done: the tests in debug and safe builds, and
+           every rule on lines changed since the last passing check. Writes
+           .guardian/check-report.txt.
+  hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
+  agents <language> [--verify <path>]
+           Print the language's AGENTS.md. With --verify, check that <path> matches it.
 
 languages: zig";
 
@@ -30,6 +52,10 @@ fn main() -> ExitCode {
 fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let registry = registry::load().map_err(|error| error.to_string())?;
     match arguments.split_first() {
+        Some((command, rest)) if command == "lint" => lint::command(&registry, rest),
+        Some((command, rest)) if command == "baseline" => lint::baseline_command(&registry, rest),
+        Some((command, rest)) if command == "check" => check::command(&registry, rest),
+        Some((command, _)) if command == "hook" => hook::command(&registry),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),
         Some((command, _)) if !matches!(command.as_str(), "help" | "--help" | "-h") => {
             Err(format!("unknown command `{command}`\n{USAGE}"))

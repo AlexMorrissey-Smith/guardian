@@ -28,7 +28,12 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 
 1. **Done.** Repository with zig-guardrails' history; the old template moved to `legacy/zig`; the duplicate `zig-power-of-ten.md` removed.
 2. **Done.** Registry, rules rewritten (the Zig AGENTS.md is about 30% shorter, with R22, R24 and R25 added), unified suggestion IDs, and the `guardian agents` generator.
-3. **Core.** `guardian lint | check | hook | baseline`. Findings, exception comments, baseline, `--changed` (git diff), the Claude hook and Stop-hook protocols, the report, the cache, parallel files.
+3. **Done.** The core:
+    - `guardian lint`, `baseline`, `check` and `hook`.
+    - Findings, exception comments, the baseline, `--changed` from `git diff`, and the Claude Code edit, Bash and Stop hooks.
+    - The check report and its fingerprint, and files linted in parallel.
+    - The only checks so far are text checks for R11 and R20, which run on every language.
+    - Measured on a release build: the edit hook takes 2–5 ms on a 2,100-line file, the Bash hook 17–23 ms, and all 563 files of Zig's standard library lint in 20 ms. A results cache isn't needed yet; revisit once the parser-based checks land.
 4. **Zig checks.**
     - Turn the tests in `legacy/zig/tools/{tidy,errors}.zig` into fixtures: Zig snippets with their expected findings.
     - Confirm `tree-sitter-zig` parses 0.17 syntax across them. This is the gate: if it can't, decide then between patching the grammar and another parser.

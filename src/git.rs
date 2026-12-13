@@ -1,0 +1,259 @@
+//! Git: what changed since a revision, line by line, and a fingerprint of the working tree.
+
+use crate::finding::Finding;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+/// Git's hash for a tree with no files: the base before the first commit.
+pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The lines of one file that changed. Line numbers are 1-based and ranges inclusive.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangedLines {
+    /// Untracked, or added since the base: every line counts as changed.
+    pub new_file: bool,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// Runs git in `root` and returns its standard output.
+pub fn run(root: &Path, arguments: &[&str]) -> Result<String, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("git: {error}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git {}: {}", arguments.join(" "), stderr.trim()));
+    }
+    String::from_utf8(output.stdout).map_err(|error| format!("git output: {error}"))
+}
+
+/// The commit at HEAD, or None before the first commit.
+pub fn head(root: &Path) -> Option<String> {
+    let output = run(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok()?;
+    Some(output.trim().to_owned())
+}
+
+/// `base` as a revision git can compare against. Before the first commit there is no
+/// `HEAD`, so compare against the empty tree: every file is then new.
+pub fn resolve_base(root: &Path, base: &str) -> Result<String, String> {
+    assert_ne!(base, "");
+    let commit = format!("{base}^{{commit}}");
+    if run(root, &["rev-parse", "--verify", "--quiet", &commit]).is_ok() {
+        return Ok(base.to_owned());
+    }
+    if base == "HEAD" {
+        return Ok(EMPTY_TREE.to_owned());
+    }
+    Err(format!("{base} is not a commit in this repository"))
+}
+
+/// Every file changed since `base` under the pathspecs, with its changed lines. Untracked
+/// files count as entirely new; deleted files are left out.
+pub fn changed(
+    root: &Path,
+    base: &str,
+    pathspecs: &[String],
+) -> Result<BTreeMap<String, ChangedLines>, String> {
+    let base = resolve_base(root, base)?;
+    let mut arguments = vec!["diff", "-U0", "--no-color", "--no-ext-diff", "--no-prefix"];
+    arguments.extend(["--no-renames", &base, "--"]);
+    arguments.extend(pathspecs.iter().map(String::as_str));
+    let mut changed = parse_diff(&run(root, &arguments)?)?;
+
+    let mut untracked = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+    untracked.extend(pathspecs.iter().map(String::as_str));
+    for path in run(root, &untracked)?
+        .split('\0')
+        .filter(|path| !path.is_empty())
+    {
+        changed.insert(
+            path.to_owned(),
+            ChangedLines {
+                new_file: true,
+                ranges: Vec::new(),
+            },
+        );
+    }
+    Ok(changed)
+}
+
+/// Reads `git diff -U0 --no-prefix`: `+++ path` names a file, and each hunk header
+/// `@@ -a,b +c,d @@` changes lines c to c + d - 1. A file that was `/dev/null` is new.
+pub fn parse_diff(diff: &str) -> Result<BTreeMap<String, ChangedLines>, String> {
+    let mut changed: BTreeMap<String, ChangedLines> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut was_absent = false;
+    for line in diff.lines() {
+        if let Some(path) = line.strip_prefix("--- ") {
+            was_absent = path == "/dev/null";
+        } else if let Some(path) = line.strip_prefix("+++ ") {
+            current = (path != "/dev/null").then(|| path.to_owned());
+            if let Some(name) = &current {
+                changed.entry(name.clone()).or_default().new_file = was_absent;
+            }
+        } else if line.starts_with("@@ ") {
+            let Some(path) = &current else {
+                continue;
+            };
+            match parse_hunk(line).ok_or_else(|| format!("bad diff hunk: {line}"))? {
+                Hunk::Lines(first, last) => {
+                    changed
+                        .entry(path.clone())
+                        .or_default()
+                        .ranges
+                        .push((first, last));
+                }
+                Hunk::Deletion => {}
+            }
+        }
+    }
+    Ok(changed)
+}
+
+/// What a hunk did to the new side of the diff.
+#[derive(Debug, PartialEq, Eq)]
+enum Hunk {
+    /// Lines first to last, inclusive, are new or changed.
+    Lines(usize, usize),
+    /// Lines were only removed.
+    Deletion,
+}
+
+/// The new-side line range of a hunk header.
+fn parse_hunk(header: &str) -> Option<Hunk> {
+    let new_side = header
+        .split(' ')
+        .find_map(|field| field.strip_prefix('+'))?;
+    let (start, count) = match new_side.split_once(',') {
+        Some((start, count)) => (start.parse::<usize>().ok()?, count.parse::<usize>().ok()?),
+        None => (new_side.parse::<usize>().ok()?, 1),
+    };
+    if count == 0 {
+        return Some(Hunk::Deletion);
+    }
+    Some(Hunk::Lines(start, start + count - 1))
+}
+
+/// The findings that touch a changed line. A finding about a whole file counts only for a
+/// new file: an old file's average isn't the fault of the lines that changed.
+pub fn keep_changed(findings: Vec<Finding>, lines: &ChangedLines) -> Vec<Finding> {
+    if lines.new_file {
+        return findings;
+    }
+    findings
+        .into_iter()
+        .filter(|finding| !finding.whole_file)
+        .filter(|finding| {
+            lines
+                .ranges
+                .iter()
+                .any(|&(first, last)| finding.line <= last && first <= finding.line_last)
+        })
+        .collect()
+}
+
+/// A stable 64-bit FNV-1a hash, for fingerprints that must match across guardian builds.
+#[derive(Debug)]
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    pub fn new() -> Fingerprint {
+        Fingerprint(0xcbf2_9ce4_8422_2325)
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+        // A separator, so ("ab", "c") and ("a", "bc") differ.
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ 0xff;
+    }
+
+    pub fn hex(&self) -> String {
+        format!("{:016x}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hunks_give_new_side_ranges() {
+        assert_eq!(parse_hunk("@@ -3,2 +5,4 @@ fn f"), Some(Hunk::Lines(5, 8)));
+        assert_eq!(parse_hunk("@@ -3 +7 @@"), Some(Hunk::Lines(7, 7)));
+        assert_eq!(parse_hunk("@@ -3,2 +4,0 @@"), Some(Hunk::Deletion));
+        assert_eq!(parse_hunk("@@ nonsense @@"), None);
+    }
+
+    /// A diff names each file's changed lines; deletions and removed files add nothing, and a
+    /// file that didn't exist at the base is new.
+    #[test]
+    fn diffs_parse_into_changed_lines() {
+        let diff = "\
+diff --git a.zig a.zig
+--- a.zig
++++ a.zig
+@@ -1,0 +2,3 @@
+@@ -9 +11,0 @@
+diff --git gone.zig gone.zig
+--- gone.zig
++++ /dev/null
+@@ -1,4 +0,0 @@
+diff --git fresh.zig fresh.zig
+--- /dev/null
++++ fresh.zig
+@@ -0,0 +1,2 @@
+";
+        let changed = parse_diff(diff).expect("the diff parses");
+        assert_eq!(
+            changed["a.zig"],
+            ChangedLines {
+                new_file: false,
+                ranges: vec![(2, 4)]
+            }
+        );
+        assert!(!changed.contains_key("gone.zig"));
+        assert!(changed["fresh.zig"].new_file);
+    }
+
+    /// Only findings that overlap a changed range survive, and whole-file findings only in a
+    /// new file.
+    #[test]
+    fn keep_changed_filters_by_range() {
+        let mut function = Finding::at("R4", 10, 1, "long".to_owned());
+        function.line_last = 80;
+        let mut average = Finding::at("R5", 1, 1, "average".to_owned());
+        average.whole_file = true;
+        let outside = Finding::at("R11", 3, 101, "long line".to_owned());
+        let findings = vec![function.clone(), average.clone(), outside];
+        let lines = ChangedLines {
+            new_file: false,
+            ranges: vec![(50, 50)],
+        };
+        assert_eq!(keep_changed(findings.clone(), &lines), vec![function]);
+        let new_file = ChangedLines {
+            new_file: true,
+            ranges: Vec::new(),
+        };
+        assert_eq!(keep_changed(findings, &new_file).len(), 3);
+    }
+
+    #[test]
+    fn fingerprints_separate_their_parts() {
+        let print = |parts: &[&str]| {
+            let mut fingerprint = Fingerprint::new();
+            for part in parts {
+                fingerprint.update(part.as_bytes());
+            }
+            fingerprint.hex()
+        };
+        assert_eq!(print(&["ab", "c"]), print(&["ab", "c"]));
+        assert_ne!(print(&["ab", "c"]), print(&["a", "bc"]));
+    }
+}

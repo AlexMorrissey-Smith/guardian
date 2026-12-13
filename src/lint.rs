@@ -1,0 +1,368 @@
+//! `guardian lint` and `guardian baseline`: the per-file rules, over files in parallel.
+
+use crate::baseline;
+use crate::finding::Finding;
+use crate::git;
+use crate::languages;
+use crate::project::Project;
+use crate::registry::Registry;
+use crate::report::{self, FileFindings, Show};
+use std::path::Path;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Files over this size aren't source code anyone wrote; reading them would only be slow.
+const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    advice: bool,
+    /// Only lines changed since this revision, without the baseline.
+    changed: Option<String>,
+    paths: Vec<String>,
+}
+
+pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
+    let options = parse(arguments)?;
+    let Location {
+        project,
+        pathspecs,
+        cwd,
+    } = locate(&options.paths)?;
+    let (mut files, improved) = match &options.changed {
+        Some(base) => (changed(registry, &project, base, &pathspecs)?, false),
+        None => with_baseline(
+            &project,
+            lint_files(registry, &project.root, &project.sources(&pathspecs)?),
+        )?,
+    };
+    for file in &mut files {
+        file.path = shown_from(&cwd, std::mem::take(&mut file.path));
+    }
+    let rendered = report::render(
+        registry,
+        &files,
+        if options.advice {
+            Show::Both
+        } else {
+            Show::Rules
+        },
+        None,
+    );
+    print!("{}", rendered.text);
+    if improved {
+        eprintln!(
+            "guardian: counts fell below {}; lower them with `guardian baseline`.",
+            baseline::FILE_NAME
+        );
+    }
+    summarize(rendered.rules, rendered.suggestions, files.len());
+    Ok(if rendered.rules > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+pub fn baseline_command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
+    let Location {
+        project, pathspecs, ..
+    } = locate(arguments)?;
+    let linted = lint_files(registry, &project.root, &project.sources(&pathspecs)?);
+    let files: Vec<(String, Vec<Finding>)> = linted
+        .into_iter()
+        .map(|file| (file.path, file.findings))
+        .collect();
+    let (text, total) = baseline::render(registry, &files);
+    let path = project.root.join(baseline::FILE_NAME);
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    eprintln!(
+        "guardian: wrote {} allowing {total} existing violation(s).",
+        baseline::FILE_NAME
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn parse(arguments: &[String]) -> Result<Options, String> {
+    let mut options = Options::default();
+    for argument in arguments {
+        match argument.as_str() {
+            "--advice" => options.advice = true,
+            "--changed" => options.changed = Some("HEAD".to_owned()),
+            flag if flag.starts_with("--changed=") => {
+                options.changed = Some(flag["--changed=".len()..].to_owned());
+            }
+            flag if flag.starts_with('-') => return Err(format!("lint: unknown option `{flag}`")),
+            path => options.paths.push(path.to_owned()),
+        }
+    }
+    Ok(options)
+}
+
+/// The project around the working directory, and the paths as root-relative pathspecs. No
+/// paths means the working directory.
+/// Where the command runs: the project, the named paths as root-relative pathspecs, and the
+/// working directory relative to the root, for showing paths as the user would type them.
+#[derive(Debug)]
+struct Location {
+    project: Project,
+    pathspecs: Vec<String>,
+    cwd: String,
+}
+
+fn locate(paths: &[String]) -> Result<Location, String> {
+    let cwd = std::env::current_dir().map_err(|error| format!("working directory: {error}"))?;
+    let cwd = cwd
+        .canonicalize()
+        .map_err(|error| format!("working directory: {error}"))?;
+    let project = Project::containing(&cwd);
+    let named: Vec<&Path> = if paths.is_empty() {
+        vec![&cwd]
+    } else {
+        paths.iter().map(Path::new).collect()
+    };
+    let mut pathspecs = Vec::with_capacity(named.len());
+    for path in named {
+        let absolute = cwd
+            .join(path)
+            .canonicalize()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let relative = project
+            .relative(&absolute)
+            .ok_or_else(|| format!("{}: outside the project", path.display()))?;
+        pathspecs.push(relative);
+    }
+    let cwd = project.relative(&cwd).unwrap_or_else(|| ".".to_owned());
+    Ok(Location {
+        project,
+        pathspecs,
+        cwd,
+    })
+}
+
+/// A root-relative path as seen from `cwd`, also root-relative: `src/a.zig` from `src` is
+/// `a.zig`. Paths outside `cwd` stay root-relative.
+fn shown_from(cwd: &str, path: String) -> String {
+    if cwd == "." {
+        return path;
+    }
+    match path
+        .strip_prefix(cwd)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => rest.to_owned(),
+        None => path,
+    }
+}
+
+/// The findings on lines changed since `base`, held to every rule: no baseline.
+pub fn changed(
+    registry: &Registry,
+    project: &Project,
+    base: &str,
+    pathspecs: &[String],
+) -> Result<Vec<FileFindings>, String> {
+    if !project.git {
+        return Err("--changed needs a git repository, to know what changed".to_owned());
+    }
+    let changed = git::changed(&project.root, base, pathspecs)?;
+    let paths: Vec<String> = changed
+        .keys()
+        .filter(|path| languages::detect(path).is_some() && project.root.join(path).is_file())
+        .cloned()
+        .collect();
+    let linted = lint_files(registry, &project.root, &paths);
+    Ok(linted
+        .into_iter()
+        .map(|file| {
+            let lines = &changed[&file.path];
+            let findings = git::keep_changed(file.findings, lines);
+            FileFindings {
+                path: file.path,
+                findings,
+                notes: file.notes,
+            }
+        })
+        .collect())
+}
+
+/// Applies the project's baseline. The flag says some count fell below its baseline.
+pub fn with_baseline(
+    project: &Project,
+    linted: Vec<FileFindings>,
+) -> Result<(Vec<FileFindings>, bool), String> {
+    let baseline = baseline::read(&project.root)?;
+    let mut improved = false;
+    let files = linted
+        .into_iter()
+        .map(|file| {
+            let applied = baseline::apply(&baseline, &file.path, file.findings);
+            improved |= applied.improved;
+            let mut notes = file.notes;
+            notes.extend(applied.notes);
+            FileFindings {
+                path: file.path,
+                findings: applied.shown,
+                notes,
+            }
+        })
+        .collect();
+    Ok((files, improved))
+}
+
+/// Lints each root-relative path, spread over the machine's cores.
+pub fn lint_files(registry: &Registry, root: &Path, paths: &[String]) -> Vec<FileFindings> {
+    if paths.len() <= 1 {
+        return paths
+            .iter()
+            .map(|path| lint_file(registry, root, path))
+            .collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(paths.len());
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, FileFindings)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    for _ in 0..paths.len() {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(index) else { break };
+                        done.push((index, lint_file(registry, root, path)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a lint worker doesn't panic"))
+            .collect()
+    });
+    assert_eq!(results.len(), paths.len());
+    results.sort_by_key(|&(index, _)| index);
+    results.into_iter().map(|(_, file)| file).collect()
+}
+
+/// Lints one file. A file guardian can't read becomes a note, which fails the lint.
+pub fn lint_file(registry: &Registry, root: &Path, path: &str) -> FileFindings {
+    let mut file = FileFindings {
+        path: path.to_owned(),
+        findings: Vec::new(),
+        notes: Vec::new(),
+    };
+    let Some(language) = languages::detect(path) else {
+        return file;
+    };
+    match read(&root.join(path)) {
+        Ok(text) => file.findings = languages::lint(registry, language, &text),
+        Err(error) => file.notes.push(error),
+    }
+    file
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    let size = std::fs::metadata(path)
+        .map_err(|error| error.to_string())?
+        .len();
+    if size > FILE_BYTES_MAX {
+        return Err(format!("{size} bytes is too large to check"));
+    }
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|error| format!("not UTF-8: {error}"))
+}
+
+fn summarize(rules: usize, suggestions: usize, files: usize) {
+    match (rules, suggestions) {
+        (0, 0) if files == 0 => eprintln!("guardian: no files to check here."),
+        (0, 0) => eprintln!("guardian: {files} file(s) clean."),
+        (0, _) => eprintln!("guardian: no rule violations; {suggestions} suggestion(s)."),
+        _ => eprintln!(
+            "guardian: {rules} rule violation(s). Fix them, or add `// <ID> exception: <why>`."
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry;
+    use crate::testing::TempDir;
+
+    #[test]
+    fn paths_are_shown_from_the_working_directory() {
+        assert_eq!(shown_from(".", "src/a.zig".to_owned()), "src/a.zig");
+        assert_eq!(shown_from("src", "src/a.zig".to_owned()), "a.zig");
+        assert_eq!(shown_from("src", "srcx/a.zig".to_owned()), "srcx/a.zig");
+        assert_eq!(shown_from("lib", "src/a.zig".to_owned()), "src/a.zig");
+    }
+
+    #[test]
+    fn options_parse() {
+        let arguments = |list: &[&str]| list.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
+        let options = parse(&arguments(&["--advice", "--changed=main", "src"])).expect("valid");
+        assert!(options.advice);
+        assert_eq!(options.changed.as_deref(), Some("main"));
+        assert_eq!(options.paths, ["src"]);
+        assert_eq!(
+            parse(&arguments(&["--changed"]))
+                .expect("valid")
+                .changed
+                .as_deref(),
+            Some("HEAD")
+        );
+        assert!(parse(&arguments(&["--bogus"])).is_err());
+    }
+
+    /// Many files lint in parallel and come back in the order given.
+    #[test]
+    fn parallel_lint_keeps_order() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let dir = TempDir::new("parallel");
+        let paths: Vec<String> = (0..40).map(|index| format!("f{index:02}.zig")).collect();
+        for (index, path) in paths.iter().enumerate() {
+            let text = if index % 2 == 0 {
+                "// TODO: x\n"
+            } else {
+                "const a = 1;\n"
+            };
+            dir.write(path, text);
+        }
+        let files = lint_files(&registry, dir.path(), &paths);
+        let order: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(order, paths);
+        assert!(
+            files
+                .iter()
+                .enumerate()
+                .all(|(index, file)| file.findings.len() == usize::from(index % 2 == 0))
+        );
+    }
+
+    /// Only findings on changed lines and in untracked files count, with no baseline.
+    #[test]
+    fn changed_keeps_findings_on_changed_lines() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let dir = TempDir::new("changed");
+        dir.git(&["init", "-q"]);
+        dir.write("old.zig", "// TODO: one\nconst a = 1;\n");
+        dir.write("guardian-baseline.txt", "5 R20 old.zig\n");
+        dir.git(&["add", "."]);
+        dir.git(&["commit", "-qm", "start"]);
+        dir.write("old.zig", "// TODO: one\nconst a = 1; // TODO: two\n");
+        dir.write("new.zig", "// FIXME: three\n");
+        let project = Project::containing(dir.path());
+        let files = changed(&registry, &project, "HEAD", &[".".to_owned()]).expect("git works");
+        let lines: Vec<(&str, usize)> = files
+            .iter()
+            .flat_map(|file| {
+                file.findings
+                    .iter()
+                    .map(|finding| (file.path.as_str(), finding.line))
+            })
+            .collect();
+        assert_eq!(lines, [("new.zig", 1), ("old.zig", 2)]);
+    }
+}

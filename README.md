@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** the rules and the AGENTS.md generator are done, for Zig. The analyser is next. See [PLAN.md](PLAN.md).
+**Status:** the rules, the AGENTS.md generator and the analyser core are done, for Zig. The core runs two checks so far (R11 and R20); the parser-based Zig checks are next. See [PLAN.md](PLAN.md).
 
 ## Layout
 
@@ -22,8 +22,50 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 
 ```bash
 cargo install --path .
-guardian agents zig > AGENTS.md
 ```
+
+| Command                                        | What it does                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------- |
+| `guardian lint [--advice] [--changed[=ref]] [path...]` | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline |
+| `guardian baseline [path...]`                  | Records today's rule violations in `guardian-baseline.txt`           |
+| `guardian check [--base=ref]`                  | Before calling work done: tests in Debug and ReleaseSafe, and every rule on lines changed since the last passing check. Writes `.guardian/check-report.txt` |
+| `guardian hook`                                | Claude Code's `PostToolUse` and `Stop` hook                          |
+| `guardian agents <language>`                   | Prints the language's AGENTS.md                                      |
+
+Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
+
+### Opting a project in
+
+`guardian lint` and `guardian check` work in any directory. The hooks act only in projects that opt in, so they can be installed once for every session. A project opts in with either of these at its root:
+
+- a `guardian.toml`, or
+- an AGENTS.md from `guardian agents zig > AGENTS.md`.
+
+### Claude Code hooks
+
+Install once, in `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|Bash",
+        "hooks": [{ "type": "command", "command": "guardian hook", "timeout": 60 }]
+      }
+    ],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "guardian hook", "timeout": 60 }] }]
+  }
+}
+```
+
+- **After an edit,** guardian lints the file. A rule finding blocks the agent until it's fixed; suggestions come back as a note.
+- **After a shell command,** it lints lines changed since `HEAD`, and reports only when that report changed.
+- **On stop,** it blocks once while source has changed since the last passing `guardian check`.
+
+The hooks find the project from the edited file, so a session started in a parent folder is covered too.
+
+## Changing the rules
 
 `guardian agents <language>` prints that language's AGENTS.md: `core.md` merged with the language's file, with titles, limits, commands and tables filled from the registry. To change a rule, edit `rules/`, then regenerate:
 
