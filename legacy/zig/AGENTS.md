@@ -67,6 +67,7 @@ The tools only find what they can see mechanically. Rules marked "Review" are ju
     - the fuzz tests, when there are any.
 
     It writes `zig-out/check-report.txt`. It is slow, since mutation testing takes about 2 seconds per change, so run it when the work is done rather than after every edit. A Stop hook won't let you finish while the code differs from the last passing check.
+
 9. Deal with every `SURVIVED` line in the report (S15): add a test or an assertion that fails on it, or name it in your summary as an equivalent mutant and say why it makes no difference. Then run `zig build check` again.
 10. Run `zig build tidy -- --advice` and act on the suggestions for code you changed, where the fix is cheap.
 11. Go through the [final checklist](#9-before-you-finish), then write your summary in the [required format](#summary-format).

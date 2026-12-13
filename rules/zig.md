@@ -1,0 +1,185 @@
+## Workflow
+
+### Before writing code
+
+<!-- first -->
+- Run `zig version`: this project targets **0.17.x**. Your training data is mostly older Zig, so read the std source (`.std_dir` in `zig env`) before using an API you haven't confirmed. See the [Zig notes](#9-zig-notes).
+
+### Never weaken a check
+
+- The one build change you may make: when the task names the command (`kv`), add `.exe_name = "kv",` to `build.zig.zon`.
+
+### R1
+
+- That includes `@call(.always_tail, ...)`. Code that only runs at compile time may recurse.
+- Keep `defer` and `errdefer` bodies to one statement, with no branches.
+
+```zig
+var stack: [depth_max]NodeIndex = undefined;
+var stack_count: u32 = 1;
+stack[0] = root;
+for (0..node_count_max) |_| {
+    if (stack_count == 0) break;
+    stack_count -= 1;
+    const node = stack[stack_count];
+    // ... visit node; push children after checking stack_count < depth_max ...
+} else unreachable; // Each node is visited once.
+```
+
+### R2
+
+```zig
+var cursor: ?u16 = start;
+for (0..node_count_max) |_| {
+    const index = cursor orelse return null;
+    if (nodes[index].value == target) return index;
+    cursor = nodes[index].next;
+} else unreachable; // More hops than nodes means the list has a cycle.
+```
+
+### R3
+
+- Only setup functions take an `std.mem.Allocator`. Elsewhere, don't reach memory another way: no global allocator (`std.heap.page_allocator`, `smp_allocator`), none made on the spot (`state.allocator()`).
+- Name an allocator for what it is: `gpa` when you must free, `arena` when it all goes at once.
+
+```zig
+pub fn init(gpa: std.mem.Allocator, event_count: u32) error{OutOfMemory}!Queue {
+    assert(event_count <= event_count_max);
+    return .{ .events = try .initCapacity(gpa, event_count) };
+}
+
+pub fn push(queue: *Queue, event: Event) error{QueueFull}!void {
+    assert(queue.events.items.len <= queue.events.capacity);
+    if (queue.events.items.len == queue.events.capacity) return error.QueueFull;
+    queue.events.appendAssumeCapacity(event);
+}
+```
+
+- In tests, build large fixtures at compile time (`const chain = comptime testLongestChain();`), not on the stack.
+
+### R4
+
+- Simpler return types, in order: `void`, `bool`, `u32`, `?u32`, `!u32`.
+
+### R5
+
+- `std.debug.assert(x)` is `if (!x) unreachable`: a panic in Debug and ReleaseSafe, but **undefined behavior in ReleaseFast and ReleaseSmall**. Ship ReleaseSafe. A check that must hold in every mode is `if (!ok) @panic("why")`.
+- Its argument is evaluated in every mode.
+- Test code: `test` blocks, `test*` helpers, fuzz harnesses, `Test*` and `test_*` declarations, and files with tests but no `pub` declarations.
+
+```zig
+comptime {
+    assert(node_count_max <= std.math.maxInt(u16)); // Node indices are u16.
+    assert(@sizeOf(Header) == 64); // One cache line.
+}
+```
+
+### R6
+
+- The compiler rejects unused locals, shadowing and a never-mutated `var`. Mutable global state is a container-level `var`.
+
+### R7
+
+- No `catch {}`, no `else => {}` in an error switch, and no `_ = fallible();` without a comment.
+- `catch unreachable` and `else => unreachable` need a proof comment.
+- Every `pub fn` except `main` returns an explicit error set: `error{QueueFull}!void`, not `!void`.
+- `else => |e| return e` is fine; naming every error is better.
+- Prove `errdefer` cleanup with `std.testing.checkAllAllocationFailures`.
+
+### R8
+
+- Reflection is `@typeInfo`, `@Type` and `@field`. Prefer a concrete type or `comptime T: type` to `anytype` (S11).
+- No `@import("build_options")` unless asked. Translate C with `b.addTranslateC`, not `@cImport`.
+
+### R9
+
+- Slices, not `[*]T`; `[*c]T` only at the C boundary. No `**T`, `*[*]T` or `[*]*T`.
+- `@ptrCast`, `@intFromPtr`, `@ptrFromInt` and `@alignCast` each need an R9 exception.
+- No `*const fn`. `std`'s `Allocator`, `Io` and `Writer` are vtables: accept them, don't build more.
+
+```zig
+const Operation = enum { add, subtract };
+
+fn apply(operation: Operation, a: u32, b: u32) u32 {
+    return switch (operation) {
+        .add => a +% b,
+        .subtract => a -% b,
+    };
+}
+```
+
+### R10
+
+- `{{check}}` runs `zig build test` in Debug and with `-Doptimize=ReleaseSafe`, so the test step must use `b.standardOptimizeOption`.
+- Zig compiles only what is used: the root test calls `std.testing.refAllDecls(@This())`.
+- Allocation failure: `std.testing.checkAllAllocationFailures` with `std.testing.allocator`. Model tests seed from `std.testing.random_seed` (`--seed` replays). Fuzz tests use `std.testing.fuzz`. Inject failures with a test `std.Io` or a writer that fails after N bytes.
+
+### R11
+
+- Wrap with a trailing comma and let `zig fmt` lay it out.
+
+### R14
+
+- `@divExact`, `@divFloor` or `std.math.divCeil` instead of `/` when rounding matters (S5).
+
+### R15
+
+- `@prefetch(p, .{ .rw = .read, .locality = 3, .cache = .data })`, not `@prefetch(p, .{})`. Name a `?T` parameter so the call site shows what `null` means.
+
+### R16
+
+- Convert `usize` at the boundary with `@intCast`, after asserting the value fits.
+
+### R17
+
+- `camelCase` functions, `TitleCase` types, `snake_case` everything else. In a struct: fields, then types, then functions.
+
+### R19
+
+- Passing by value is cheap: Zig may pass by reference. Take `*const T` when you need the object's address, not for speed.
+
+```zig
+pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
+    replica.* = .{ .log = try .init(gpa), .state = .idle };
+}
+```
+
+### R22
+
+- A slice carries its length. `[*:0]const u8` is for C; convert with `std.mem.span` at the boundary.
+
+### R24
+
+- Put `defer x.deinit(gpa);` or `errdefer` on the line after the acquisition. `deinit` takes the allocator `init` took.
+
+### R25
+
+- `std.atomic.Value(T)` takes the ordering on each operation. Guard everything else with a `std.Io.Mutex`.
+
+## Tools
+
+| Command                   | What it does                                                                   |
+| ------------------------- | ------------------------------------------------------------------------------ |
+| `guardian lint [path...]` | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines   |
+| `guardian check`          | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing    |
+| `guardian baseline`       | Records today's counts in `guardian-baseline.txt`                              |
+| `zig build test`          | The project's own tests: the fast loop while you work                          |
+
+`guardian check` writes `.guardian/check-report.txt`. Mutation testing makes it slow, so run it when the work is done. guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
+
+## Zig notes
+
+Checked on 0.17.1. If the compiler disagrees, it is right: read the std source, and say which note is stale.
+
+- **`std.ArrayList(T)` is unmanaged:** `.empty` or `try .initCapacity(gpa, n)`, then `list.append(gpa, x)`, `list.deinit(gpa)`.
+- **Enum and integer conversion** is `@fromBackingInt` and `@backingInt`.
+- **`**` is gone:** `const filler: [n]u8 = @splat('x');`.
+- **`std.builtin` is now `std.lang`.** Optimize modes are `std.lang.Optimize` (`.debug`, `.safe`, `.fast`, `.small`); `mode == .Debug` doesn't compile.
+- **`std.mem.indexOf*` is `std.mem.find*`** (`find`, `findScalar`, `findAny`, `findPos`, `findLast`).
+- **`main` can take `init: std.process.Init`:** `init.gpa`, `init.arena`, `init.io`, `init.minimal.args`.
+- **File system calls take an `io`:** `std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true })`.
+- **`usingnamespace` and `async`/`await` are gone.**
+- **Formatting:** `{t}` prints an enum tag. `std.mem.trimStart`/`trimEnd` replace `trimLeft`/`trimRight`.
+- **Build:** `b.addTest(.{ .root_module = b.createModule(.{ ... }) })`; `b.addFmt` takes `LazyPath`s; forward arguments with `run.addPassthruArgs()`.
+- **Processes:** `std.process.run(gpa, io, .{ .argv = argv })` returns `.term`; `term.success()`.
+- **Fuzzing:** `fn (context, smith: *std.testing.Smith) anyerror!void`, drawing with `smith.slice`, `smith.value(T)` and `smith.eos()`. A `.corpus` entry seeds the fuzzer's choices, not your input bytes.

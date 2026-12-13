@@ -1,0 +1,44 @@
+# Plan
+
+## Decisions
+
+- **One standalone tool.** guardian runs on any source tree. A project needs nothing from it: no `tools/`, no build changes. At most it has an AGENTS.md (from `guardian agents`), and a `guardian-baseline.txt` if it adopted the rules late. Claude Code hooks go in the user's `~/.claude/settings.json` and call `guardian hook`, so they work in every project, wherever the session started.
+- **Written in Rust.** It parses Zig with tree-sitter (`tree-sitter-zig`), and Rust and C later the same way. It parallelises across files with threads. The Zig checks in `legacy/zig/tools/` get rewritten, not moved; their tests become language-neutral fixtures, so we know when the rewrite matches.
+- **Zig first.** Rust and C come once Zig's analyser is in daily use.
+- **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit. The generated AGENTS.md and the analyser both read it.
+- **guardian runs the project's own tests.** It doesn't own them: `guardian check` runs `zig build test` in Debug and with `-Doptimize=ReleaseSafe`.
+
+## Speed budgets
+
+Feedback has to be fast enough that nobody waits for it. Each check runs at the point where it's cheap enough.
+
+| When                             | What                                                       | Budget          |
+| -------------------------------- | ---------------------------------------------------------- | --------------- |
+| Each edit (hook, editor on save) | One file: parse, every per-file rule                       | < 50 ms         |
+| Each shell command or commit     | Changed files, in parallel, with unchanged results cached  | < 500 ms        |
+| On demand / `guardian watch`     | Recursion across files, from an index of the parsed source | < 1 s           |
+| `guardian check`, before done    | Tests in both modes, IR call graph, mutation testing, fuzz | seconds–minutes |
+
+- Results are cached in `.guardian/` by content hash.
+- Mutation testing touches only changed functions, runs mutants in parallel, and filters tests where it can.
+- Each finding gives `file:line:col`, ID, title and the registry's hint. The hook puts rule findings first and caps the count.
+- `guardian bench` times each step on a fixed sample, and its test fails when a budget is broken.
+
+## Phases
+
+1. **Done.** Repository with zig-guardrails' history; the old template moved to `legacy/zig`; the duplicate `zig-power-of-ten.md` removed.
+2. **Done.** Registry, rules rewritten (the Zig AGENTS.md is about 30% shorter, with R22, R24 and R25 added), unified suggestion IDs, and the `guardian agents` generator.
+3. **Core.** `guardian lint | check | hook | baseline`. Findings, exception comments, baseline, `--changed` (git diff), the Claude hook and Stop-hook protocols, the report, the cache, parallel files.
+4. **Zig checks.**
+    - Turn the tests in `legacy/zig/tools/{tidy,errors}.zig` into fixtures: Zig snippets with their expected findings.
+    - Confirm `tree-sitter-zig` parses 0.17 syntax across them. This is the gate: if it can't, decide then between patching the grammar and another parser.
+    - Rewrite the checks until every fixture passes.
+5. **Whole program.** The fast cross-file recursion index, then the LLVM IR call graph (recursion, stack frames, deepest chain) in `check`.
+6. **Mutation and fuzzing** in `check`, with the speedups above.
+7. **Integration.**
+    - `guardian init zig` writes AGENTS.md, CLAUDE.md and a starter, and replaces the fish `init --zig`.
+    - User-level hooks.
+    - A pre-commit hook running `guardian lint --changed`.
+8. **Retire** `legacy/zig` and `/Volumes/Code/zig-guardrails`.
+
+Later: Rust (`rust` column of the registry, Clippy output mapped onto IDs), then C (compiler warnings and sanitizers mapped the same way). `/Volumes/Code/rust-guardrails` and `c-guardrails` stay as they are until then.
