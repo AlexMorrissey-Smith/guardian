@@ -1,0 +1,1 @@
+fn f() { let c = tokio::sync::mpsc::channel(8); }

@@ -105,6 +105,7 @@ cargo +nightly fuzz run zig_lint corpus/zig_lint seeds/zig_lint -- -max_total_ti
 | Target     | What it feeds arbitrary text to                                                     |
 | ---------- | ----------------------------------------------------------------------------------- |
 | `zig_lint` | The whole Zig lint and mutant selection; findings and mutants must stay in the file |
+| `rust_lint` | The whole Rust lint: the comment lexer, `syn` and the ported checks |
 | `git_diff` | The `git diff -U0` parser; changed ranges must be 1-based and in order              |
 | `llvm_ir`  | The LLVM IR parser and the call-graph analysis                                      |
 | `baseline` | The `guardian-baseline.txt` parser                                                  |

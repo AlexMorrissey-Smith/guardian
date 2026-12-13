@@ -177,16 +177,16 @@ pub struct Comment<'a> {
     pub text: &'a str,
 }
 
-/// Every finding in one file's source, after exceptions, sorted by place.
-pub fn lint(registry: &Registry, language: Language, text: &str) -> Vec<Finding> {
+/// Every finding in one file's source, after exceptions, sorted by place. `path` is the
+/// file's project-relative path, which some languages read (Rust's test files).
+pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> Vec<Finding> {
     let comments = match language {
         Language::Zig => zig::comments(text),
         Language::Rust => rust::comments(text),
     };
     let mut findings = match language {
         Language::Zig => zig::check(registry, text, &comments),
-        // The syn-based checks are Rust phase 4; until then, only the shared checks below.
-        Language::Rust => Vec::new(),
+        Language::Rust => rust::check(registry, path, text),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
@@ -243,7 +243,7 @@ mod tests {
 
     fn ids(text: &str) -> Vec<&'static str> {
         let registry = registry::load().expect("the shipped registry is valid");
-        lint(&registry, Language::Zig, text)
+        lint(&registry, Language::Zig, "src/fixture.zig", text)
             .iter()
             .map(|finding| finding.id)
             .collect()
@@ -300,37 +300,35 @@ mod tests {
         );
     }
 
-    /// Every fixture in tests/fixtures/zig gets exactly the findings the legacy Zig tidy
-    /// gave it, by line and ID: `<name>.expected` holds tidy's output, one `line ID` a line.
-    #[test]
-    fn fixtures_match_the_legacy_tidy() {
+    /// Lints every fixture in `tests/fixtures/<language>` as a file at `path`, and compares
+    /// with `<name>.expected`: the legacy tool's findings on it, one `line ID` a line. Returns
+    /// how many fixtures it checked, and a description of each that differs.
+    fn fixture_failures(language: Language, extension: &str, path: &str) -> (usize, Vec<String>) {
         let registry = registry::load().expect("the shipped registry is valid");
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zig");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(language.name());
         let mut entries: Vec<_> = std::fs::read_dir(&directory)
             .expect("the fixtures exist")
             .flatten()
             .map(|entry| entry.path())
+            .filter(|file| file.extension().is_some_and(|found| found == extension))
             .collect();
         entries.sort();
         let mut failures = Vec::new();
-        let mut checked = 0;
-        for path in entries
-            .iter()
-            .filter(|path| path.extension().is_some_and(|extension| extension == "zig"))
-        {
-            let text = std::fs::read_to_string(path).expect("a fixture is readable");
-            let expected_text = std::fs::read_to_string(path.with_extension("expected"))
+        for fixture in &entries {
+            let text = std::fs::read_to_string(fixture).expect("a fixture is readable");
+            let expected_text = std::fs::read_to_string(fixture.with_extension("expected"))
                 .expect("each fixture has expectations");
             let mut expected: Vec<String> = expected_text.lines().map(str::to_owned).collect();
-            let mut found: Vec<String> = lint(&registry, Language::Zig, &text)
+            let mut found: Vec<String> = lint(&registry, language, path, &text)
                 .iter()
                 .map(|finding| format!("{} {}", finding.line, finding.id))
                 .collect();
             expected.sort();
             found.sort();
-            checked += 1;
             if found != expected {
-                let name = path
+                let name = fixture
                     .file_name()
                     .expect("a fixture has a name")
                     .to_string_lossy();
@@ -339,7 +337,28 @@ mod tests {
                 ));
             }
         }
+        (entries.len(), failures)
+    }
+
+    /// Every Zig fixture gets exactly the legacy Zig tidy's findings, by line and ID.
+    #[test]
+    fn zig_fixtures_match_the_legacy_tidy() {
+        let (checked, failures) = fixture_failures(Language::Zig, "zig", "src/fixture.zig");
         assert!(checked >= 28, "only {checked} fixtures found");
+        assert!(
+            failures.is_empty(),
+            "{} fixture(s) differ:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// Every Rust fixture, taken from rust-guardrails' tests, gets exactly the legacy
+    /// `cargo xtask tidy`'s findings, by line and ID.
+    #[test]
+    fn rust_fixtures_match_the_legacy_tidy() {
+        let (checked, failures) = fixture_failures(Language::Rust, "rs", "src/fixture.rs");
+        assert!(checked >= 100, "only {checked} fixtures found");
         assert!(
             failures.is_empty(),
             "{} fixture(s) differ:\n{}",
@@ -391,7 +410,7 @@ mod tests {
             let fixture = random.below(fixtures.len());
             let text = random.mutate(&fixtures[fixture], &PIECES);
             let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::Zig, &text) {
+            for finding in lint(&registry, Language::Zig, "src/fixture.zig", &text) {
                 assert!(
                     (1..=lines).contains(&finding.line),
                     "GUARDIAN_SEED={seed}: {finding:?}"
@@ -406,6 +425,49 @@ mod tests {
                     text.get(mutant.start..mutant.end),
                     Some(mutant.original.as_str()),
                     "GUARDIAN_SEED={seed}"
+                );
+            }
+        }
+    }
+
+    /// Seeded random edits of every Rust fixture, through the lexer, syn and the checks:
+    /// nothing panics, and findings point inside the file.
+    #[test]
+    fn fuzz_rust_lint() {
+        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        const PIECES: [&str; 14] = [
+            "fn ", "{", "}", "(", ")", "\"", "'", "//", "/*", "*/", "r#\"", "\\\n", "loop ",
+            "impl ",
+        ];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rust");
+        let fixtures: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "rs")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect();
+        let base = fuzz_seed();
+        for run in 0..fuzz_runs() {
+            let seed = base.wrapping_add(run);
+            let mut random = Random::new(seed);
+            let fixture = random.below(fixtures.len());
+            let text = random.mutate(&fixtures[fixture], &PIECES);
+            let lines = text.lines().count() + 1;
+            for finding in lint(&registry, Language::Rust, "src/fuzz.rs", &text) {
+                assert!(
+                    (1..=lines).contains(&finding.line),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+                assert!(
+                    finding.line_last >= finding.line,
+                    "GUARDIAN_SEED={seed}: {finding:?}"
                 );
             }
         }

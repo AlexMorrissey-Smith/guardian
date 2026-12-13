@@ -6,8 +6,16 @@ publish = false
 description = "Power of Ten rules for Zig, Rust and C: one analyser, run on any source tree."
 
 [dependencies]
+proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
+quote = { version = "1.0.47", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
+syn = { version = "3", default-features = false, features = [
+	"full",
+	"parsing",
+	"printing",
+	"visit",
+] }
 toml = "1.2.3"
 tree-sitter = "0.27.2"
 tree-sitter-zig = "1.1.2"

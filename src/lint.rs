@@ -257,7 +257,7 @@ pub fn lint_file(registry: &Registry, root: &Path, path: &str) -> FileFindings {
         return file;
     };
     match read(&root.join(path)) {
-        Ok(text) => file.findings = languages::lint(registry, language, &text),
+        Ok(text) => file.findings = languages::lint(registry, language, path, &text),
         Err(error) => file.notes.push(error),
     }
     file

@@ -1,0 +1,2 @@
+    assert!(a > 0);
+    assert!(a < 9);

@@ -83,10 +83,16 @@ What rust-guardrails had (now `legacy/rust`):
     - **Parity on 60 registry crates (2,159 files):** R11 matches legacy exactly (6,541 findings). R20 is 363 against 362; the extra is a TODO in a `/* */` comment, which legacy never read. The comparison found a lexer bug, fixed: a `\` line continuation in a string lost a line.
     - Speed: 10 ms for a 43,991-line file, 192 ms for all 2,159 files.
     - **For phase 4:** legacy `tidy` aborts the whole run on the first file `syn` can't parse, as Rust's std (unstable syntax) shows. guardian must report a parse failure per file and carry on.
-4. **The per-file checks.**
-    - Port `lint.rs` and `errors.rs`, and turn the 23 legacy tests into fixtures holding the legacy tool's own findings.
-    - The parity gate: compare guardian with the legacy `cargo xtask tidy` on Rust's standard library source and a sample of the 61,564 registry files, as with Zig's std.
-    - Confirm the edit hook stays under 50 ms.
+4. **Done.** The per-file checks.
+    - The legacy `lint.rs` and `errors.rs` are ported onto `syn`, in `src/languages/rust/`: R1–R9, R12 and S1–S4, S6–S10, S16–S18. Limits and setup names come from the registry; R11, R20 and exceptions are the shared code. Test files are told by path (`tests/`, `tests.rs`, `*_tests.rs`).
+    - **Fixtures:** every string snippet in the 23 legacy tests, pulled out with `syn` and run through the legacy tool, is in `tests/fixtures/rust` with its findings. All 108 match.
+    - **Parity on 60 registry crates (2,159 files):**
+        - All 37,786 legacy rule findings match. guardian has one extra, a TODO in a block comment.
+        - All 21,737 suggestions match exactly.
+    - **Unparsable files:** legacy stops at the first file `syn` can't parse. guardian gives such a file only the shared checks and carries on. Rust's std is 3,004 files, of which 3 are unparsable (unstable syntax), and it lints in 628 ms.
+    - **Speed:** the edit hook takes 5.8 ms on a 2,085-line file. The largest std file (62,676 lines) takes 139 ms.
+    - **Fuzzing:** a `rust_lint` fuzz target and a seeded test. Under cargo-fuzz's `--cfg fuzzing`, proc-macro2 tracks no span locations, so every line is 0. guardian now treats that as line 1 instead of panicking. 3 million inputs, no crash.
+    - Columns are 1 for Rust findings: the legacy checks report lines only. Columns from spans are a possible follow-up.
 5. **Clippy** in `check`:
     - The lint set as flags, and the lint-to-ID table in the registry.
     - Findings in guardian's report format.

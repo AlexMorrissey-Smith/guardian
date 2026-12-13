@@ -44,3 +44,10 @@ path = "fuzz_targets/baseline.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rust_lint"
+path = "fuzz_targets/rust_lint.rs"
+test = false
+doc = false
+bench = false

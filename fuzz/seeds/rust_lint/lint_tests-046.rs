@@ -1,0 +1,1 @@
+pub fn f() -> anyhow::Result<()> { g() }

@@ -19,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
     };
     // tree-sitter counts a final line with no newline, and the line after a final newline.
     let lines = text.lines().count() + 1;
-    for finding in languages::lint(&REGISTRY, Language::Zig, text) {
+    for finding in languages::lint(&REGISTRY, Language::Zig, "src/fuzz.zig", text) {
         assert!(
             (1..=lines).contains(&finding.line),
             "{finding:?} in {lines} lines"

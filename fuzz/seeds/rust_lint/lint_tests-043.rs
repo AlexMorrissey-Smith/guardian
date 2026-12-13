@@ -1,0 +1,1 @@
+thread_local! { static X: u32 = 0; }

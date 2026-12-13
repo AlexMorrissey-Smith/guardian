@@ -1,0 +1,1 @@
+struct S { node: Rc<Node> }

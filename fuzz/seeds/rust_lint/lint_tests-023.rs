@@ -1,0 +1,1 @@
+fn f() { let c = std::sync::mpsc::channel(); }

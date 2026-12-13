@@ -1,0 +1,1 @@
+impl Visit for V { fn visit_type_ptr(&mut self) {} }

@@ -1,0 +1,1 @@
+fn f() { match g() { Ok(x) => h(x), Err(_) => {} } }

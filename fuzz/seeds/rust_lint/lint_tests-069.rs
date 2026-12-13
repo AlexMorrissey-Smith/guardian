@@ -1,0 +1,1 @@
+fn f(a: u8) { if a == 1 {} else if a == 2 {} else {} }
