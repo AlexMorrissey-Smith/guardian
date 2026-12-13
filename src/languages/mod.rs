@@ -127,16 +127,11 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
 
 pub fn capabilities(language: Language) -> Capabilities {
     match language {
-        Language::Zig | Language::Rust => Capabilities {
+        // Every language guardian has so far runs every step; C may start with fewer.
+        Language::Zig | Language::Rust | Language::Python => Capabilities {
             call_graph: true,
             mutation: true,
             fuzzing: true,
-        },
-        // Python's mutation testing and fuzzing are phase 5.
-        Language::Python => Capabilities {
-            call_graph: true,
-            mutation: false,
-            fuzzing: false,
         },
     }
 }
@@ -160,12 +155,13 @@ pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate:
     match language {
         Language::Zig => zig::mutants(text),
         Language::Rust => rust::mutants(path, text),
-        Language::Python => Vec::new(),
+        Language::Python => python::mutants(path, text),
     }
 }
 
 /// Asserts that `mutant` points at the text it replaces: the token itself, or for a
-/// replaced body (labelled `fn <name> { … }`), a braced block. For fuzzing; `context` goes
+/// replaced body (labelled `fn <name> { … }` or `def <name>: …`), a braced block or a
+/// Python block. For fuzzing; `context` goes
 /// in the failure message, to replay it.
 pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
     assert!(mutant.start < mutant.end, "{context}: {mutant:?}");
@@ -174,6 +170,11 @@ pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
     if mutant.original.starts_with("fn ") {
         assert!(
             replaced.is_some_and(|body| body.starts_with('{') && body.ends_with('}')),
+            "{context}: {mutant:?}"
+        );
+    } else if mutant.original.starts_with("def ") {
+        assert!(
+            replaced.is_some_and(|body| !body.trim().is_empty()),
             "{context}: {mutant:?}"
         );
     } else {
@@ -201,7 +202,35 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
     match language {
         Language::Zig => zig::test_commands(build_root),
         Language::Rust => vec![vec!["cargo".to_owned(), "test".to_owned()]],
-        Language::Python => Vec::new(),
+        Language::Python => python::tools::Environment::find(build_root).map_or_else(
+            |_| Vec::new(),
+            |environment| vec![environment.test_command()],
+        ),
+    }
+}
+
+/// Environment variables for a test run in a mutation worker's copy at `copy`. Python's
+/// tests import the copy, not an editable install of the original, and write no bytecode:
+/// a mutant the same size as the original, written in the same second, would otherwise run
+/// stale `.pyc` files.
+pub fn test_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
+    match language {
+        Language::Zig | Language::Rust => Vec::new(),
+        Language::Python => {
+            let mut paths = Vec::new();
+            if copy.join("src").is_dir() {
+                paths.push(copy.join("src"));
+            }
+            paths.push(copy.to_path_buf());
+            let joined = std::env::join_paths(paths).map_or_else(
+                |_| String::new(),
+                |joined| joined.to_string_lossy().into_owned(),
+            );
+            vec![
+                ("PYTHONPATH".to_owned(), joined),
+                ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
+            ]
+        }
     }
 }
 
@@ -211,7 +240,8 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
         Language::Zig => zig::is_compile_error(output),
         // rustc reports `error[E0308]: ...`, then Cargo says the crate didn't compile.
         Language::Rust => output.contains("error[E") || output.contains("error: could not compile"),
-        Language::Python => false,
+        // A mutant that doesn't parse fails at import.
+        Language::Python => output.contains("SyntaxError") || output.contains("IndentationError"),
     }
 }
 
@@ -239,7 +269,7 @@ pub fn fuzz_commands(
             .into_iter()
             .collect(),
         Language::Rust => rust::fuzz_commands(root, sources, runs),
-        Language::Python => Vec::new(),
+        Language::Python => python::tools::fuzz_commands(root, sources),
     }
 }
 

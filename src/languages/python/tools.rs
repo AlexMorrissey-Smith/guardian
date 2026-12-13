@@ -129,6 +129,24 @@ fn on_path(name: &str) -> bool {
     })
 }
 
+/// The fuzz run for a build whose sources are `sources`: its `test_fuzz_*` tests, through
+/// the same runner as the other tests. `fuzz::run` passes `FUZZ_RUNS`. None when there are no
+/// fuzz tests, or no Python to run them (the test step has failed already).
+pub fn fuzz_commands(build_root: &Path, sources: &[String]) -> Vec<crate::languages::FuzzCommand> {
+    if !sources.iter().any(|text| text.contains("def test_fuzz_")) {
+        return Vec::new();
+    }
+    let Ok(environment) = Environment::find(build_root) else {
+        return Vec::new();
+    };
+    let mut argv = environment.test_command();
+    argv.extend(["-k".to_owned(), "fuzz".to_owned()]);
+    vec![crate::languages::FuzzCommand {
+        name: String::new(),
+        argv,
+    }]
+}
+
 /// Whether the tests ran and passed. pytest and unittest both exit with 5 when they found
 /// no tests, which passes, as `cargo test` with none does.
 pub fn tests_passed(status: Option<i32>) -> bool {

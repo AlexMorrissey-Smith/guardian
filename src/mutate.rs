@@ -330,6 +330,7 @@ fn choose_command(
         let started = Instant::now();
         let output = Command::new(&command[0])
             .args(&command[1..])
+            .envs(languages::test_environment(language, build_root))
             .current_dir(build_root)
             .output()
             .map_err(|error| format!("{}: {error}", command[0]))?;
@@ -387,6 +388,7 @@ fn run_tests(language: Language, copy: &Path, command: &[String], timeout: Durat
     let mut process = Command::new(&command[0]);
     process
         .args(&command[1..])
+        .envs(languages::test_environment(language, copy))
         .current_dir(copy)
         .stdout(Stdio::null())
         .stderr(stderr_file);

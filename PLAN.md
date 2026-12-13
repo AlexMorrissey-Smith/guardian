@@ -34,25 +34,21 @@ The details are in the git history.
     - **Per-file checks** on tree-sitter-python, with 22 fixtures. CPython's `Lib/` lints in 0.5 s.
     - **In `check`:** the tests under `-X dev -W error`, Ruff and `ruff format` (with `--isolated` when the project has no Ruff config), and mypy `--strict`. They run from the project's `.venv`, made by `uv sync` for a uv project.
     - **Call graph** from the source, across modules: CPython's `Lib/` in 1.2 s.
+- **Python, phase 5:**
+    - **Mutants from tree-sitter-python:** the usual operator and `0`/`1` flips, `True`/`False`, a compared string to `""` or `"x"`, and whole-body replacement for `-> bool` and `-> None` functions.
+    - **Test runs:** each worker's tests import its copy (`PYTHONPATH`, ahead of an editable install), and write no bytecode, so a same-size mutant can't run a stale `.pyc`.
+    - **Fuzzing:** `test_fuzz_*` tests run with `-k fuzz` and `FUZZ_RUNS`.
+    - **Against mutmut 3** on a sample project, guardian ran 8 mutants in 1.2 s and mutmut 20 in 1.5 s. guardian's 2 survivors are both real gaps that mutmut also finds. mutmut's other survivors change `assert` conditions or constants other than `0`/`1`, which guardian leaves alone.
 
-## Now: Python phase 5, mutation testing and fuzzing
+## Now: Python phase 6, integration
 
-- **Mutants from tree-sitter-python**, in the changed functions only, as for the other languages:
-    - the operator flips: `and`/`or`, comparisons, `+`/`-`;
-    - the constant swaps: `0`/`1` and `True`/`False`;
-    - whole-body replacement, as for Rust: a `-> bool` body becomes `return True` and `return False`, and a `-> None` body becomes `pass`, which finds functions no test calls.
-    - Not mutated: test code, `assert` statements, `__repr__`/`__str__`, and `if __name__ == "__main__":`.
-- **Cheap per mutant:** there is no build, so each mutant costs one test run, in a worker copy that holds the sources. The test command is the one `check` runs. A mutant that doesn't parse is a compile error, not a kill.
-- **Fuzzing:** `fuzz_*` and `test_fuzz_*` tests, run with `FUZZ_RUNS` through the same test runner. Hypothesis tests run as ordinary tests.
-- **Measure against mutmut** on a sample project: mutants found, survivors, time.
+- `guardian init python` writes `pyproject.toml`, with its Ruff, mypy and pytest settings generated from the registry, as Rust's lints are.
+- It also writes a `src/<package>/` layout with `__main__.py`, `tests/test_no_alloc.py` (`tracemalloc`), AGENTS.md, CLAUDE.md and `.gitignore`.
+- The pre-commit hook runs `ruff format --check` and `guardian lint --changed`.
+- Fish gets `init --python`.
 
 ## Next
 
-- **Python phase 6, integration:**
-    - `guardian init python` writes `pyproject.toml`, with its Ruff, mypy and pytest settings generated from the registry, as Rust's lints are.
-    - It also writes a `src/<package>/` layout with `__main__.py`, `tests/test_no_alloc.py` (`tracemalloc`), AGENTS.md, CLAUDE.md and `.gitignore`.
-    - The pre-commit hook runs `ruff format --check` and `guardian lint --changed`.
-    - Fish gets `init --python`.
 - **C:** per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's are, and the IR call graph from clang. `/Volumes/Code/c-guardrails` is retired at the end.
 
 ## Known gaps and possible follow-ups
