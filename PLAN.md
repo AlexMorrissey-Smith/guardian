@@ -6,7 +6,7 @@
 - **Written in Rust.** It parallelises across files with threads. A language's legacy checks are rewritten, not moved, and their tests become fixtures recording the legacy tool's own findings, so we know when the rewrite matches.
 - **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit. The generated AGENTS.md and the analyser both read it.
 - **guardian runs the project's own tests.** It doesn't own them.
-- **One language at a time.** Zig is done. Rust is next, then C.
+- **One language at a time.** Zig and Rust are done. Python is next, then C.
 
 ## Speed budgets
 
@@ -38,9 +38,9 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 7. **Integration.** `guardian init zig` (starter is `src/main.zig` only), the pre-commit hook, `guardian hooks --install`, and fish `init --zig` calling guardian.
 8. **Retired** `legacy/zig` and the zig-guardrails checkout (in the Trash).
 
-## Rust: next
+## Rust: done
 
-What rust-guardrails had (now `legacy/rust`):
+What rust-guardrails had (in `legacy/rust` until phase 9):
 
 - **Per-file linter:** `tools/xtask/src/lint.rs` (1,118 lines, on `syn`), `errors.rs` (S16–S18) and `tidy.rs` (baseline, `--changed`, hooks), with 23 tests.
 - **Clippy** with the `all` and `pedantic` groups plus a list of restriction lints, set in `Cargo.toml`'s `[lints]` and `clippy.toml`.
@@ -124,13 +124,60 @@ What rust-guardrails had (now `legacy/rust`):
         - For both languages, an existing `.gitignore` now gains the template's missing lines (`.guardian/`, build output) instead of being left as it is.
     - A new project passes its own `guardian check`: init in 1.6 s, check in 1.3 s. A test keeps it so.
     - Fish `init --rust` calls `guardian init rust`, as `init --zig` does; the rust-guardrails version is kept as `__init_lang_rust.fish.before-guardian`.
-9. **Retire** `legacy/rust` and the rust-guardrails checkout. Its GitHub repository stays as it is unless you choose otherwise.
+9. **Done.** Retired `legacy/rust`: nothing in guardian built from it or read it, and its findings live on in the fixtures. Its history stays in git (merge `2f455b3`). The rust-guardrails checkout and GitHub repository went in phase 1.
 
 ### Open questions, to settle as we reach them
 
 - **Mutation speed.** If Rust mutation testing is still far slower than Zig's after per-worker target directories, the fallbacks are fewer mutants (changed lines rather than changed functions) or `cargo test` filtered to the changed module.
 - **New dependencies.** `rustc-demangle` for the call graph. Anything else needs agreeing first.
 
+## Python: next
+
+There is no legacy tool to port, so the checks are written from the rules, and fixtures record what each must find. The shape follows Rust: a fast per-file pass for the hooks, and the slow tools in `check`.
+
+### How the rules map
+
+Python is dynamic and garbage-collected, so some rules change meaning and a few become review only. `rules/python.md` says how each applies.
+
+- **Kept as they are:** R1, R2, R4, R5, R11, R12, R13, R14, R15, R17, R18, R20, and the suggestions that read syntax (S1–S4, S9, S10, S13, S16, S17).
+- **R1:** recursion within a file from the syntax tree, and across modules from a call graph built from the source (below). Recursive data needs no rule: Python's own structures don't recurse on drop.
+- **R2:** `while True`, `itertools.count`, `cycle` and `repeat` without a bound, and queues made without a `maxsize` (`queue.Queue()`, `asyncio.Queue()`, `collections.deque()` with no `maxlen`).
+- **R3 becomes "bounded memory":** Python allocates on almost every line, so the rule can't be per-call. Collections are made with their bound in setup, and nothing grows past it. A `tests/test_no_alloc.py` from `guardian init python` uses `tracemalloc` to fail when a hot path's memory grows after setup, as `no_alloc.rs` does for Rust.
+- **R5 and `-O`:** `python -O` strips `assert`, so the rule says never run with `-O` or `PYTHONOPTIMIZE`, and `check` runs the tests with assertions on. Assertion density counts `assert` statements, as in the other languages.
+- **R6:** module-level mutable state (a list, dict or set at module level, or a name rebound after import), and the `global` and `nonlocal` statements.
+- **R7:** a bare `except:`, an `except` whose body is only `pass` or `...`, `except Exception` or `BaseException` that doesn't re-raise, and results discarded from functions that return errors. Public functions raise specific exception classes.
+- **R8 is metaprogramming:** `eval`, `exec`, `compile`, `__import__`, `importlib.import_module` with a computed name, metaclasses, `globals()` and `locals()` written to, `setattr` and `getattr` with a computed name, and monkeypatching a module or class from outside it.
+- **R9 becomes "dispatch the reader can follow":** no callables stored in containers for dispatch by key (a dict of functions), and no `typing.Any`. A `match` over an enum replaces the table. Passing a function to `map`, `sorted` or a callback parameter is fine, as closures are in Rust.
+- **R10:** the tests pass under `python -X dev -W error` (warnings fail, as Rust's do), and Ruff, `ruff format --check` and mypy `--strict` are clean.
+- **R16 becomes "fully typed":** every function annotated, mypy `--strict`, no `Any`, and conversions from outside data checked (`int(text)` inside a `try`, or a parser that returns an error).
+- **R19, R21–R25:** review, or not applicable; the registry says which.
+- **Suggestions:** S5 (`/` where both sides are `int`, when the type is visible), S7 (two adjacent parameters of the same type), S8 doesn't apply, S11 (an unannotated or `Any` parameter), S14 doesn't apply, S18 (an `except` path after a change to `self`), S23 (indexing that can raise `IndexError`, as advice from Ruff where it has a rule).
+
+### Approach
+
+- **Parse with tree-sitter-python.** It is the official grammar, it keeps comments as nodes (so exceptions and R20 need no separate lexer), and it recovers from errors, so a half-typed file still gets checked in the edit hook. The Zig checks already run on tree-sitter, so the plumbing exists.
+- **Exceptions:** `# <ID> exception: <reason>` comments, on the line or above it, and file-wide ones in the comments at the top of the module. For Ruff, `# noqa: <code>` must carry `<ID> exception:` in the same comment, as `#[expect]` must for Clippy. The same goes for mypy's `# type: ignore[<code>]`. A bare `# noqa` or `# type: ignore` is R10.
+- **Ruff is Python's Clippy.** `check` runs `ruff check --output-format=json` with guardian's rule selection passed as flags, so a project needs no Ruff config. A registry table maps each Ruff code to its rule ID, as the Clippy table does; an unmapped code counts as R10. Ruff takes milliseconds, so the edit hook could run it too: measure it in phase 3 and decide.
+- **mypy `--strict`** runs in `check` only: it takes seconds. pyright or ty can come later if mypy is too slow; mypy is the one most projects already have.
+- **Finding the tools:** a project's own environment first, `uv run` when there is a `uv.lock`, then `.venv/bin/`, then `PATH`. guardian never installs anything into the project.
+- **Finding the build root:** the nearest `pyproject.toml`, else `setup.py` or `setup.cfg`. Detection skips `.venv`, `venv`, `__pycache__`, `site-packages`, `build`, `dist`, `.tox` and `.mypy_cache`.
+- **Call graph from the source, not IR.** CPython has no LLVM IR. guardian resolves calls across the project's modules from the syntax trees: plain names, `module.name` after an import, `from module import name`, and `self.method` within a class. That feeds the existing Tarjan analysis for R1. It can't see calls through values (a function passed in), which review covers. There are no stack arrays, so R3 and S14 don't come from it.
+- **Mutation testing is cheap here:** no build step, so each mutant costs one test run. The mutants are Zig's and Rust's (`and`/`or`, comparisons, `+`/`-`, `0`/`1`), plus `True`/`False`, and whole-body replacement for `bool` and `None` functions. Worker copies hold the sources only.
+- **Fuzzing:** `fuzz_*` and `test_fuzz_*` tests driven by `FUZZ_RUNS`, as in Rust, needing no dependency. Hypothesis tests run as ordinary tests; a Hypothesis profile with more examples can come later.
+- **No parity target, so other checks of correctness:**
+    - Every check gets fixtures that must find exactly what their `.expected` file lists, and fixtures that must find nothing.
+    - All of CPython's `Lib/` must parse without a crash, inside the speed budget.
+    - A seeded fuzz test and a cargo-fuzz target run every check on random edits, as for Zig and Rust.
+
+### Phases
+
+1. **Rules.** `rules/python.md`, a `python` column on every registry entry, Python's limits and setup prefixes, and the generated `docs/AGENTS.python.md`. Plumbing: `Language::Python`, `.py` detection, the build roots, and every capability off until its phase.
+2. **Per-file checks** on tree-sitter-python: every rule and suggestion above that syntax can see, comment exceptions, the baseline and `--changed`. Fixtures for each check, CPython's `Lib/` for crashes and speed, and the fuzz targets.
+3. **Check-time tools:** Ruff (codes mapped to IDs, `noqa` reasons checked), `ruff format --check`, mypy `--strict`, and the tests under `python -X dev -W error` with pytest, or `unittest` when the project has no pytest. Tool discovery through `uv`, `.venv` and `PATH`.
+4. **Call graph** from the source: cross-module recursion (R1) and the deepest call chain.
+5. **Mutation testing and fuzzing,** measured against mutmut on a sample project.
+6. **Integration:** `guardian init python` writes `pyproject.toml` (Ruff, mypy and pytest settings, generated from the registry as Rust's lints are), a `src/<package>/` layout with `__main__.py`, `tests/test_no_alloc.py`, AGENTS.md, CLAUDE.md, `.gitignore` and the pre-commit hook (`ruff format --check`, `guardian lint --changed`). Fish gets `init --python`.
+
 ## C: later
 
-After Rust. The same shape: per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's will be, the IR call graph from clang, and `/Volumes/Code/c-guardrails` retired at the end.
+After Python. The same shape: per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's will be, the IR call graph from clang, and `/Volumes/Code/c-guardrails` retired at the end.

@@ -1,3 +1,0 @@
-[alias]
-# The build script equivalent: `cargo xtask test`, `cargo xtask tidy`, `cargo xtask mutate`.
-xtask = "run --quiet --package xtask --"

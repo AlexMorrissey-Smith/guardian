@@ -1,9 +1,0 @@
-# R3: a stack array of 4 KiB or more fails. Put it in the struct that owns it.
-array-size-threshold = 4096
-# R15 / S7: more than two bool parameters asks for an options struct.
-max-fn-params-bools = 2
-# Tests may unwrap: a panic is how a test fails.
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-print-in-tests = true
-allow-dbg-in-tests = false

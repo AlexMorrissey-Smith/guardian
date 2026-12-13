@@ -1,3 +1,0 @@
-# R11: lines are 100 columns or fewer. tidy also checks the strings and comments rustfmt can't wrap.
-max_width = 100
-edition = "2024"
