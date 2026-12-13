@@ -26,7 +26,7 @@ value = int(text)  # noqa: PLW2901  # R6 exception: the loop variable is refined
 
 ### R1
 
-- That includes recursion through methods, `functools.partial` and callbacks, which the call graph can't follow.
+- That includes recursion through callbacks, `functools.partial`, and calls on variables or attributes, which the call graph can't follow. It does follow `self.`, `super()` and imported names across modules.
 - Python's own data structures don't recurse when they are freed, so a recursive type is fine. Walking it recursively is not: walk it with an explicit stack.
 - `sys.setrecursionlimit` is never the fix.
 

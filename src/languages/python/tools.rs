@@ -341,23 +341,8 @@ fn mypy_targets(project: &Project, build_root: &Path) -> Result<Vec<String>, Str
     if configured {
         return Ok(Vec::new());
     }
-    let build = project
-        .relative(build_root)
-        .ok_or("the build root is outside the project")?;
-    let pathspec = if build == "." {
-        "*.py".to_owned()
-    } else {
-        format!("{build}/*.py")
-    };
-    let sources = project.sources(&[pathspec])?;
-    let prefix = if build == "." {
-        String::new()
-    } else {
-        format!("{build}/")
-    };
-    let targets: BTreeSet<String> = sources
+    let targets: BTreeSet<String> = build_sources(project, build_root)?
         .iter()
-        .filter_map(|path| path.strip_prefix(&prefix))
         .filter_map(|path| path.split('/').next())
         .map(str::to_owned)
         .collect();
@@ -365,6 +350,25 @@ fn mypy_targets(project: &Project, build_root: &Path) -> Result<Vec<String>, Str
         return Err("no Python files for mypy to check".to_owned());
     }
     Ok(targets.into_iter().collect())
+}
+
+/// The project's Python files under the build root, relative to it. Generated folders
+/// (virtual environments, caches) and git-ignored files are left out.
+pub fn build_sources(project: &Project, build_root: &Path) -> Result<Vec<String>, String> {
+    let build = project
+        .relative(build_root)
+        .ok_or("the build root is outside the project")?;
+    let (pathspec, prefix) = if build == "." {
+        ("*.py".to_owned(), String::new())
+    } else {
+        (format!("{build}/*.py"), format!("{build}/"))
+    };
+    Ok(project
+        .sources(&[pathspec])?
+        .iter()
+        .filter_map(|path| path.strip_prefix(&prefix))
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Whether `[tool.mypy]` in pyproject.toml names the files to check.

@@ -132,9 +132,9 @@ pub fn capabilities(language: Language) -> Capabilities {
             mutation: true,
             fuzzing: true,
         },
-        // Python's call graph is phase 4, its mutation testing and fuzzing phase 5.
+        // Python's mutation testing and fuzzing are phase 5.
         Language::Python => Capabilities {
-            call_graph: false,
+            call_graph: true,
             mutation: false,
             fuzzing: false,
         },

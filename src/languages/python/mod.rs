@@ -1,5 +1,6 @@
 //! Python: every per-file check from tree-sitter-python's syntax tree, comments included.
 
+pub mod calls;
 mod checks;
 mod signature;
 pub(crate) mod syntax;

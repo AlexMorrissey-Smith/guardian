@@ -10,6 +10,9 @@
 //! an estimate of its stack use. Debug frames are larger than release ones, so the figure is
 //! an upper estimate. The IR is LLVM's, so this serves any language that compiles through it;
 //! only producing the IR is per language.
+//!
+//! Python has no IR: its graph is read from the source (`languages::python::calls`), has no
+//! stack arrays, and its deepest chain is counted in calls.
 
 use crate::finding::{Exceptions, Finding};
 use crate::graph;
@@ -49,6 +52,16 @@ struct Program<'a> {
     functions: Vec<IrFunction<'a>>,
     /// Each function's callees that are defined here, by index.
     calls: Vec<Vec<usize>>,
+    /// What a frame's size counts.
+    unit: FrameUnit,
+}
+
+/// What the deepest chain measures: bytes of debug frames from IR, or calls from source.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum FrameUnit {
+    #[default]
+    Bytes,
+    Calls,
 }
 
 /// One module's debug metadata, which numbers from `!0` in every module.
@@ -92,6 +105,9 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
+    if language == crate::registry::Language::Python {
+        return python(registry, project, build_root);
+    }
     let paths = crate::languages::emit_ir(language, build_root, &directory)?;
     let mut modules = Vec::with_capacity(paths.len());
     for path in &paths {
@@ -101,6 +117,37 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
         );
     }
     let program = parse(&modules);
+    Ok(analyze(&program, &registry.limits, project))
+}
+
+/// Python's graph, from the project's source under `build_root`. Each function is one frame.
+fn python(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
+    use crate::languages::python::{calls, tools};
+    let paths = tools::build_sources(project, build_root)?;
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let absolute = build_root.join(&path);
+        let text = std::fs::read_to_string(&absolute)
+            .map_err(|error| format!("{}: {error}", absolute.display()))?;
+        files.push((path, text));
+    }
+    let graph = calls::build(&files);
+    let functions = graph
+        .names
+        .iter()
+        .zip(&graph.sources)
+        .map(|(name, (path, line))| IrFunction {
+            name,
+            source: Some((build_root.join(path).to_string_lossy().into_owned(), *line)),
+            frame_bytes: 1,
+            ..IrFunction::default()
+        })
+        .collect();
+    let program = Program {
+        functions,
+        calls: graph.calls,
+        unit: FrameUnit::Calls,
+    };
     Ok(analyze(&program, &registry.limits, project))
 }
 
@@ -551,6 +598,12 @@ fn deepest_chain(
                 display_name(functions[first].name)
             ),
         );
+    } else if program.unit == FrameUnit::Calls {
+        let depth = depth[first];
+        append(
+            &mut text,
+            format_args!("deepest call chain outside the tests, {depth} function(s) deep:\n"),
+        );
     } else {
         append(
             &mut text,
@@ -565,14 +618,14 @@ fn deepest_chain(
         let Some(index) = cursor else {
             break;
         };
-        append(
-            &mut text,
-            format_args!(
-                "  {} ({} bytes)\n",
-                display_name(functions[index].name),
-                functions[index].frame_bytes
-            ),
-        );
+        let name = display_name(functions[index].name);
+        match program.unit {
+            FrameUnit::Bytes => {
+                let bytes = functions[index].frame_bytes;
+                append(&mut text, format_args!("  {name} ({bytes} bytes)\n"));
+            }
+            FrameUnit::Calls => append(&mut text, format_args!("  {name}\n")),
+        }
         cursor = next[index];
     }
     text

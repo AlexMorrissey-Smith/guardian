@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig and Rust: the rules, the analyser, every check from the old zig-guardrails and rust-guardrails (per-file, Clippy, call graph, mutation testing, fuzzing), `guardian init` and the hooks. Python is under way (rules, per-file checks, and Ruff, mypy and the tests in `check` done; the call graph next), then C.
+**Status:** done for Zig and Rust: the rules, the analyser, every check from the old zig-guardrails and rust-guardrails (per-file, Clippy, call graph, mutation testing, fuzzing), `guardian init` and the hooks. Python is under way (rules, per-file checks, Ruff, mypy, the tests and the call graph done; mutation testing and fuzzing next), then C.
 
 ## Layout
 
