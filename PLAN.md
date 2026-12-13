@@ -63,10 +63,11 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
     - **Results:** the whole file took 41 s under legacy, 30 s on one guardian worker, and 5.3 s on eight. A full `guardian check` after editing one function took 3.8 s with warm caches.
     - `check` passes `-Doptimize=ReleaseSafe` only to builds that offer that option; a build that picks its own modes is recorded as doing so.
       6a. **Done.** Fuzzing guardian itself. A cargo-fuzz harness in `fuzz/` has four targets: the Zig lint, the git diff parser, the LLVM IR analysis and the baseline parser. Seeded random-input tests also run in `cargo test`. Within seconds the fuzzer found a crash in the diff parser: a hunk whose new side started at line 0, with an overflow next to it. Both are fixed, and the crash input is a regression test. guardian is now a library plus a thin binary, so the fuzz targets can call it.
-7. **Integration.**
-    - `guardian init zig` writes AGENTS.md, CLAUDE.md and a starter, and replaces the fish `init --zig`.
-    - User-level hooks.
-    - A pre-commit hook running `guardian lint --changed`.
-8. **Retire** `legacy/zig` and `/Volumes/Code/zig-guardrails`.
+7. **Done.** Integration.
+    - `guardian init zig` writes a project from templates compiled into guardian. It runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig` (tests in Debug and ReleaseSafe, `unit`, `run`, `fmt`, and `--release` meaning ReleaseSafe), a starter `src/main.zig` with no library until one is needed, CLAUDE.md, a `.gitignore` and `.githooks/pre-commit`. It never overwrites a file.
+    - The pre-commit hook runs `zig fmt --check` and `guardian lint --changed=HEAD`. Tested: it passes a clean commit and blocks one that adds a TODO.
+    - `guardian hooks` shows the user-level Claude Code hook entries, and `--install` merges them into `~/.claude/settings.json`, keeping every other setting in order and backing the file up first.
+    - The fish `init --zig` now calls `guardian init zig`. The old handler is saved as `__init_lang_zig.fish.before-guardian`.
+8. **Done.** Retired the legacy Zig tools. `legacy/zig` is removed (it remains in the git history), and the `/Volumes/Code/zig-guardrails` checkout is in the Trash. Every commit of both its branches is in guardian's history; its GitHub repository has only `main`.
 
 Later: Rust (`rust` column of the registry, Clippy output mapped onto IDs), then C (compiler warnings and sanitizers mapped the same way). `/Volumes/Code/rust-guardrails` and `c-guardrails` stay as they are until then.

@@ -46,6 +46,130 @@ struct ToolInput {
     file_path: Option<PathBuf>,
 }
 
+/// The events guardian's hook handles, and the matcher for its `PostToolUse` entry.
+const EVENTS: [(&str, Option<&str>); 2] = [
+    ("PostToolUse", Some("Edit|MultiEdit|Write|Bash")),
+    ("Stop", None),
+];
+/// Seconds Claude Code gives the hook before giving up on it.
+const HOOK_TIMEOUT_SECONDS: u32 = 60;
+
+/// Where Claude Code keeps the user's settings: `$CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn settings_path() -> Option<PathBuf> {
+    let directory = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude")))?;
+    Some(directory.join("settings.json"))
+}
+
+fn is_guardian_entry(entry: &serde_json::Value) -> bool {
+    entry["hooks"].as_array().is_some_and(|hooks| {
+        hooks.iter().any(|hook| {
+            hook["command"]
+                .as_str()
+                .is_some_and(|command| command.ends_with("guardian hook"))
+        })
+    })
+}
+
+/// True when the user's settings run `guardian hook` for every event guardian handles.
+pub fn installed() -> bool {
+    let Some(text) = settings_path().and_then(|path| std::fs::read_to_string(path).ok()) else {
+        return false;
+    };
+    let Ok(settings) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    EVENTS.iter().all(|(event, _)| {
+        settings["hooks"][event]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(is_guardian_entry))
+    })
+}
+
+/// `settings` with guardian's hook added to each event that lacks it, every other setting
+/// and hook kept as it was. `command` is how to run guardian.
+fn with_hooks(mut settings: serde_json::Value, command: &str) -> Result<serde_json::Value, String> {
+    let root = settings
+        .as_object_mut()
+        .ok_or("settings.json isn't a JSON object")?;
+    let hooks = root.entry("hooks").or_insert_with(|| serde_json::json!({}));
+    let hooks = hooks
+        .as_object_mut()
+        .ok_or("settings.json's `hooks` isn't an object")?;
+    for (event, matcher) in EVENTS {
+        let entries = hooks.entry(event).or_insert_with(|| serde_json::json!([]));
+        let entries = entries
+            .as_array_mut()
+            .ok_or_else(|| format!("settings.json's `hooks.{event}` isn't a list"))?;
+        if entries.iter().any(is_guardian_entry) {
+            continue;
+        }
+        let mut entry = serde_json::json!({
+            "hooks": [{ "type": "command", "command": format!("{command} hook"), "timeout": HOOK_TIMEOUT_SECONDS }]
+        });
+        if let Some(matcher) = matcher {
+            entry["matcher"] = serde_json::json!(matcher);
+        }
+        entries.push(entry);
+    }
+    Ok(settings)
+}
+
+/// `guardian hooks`: shows the hooks guardian needs in the user's Claude Code settings;
+/// `--install` adds them, keeping everything else, after backing the file up.
+pub fn hooks_command(arguments: &[String]) -> Result<ExitCode, String> {
+    let install = match arguments {
+        [] => false,
+        [flag] if flag == "--install" => true,
+        _ => return Err("usage: guardian hooks [--install]".to_owned()),
+    };
+    let path = settings_path().ok_or("no HOME or CLAUDE_CONFIG_DIR to find settings.json in")?;
+    let executable =
+        std::env::current_exe().map_err(|error| format!("guardian's own path: {error}"))?;
+    let command = executable.to_string_lossy().into_owned();
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let settings = match &existing {
+        Some(text) => {
+            serde_json::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?
+        }
+        None => serde_json::json!({}),
+    };
+    let updated = with_hooks(settings.clone(), &command)?;
+    if updated == settings {
+        println!(
+            "guardian: the hooks are already installed in {}",
+            path.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let text = serde_json::to_string_pretty(&updated).map_err(|error| error.to_string())? + "\n";
+    if !install {
+        println!(
+            "guardian hooks --install would write this to {}:\n\n{text}",
+            path.display()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(previous) = &existing {
+        let backup = path.with_extension("json.before-guardian");
+        std::fs::write(&backup, previous)
+            .map_err(|error| format!("{}: {error}", backup.display()))?;
+        println!("guardian: backed up your settings to {}", backup.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
+    println!("guardian: installed the hooks in {}", path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn command(registry: &Registry) -> Result<ExitCode, String> {
     let mut text = String::new();
     std::io::stdin()
@@ -208,6 +332,32 @@ mod tests {
             serde_json::from_str(r#"{"hook_event_name":"Stop","stop_hook_active":true}"#)
                 .expect("a Stop event parses");
         assert!(stop.stop_hook_active);
+    }
+
+    /// Installing adds guardian's entries, keeps every other setting and hook, and is a
+    /// no-op the second time.
+    #[test]
+    fn hooks_merge_into_existing_settings() {
+        let settings = serde_json::json!({
+            "model": "opus",
+            "hooks": { "PostToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "other" }] }] }
+        });
+        let updated = with_hooks(settings, "/bin/guardian").expect("an object merges");
+        assert_eq!(updated["model"], "opus");
+        let post = updated["hooks"]["PostToolUse"].as_array().expect("a list");
+        assert_eq!(post.len(), 2);
+        assert_eq!(post[0]["hooks"][0]["command"], "other");
+        assert_eq!(post[1]["hooks"][0]["command"], "/bin/guardian hook");
+        assert_eq!(post[1]["matcher"], "Edit|MultiEdit|Write|Bash");
+        assert_eq!(
+            updated["hooks"]["Stop"][0]["hooks"][0]["command"],
+            "/bin/guardian hook"
+        );
+        assert_eq!(
+            with_hooks(updated.clone(), "/bin/guardian").expect("still merges"),
+            updated
+        );
+        assert!(with_hooks(serde_json::json!([]), "g").is_err());
     }
 
     #[test]

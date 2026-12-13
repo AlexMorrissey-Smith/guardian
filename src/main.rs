@@ -4,12 +4,18 @@
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
 
 use guardian::registry::{self, Language};
-use guardian::{agents, callgraph, check, fuzz, hook, lint, mutate};
+use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage: guardian <command> [options]
 
+  init zig [<dir>] [--no-check] [--no-git]
+           A project with guardian's rules: AGENTS.md, a drop-in build.zig, starter code
+           and the git pre-commit hook. Existing files are kept, never overwritten.
+  hooks [--install]
+           Shows the Claude Code hooks guardian needs in your user settings; --install adds
+           them, keeping everything else, after backing the file up.
   lint [--advice] [--changed[=<ref>]] [<path>...]
            The rules, per file. --advice adds the suggestions. --changed keeps only
            lines changed since <ref> (default HEAD) and untracked files, with no baseline.
@@ -54,6 +60,8 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "mutate" => mutate::command(&registry, rest),
         Some((command, rest)) if command == "fuzz" => fuzz::command(rest),
         Some((command, _)) if command == "hook" => hook::command(&registry),
+        Some((command, rest)) if command == "hooks" => hook::hooks_command(rest),
+        Some((command, rest)) if command == "init" => init::command(&registry, rest),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),
         Some((command, _)) if !matches!(command.as_str(), "help" | "--help" | "-h") => {
             Err(format!("unknown command `{command}`\n{USAGE}"))

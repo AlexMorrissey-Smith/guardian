@@ -7,7 +7,7 @@ description = "Power of Ten rules for Zig, Rust and C: one analyser, run on any 
 
 [dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml = "1.2.3"
 tree-sitter = "0.27.2"
 tree-sitter-zig = "1.1.2"

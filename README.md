@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** for Zig, the rules, the AGENTS.md generator, the analyser and every per-file check are done. The call graph, mutation testing and fuzzing are done too. Project integration (`guardian init`, hooks, pre-commit) is next. See [PLAN.md](PLAN.md).
+**Status:** done for Zig: the rules, the analyser, every check from the old zig-guardrails (per-file, call graph, mutation testing, fuzzing), `guardian init` and the hooks. Rust and C are next.
 
 ## Layout
 
@@ -16,7 +16,7 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 | `docs/AGENTS.zig.md`       | The generated AGENTS.md for Zig projects; a test fails if it's stale                |
 | `docs/power-of-ten-zig.md` | An explainer: how each of the ten rules maps to Zig                                 |
 | `src/`                     | guardian itself, in Rust                                                            |
-| `legacy/zig/`              | The old zig-guardrails template, kept as the source for porting its checks          |
+| `templates/zig/`           | What `guardian init zig` writes: build.zig, src/main.zig, CLAUDE.md, the pre-commit hook |
 | `tests/fixtures/zig/`      | Zig sources with the findings each must give; keep them byte-exact, unformatted     |
 
 ## Use
@@ -27,6 +27,8 @@ cargo install --path .
 
 | Command                                                     | What it does                                                                                                                                                                                                                |
 | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `guardian init zig [dir] [--no-check] [--no-git]`  | A new project, or guardian added to one: AGENTS.md, a drop-in build.zig, src/main.zig, CLAUDE.md and the pre-commit hook. Existing files are kept |
+| `guardian hooks [--install]`                   | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                       |
 | `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                  |
 | `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
@@ -38,6 +40,14 @@ cargo install --path .
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
 
+### Starting a project
+
+```bash
+guardian init zig my-app
+```
+
+This runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig`, a starter `src/main.zig`, CLAUDE.md, a `.gitignore` and a git pre-commit hook. The hook runs `zig fmt --check` and `guardian lint --changed` on every commit. `init --zig` in fish does the same through guardian.
+
 ### Opting a project in
 
 `guardian lint` and `guardian check` work in any directory. The hooks act only in projects that opt in, so they can be installed once for every session. A project opts in with either of these at its root:
@@ -47,7 +57,7 @@ Findings read `path:line:column: ID message`, followed by one line per ID with i
 
 ### Claude Code hooks
 
-Install once, in `~/.claude/settings.json`:
+Install once, for every project, with `guardian hooks --install`. It backs your settings up to `settings.json.before-guardian` first, and adds these entries to `~/.claude/settings.json` (`guardian hooks` shows the change without making it):
 
 ```json
 {
