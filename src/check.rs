@@ -57,7 +57,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
             rust_lints(registry, &project, &build_root, &mut steps),
         ),
         Some(Language::TypeScript) => typescript_steps(registry, &project, &build_root, &mut steps),
-        Some(Language::Zig) | None => (run_tests(language, &build_root, &mut steps), true),
+        // Swift's build, swift format and tests come in its phase 3.
+        Some(Language::Zig | Language::Swift) | None => {
+            (run_tests(language, &build_root, &mut steps), true)
+        }
     };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
@@ -88,7 +91,8 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
     match language {
         None => {
             steps.push_str(
-                "test: skipped: no build.zig, Cargo.toml, pyproject.toml or package.json\n",
+                "test: skipped: no build.zig, Cargo.toml, pyproject.toml, package.json or \
+                 Package.swift\n",
             );
             true
         }
@@ -96,6 +100,10 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
         Some(Language::Python | Language::TypeScript) => true,
         Some(Language::Zig) => run_zig_tests(root, steps),
         Some(Language::Rust) => run_rust_tests(root, steps),
+        Some(Language::Swift) => {
+            steps.push_str("test: skipped: guardian doesn't run Swift's tests yet\n");
+            true
+        }
     }
 }
 
@@ -298,7 +306,8 @@ fn typescript_steps(
         ),
         Err(reason) => failed_step(steps, "test", &reason),
     };
-    let formatted = match tools::format_command(registry, &environment, project, build_root, &files) {
+    let formatted = match tools::format_command(registry, &environment, project, build_root, &files)
+    {
         Ok(argv) => run_checked(
             build_root,
             "format",

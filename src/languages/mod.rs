@@ -3,6 +3,7 @@
 
 pub mod python;
 pub mod rust;
+pub mod swift;
 mod tree;
 pub mod typescript;
 mod zig;
@@ -12,8 +13,9 @@ use crate::registry::{Language, Registry};
 
 /// Git pathspecs that cover every file a language here checks, for git commands that only
 /// need sources. `*` matches across directories in a pathspec.
-pub const PATHSPECS: [&str; 11] = [
+pub const PATHSPECS: [&str; 12] = [
     "*.zig", "*.rs", "*.py", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs",
+    "*.swift",
 ];
 
 /// The language of a file guardian checks, or None for every other file.
@@ -24,9 +26,9 @@ pub fn detect(path: &str) -> Option<Language> {
     if parts.any(|part| GENERATED_DIRECTORIES.contains(&part)) {
         return None;
     }
-    // build.zig is the project's build configuration, which the rules don't cover. A
-    // minified script is generated, whatever folder it is in.
-    if name == "build.zig" || name.contains(".min.") {
+    // build.zig and Package.swift are the project's build configuration, which the rules
+    // don't cover. A minified script is generated, whatever folder it is in.
+    if name == "build.zig" || name == "Package.swift" || name.contains(".min.") {
         return None;
     }
     let extension = name.rsplit_once('.').map(|(_, extension)| extension)?;
@@ -35,13 +37,14 @@ pub fn detect(path: &str) -> Option<Language> {
         "rs" => Some(Language::Rust),
         "py" => Some(Language::Python),
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::TypeScript),
+        "swift" => Some(Language::Swift),
         _ => None,
     }
 }
 
 /// Folders that hold build outputs, caches, fetched dependencies and version control:
 /// nothing in them is the project's own source.
-pub const GENERATED_DIRECTORIES: [&str; 22] = [
+pub const GENERATED_DIRECTORIES: [&str; 25] = [
     ".git",
     ".zig-cache",
     "zig-out",
@@ -64,16 +67,20 @@ pub const GENERATED_DIRECTORIES: [&str; 22] = [
     ".svelte-kit",
     ".turbo",
     ".parcel-cache",
+    ".build",
+    ".swiftpm",
+    "DerivedData",
 ];
 
 /// The files that mark the root of a build.
-pub const BUILD_FILES: [&str; 6] = [
+pub const BUILD_FILES: [&str; 7] = [
     "build.zig",
     "Cargo.toml",
     "pyproject.toml",
     "setup.py",
     "setup.cfg",
     "package.json",
+    "Package.swift",
 ];
 
 /// The language a build root builds, from its build file.
@@ -87,6 +94,8 @@ pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
         .any(|file| root.join(file).is_file())
     {
         Some(Language::Python)
+    } else if root.join("Package.swift").is_file() {
+        Some(Language::Swift)
     } else if root.join("package.json").is_file() {
         Some(Language::TypeScript)
     } else if zig::TEST_ROOTS
@@ -125,7 +134,8 @@ pub enum Step {
 pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
     let language = language_of_build(build_root).ok_or_else(|| {
         format!(
-            "no build file (build.zig, Cargo.toml, pyproject.toml, package.json) in {}",
+            "no build file (build.zig, Cargo.toml, pyproject.toml, package.json, Package.swift) \
+             in {}",
             build_root.display()
         )
     })?;
@@ -153,6 +163,12 @@ pub fn capabilities(language: Language) -> Capabilities {
             mutation: true,
             fuzzing: true,
         },
+        // Swift's call graph is its phase 4, its mutation testing and fuzzing phase 5.
+        Language::Swift => Capabilities {
+            call_graph: false,
+            mutation: false,
+            fuzzing: false,
+        },
     }
 }
 
@@ -166,7 +182,7 @@ pub fn emit_ir(
     match language {
         Language::Zig => zig::emit_ir(root, directory),
         Language::Rust => rust::emit_ir(root, directory),
-        Language::Python | Language::TypeScript => Err(NO_STEP.to_owned()),
+        Language::Python | Language::TypeScript | Language::Swift => Err(NO_STEP.to_owned()),
     }
 }
 
@@ -177,6 +193,7 @@ pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate:
         Language::Rust => rust::mutants(path, text),
         Language::Python => python::mutants(path, text),
         Language::TypeScript => typescript::mutants(path, text),
+        Language::Swift => Vec::new(),
     }
 }
 
@@ -214,6 +231,7 @@ pub fn cache_directories(language: Language) -> &'static [&'static str] {
         Language::Zig => &[".zig-cache"],
         Language::Rust => &["target"],
         Language::Python | Language::TypeScript => &[],
+        Language::Swift => &[".build"],
     }
 }
 
@@ -232,6 +250,7 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
             let environment = typescript::tools::Environment::find(&project, build_root);
             environment.test_command(build_root).into_iter().collect()
         }
+        Language::Swift => Vec::new(),
     }
 }
 
@@ -241,7 +260,7 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
 /// stale `.pyc` files.
 pub fn test_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
     match language {
-        Language::Zig | Language::Rust => Vec::new(),
+        Language::Zig | Language::Rust | Language::Swift => Vec::new(),
         Language::TypeScript => typescript::tools::test_environment(),
         Language::Python => {
             let mut paths = Vec::new();
@@ -275,6 +294,8 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
                 || output.contains("ERR_INVALID_TYPESCRIPT_SYNTAX")
                 || output.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")
         }
+        // Swift's mutation testing is its phase 5.
+        Language::Swift => false,
     }
 }
 
@@ -304,6 +325,7 @@ pub fn fuzz_commands(
         Language::Rust => rust::fuzz_commands(root, sources, runs),
         Language::Python => python::tools::fuzz_commands(root, sources),
         Language::TypeScript => typescript::tools::fuzz_commands(root, sources),
+        Language::Swift => Vec::new(),
     }
 }
 
@@ -328,6 +350,9 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
         // One parse gives Python's comments and its findings.
         Language::Python => python::check(registry, path, text),
         Language::TypeScript => typescript::check(registry, path, text),
+        // Swift's checks, comments included, come in its phase 2: until then, the shared
+        // line-length check only.
+        Language::Swift => (Vec::new(), Vec::new()),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
@@ -335,7 +360,7 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
     let exceptions = match language {
         Language::Python => Exceptions::python(text),
         Language::TypeScript => Exceptions::typescript(text),
-        Language::Zig | Language::Rust => Exceptions::new(text),
+        Language::Zig | Language::Rust | Language::Swift => Exceptions::new(text),
     };
     findings.retain(|finding| !exceptions.waives(finding.id, finding.line));
     findings.sort_by_key(|finding| (finding.line, finding.column));
@@ -427,6 +452,10 @@ mod tests {
         assert_eq!(detect("node_modules/a/index.js"), None);
         assert_eq!(detect("dist/index.js"), None);
         assert_eq!(detect("public/vendor.min.js"), None);
+        assert_eq!(detect("Sources/App/ContentView.swift"), Some(Language::Swift));
+        assert_eq!(detect("Package.swift"), None);
+        assert_eq!(detect(".build/checkouts/a/Sources/a.swift"), None);
+        assert_eq!(detect("DerivedData/App/Build/a.swift"), None);
     }
 
     /// git's pathspecs cover every language `detect` knows: a language missing from them
@@ -445,6 +474,7 @@ mod tests {
             ("a.jsx", Language::TypeScript),
             ("a.mjs", Language::TypeScript),
             ("a.cjs", Language::TypeScript),
+            ("a.swift", Language::Swift),
         ] {
             assert_eq!(detect(path), Some(language));
             let extension = path.rsplit_once('.').expect("an extension").1;

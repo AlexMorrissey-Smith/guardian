@@ -1,6 +1,6 @@
-//! `guardian init <zig|rust|python> [<dir>]`: a new project with guardian's rules, or guardian's rules
-//! added to an existing one. Both write AGENTS.md (which also opts the project in to the hooks),
-//! CLAUDE.md, a .gitignore and the git pre-commit hook, and then:
+//! `guardian init <zig|rust|python|typescript> [<dir>]`: a new project with guardian's rules,
+//! or guardian's rules added to an existing one. Both write AGENTS.md (which also opts the
+//! project in to the hooks), CLAUDE.md, a .gitignore and the git pre-commit hook, and then:
 //!
 //! - Zig: a drop-in build.zig and a starter src/main.zig.
 //! - Rust: Cargo.toml with the `release-safe` profile and the registry's lints, clippy.toml,
@@ -70,6 +70,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         Language::Rust => scaffold_rust(registry, directory)?,
         Language::Python => scaffold_python(registry, directory)?,
         Language::TypeScript => scaffold_typescript(registry, directory)?,
+        Language::Swift => return Err("guardian has no Swift template yet".to_owned()),
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -94,6 +95,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
                 python_tests.iter().map(String::as_str).collect()
             }
             Language::TypeScript => vec!["npm", "test"],
+            Language::Swift => vec!["swift", "test"],
         };
         let shown = argv.join(" ");
         eprintln!("guardian: {shown}");
@@ -593,6 +595,7 @@ fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
         Language::Rust => "cargo fmt",
         Language::Python => "ruff format",
         Language::TypeScript => "oxfmt",
+        Language::Swift => "swift format",
     };
     eprintln!("guardian: git pre-commit hook on ({formatter} and the rules on each commit)");
     Ok(())

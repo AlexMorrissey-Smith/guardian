@@ -110,7 +110,12 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
 
 ### Phases
 
-1. **Rules and plumbing:** `rules/swift.md` (both layers), the registry's `swift` column and the new UI rules' IDs, `Language::Swift`, detection (skipping `.build`, `DerivedData` and `.swiftpm`), build roots, the layer rule, and `docs/AGENTS.swift.md`.
+1. **Rules and plumbing:** `rules/swift.md` (both layers), the registry's `swift` column and the new UI rules' IDs, `Language::Swift`, detection (skipping `.build`, `DerivedData` and `.swiftpm`), build roots, the layer rule, and `docs/AGENTS.swift.md`. **Done.**
+    - Most SwiftUI rules fit existing IDs: `@State` that isn't `private` and `.shared` in a view are R6, `AnyView` is R9, `onAppear` starting a `Task` is R24. New: R26 (describing a view changes nothing), S24 (a delay that waits for something it doesn't name) and S25 (logic in a UI file).
+    - A rule some languages lack has a section in `core.md`, and `guardian agents` leaves it out of the others. R21 (undefined behavior) got its core section this way, for Swift's unsafe code and C.
+    - `swift::layer` reads a file's imports: SwiftUI, AppKit, UIKit or WatchKit, however the import is written, puts it in the UI layer.
+    - The nearest `Package.swift` is the build root; a package inside another builds alone. `Package.swift` itself isn't linted, as `build.zig` isn't.
+    - `lint` checks only line length until phase 2, and every whole-project step is off until its phase. On a copy of Cycle, `check` passes with each step marked skipped.
 2. **Per-file checks** on tree-sitter-swift, both layers, with exceptions, fixtures, the corpus run and fuzz targets.
 3. **Check-time tools:** `swift build` with the strict flags and the diagnostic-to-ID map, `swift format lint`, and `swift test` in debug and release.
 4. **Call graph** from the source.

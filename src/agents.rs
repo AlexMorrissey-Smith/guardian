@@ -19,6 +19,7 @@ const ZIG: &str = include_str!("../rules/zig.md");
 const RUST: &str = include_str!("../rules/rust.md");
 const PYTHON: &str = include_str!("../rules/python.md");
 const TYPESCRIPT: &str = include_str!("../rules/typescript.md");
+const SWIFT: &str = include_str!("../rules/swift.md");
 const FIRST_MARKER: &str = "<!-- first -->";
 const REPLACE_MARKER: &str = "<!-- replace -->";
 /// More placeholders than this in one file means a runaway substitution.
@@ -77,6 +78,7 @@ fn language_text(language: Language) -> &'static str {
         Language::Rust => RUST,
         Language::Python => PYTHON,
         Language::TypeScript => TYPESCRIPT,
+        Language::Swift => SWIFT,
     }
 }
 
@@ -96,6 +98,17 @@ pub fn render(registry: &Registry, language: Language) -> Result<String, AgentsE
     let mut output = String::with_capacity(core.len() + own.len());
     output.push_str(core_document.preamble.trim());
     for (index, section) in core_document.sections.iter().enumerate() {
+        // A rule some languages lack, such as SwiftUI's R26, is left out of the others,
+        // and a language can't add text to a rule it lacks.
+        let lacked = registry
+            .find(section.key)
+            .is_some_and(|entry| entry.checked_by(language).is_none());
+        if lacked {
+            if targets.iter().any(|target| target.core_index == index) {
+                return Err(AgentsError::RuleNotForLanguage(section.key.to_owned()));
+            }
+            continue;
+        }
         output.push_str("\n\n");
         write_heading(&mut output, registry, language, section)?;
         write_bodies(
@@ -570,6 +583,43 @@ mod tests {
         assert!(
             !text.contains("`// ") && !text.contains("`//!"),
             "no C-style comments in Python's rules"
+        );
+    }
+
+    /// Swift's file replaces the core text of rules whose meaning changes, adds `SwiftUI`'s
+    /// layers, and is the only one with R26: a rule a language lacks is left out of its file.
+    #[test]
+    fn swift_renders_with_its_own_rules() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let text = render(&registry, Language::Swift).expect("the Swift AGENTS.md renders");
+        assert!(text.starts_with("# AGENTS.md: Swift engineering rules (guardian)"));
+        assert!(!text.contains(REPLACE_MARKER));
+        assert!(!text.contains(FIRST_MARKER));
+        let r3 = &text[text.find("### R3:").expect("R3")..text.find("### R4:").expect("R4")];
+        assert!(r3.contains("holds in core code"), "{r3}");
+        assert!(!r3.contains("**Why:**"), "the core R3 text is replaced: {r3}");
+        assert!(text.contains("### R26: Describing a view changes nothing"));
+        assert!(text.contains("### R21: No undefined behavior"));
+        assert!(text.contains("### SwiftUI"));
+        assert!(!text.contains("```ts"));
+        assert!(!text.contains("```rust"));
+        for other in [Language::Zig, Language::Rust, Language::Python, Language::TypeScript] {
+            let rendered = render(&registry, other).expect("renders");
+            assert!(!rendered.contains("### R26"), "{other:?}");
+            assert!(!rendered.contains("### R21"), "{other:?}");
+        }
+    }
+
+    /// `docs/AGENTS.swift.md` is current. If this fails, regenerate it with
+    /// `cargo run -- agents swift > docs/AGENTS.swift.md`.
+    #[test]
+    fn generated_swift_agents_is_current() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let committed = include_str!("../docs/AGENTS.swift.md");
+        let current = render(&registry, Language::Swift).expect("the Swift AGENTS.md renders");
+        assert!(
+            committed == current,
+            "docs/AGENTS.swift.md is stale: regenerate it"
         );
     }
 

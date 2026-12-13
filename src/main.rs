@@ -1,5 +1,5 @@
-//! guardian: Power of Ten rules for Zig, Rust and C, checked by one analyser that runs on any
-//! source tree. Nothing is copied into the project being checked.
+//! guardian: Power of Ten rules for Zig, Rust, Python, TypeScript and Swift, checked by one
+//! analyser that runs on any source tree. Nothing is copied into the project being checked.
 //!
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
 
@@ -10,7 +10,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: guardian <command> [options]
 
-  init <zig|rust|python> [<dir>] [--no-check] [--no-git]
+  init <zig|rust|python|typescript> [<dir>] [--no-check] [--no-git]
            A project with guardian's rules: AGENTS.md, the build files, starter code
            and the git pre-commit hook. Existing files are kept, never overwritten.
   hooks [--install]
@@ -26,8 +26,8 @@ usage: guardian <command> [options]
            every rule on lines changed since the last passing check. Writes
            .guardian/check-report.txt.
   callgraph
-           Recursion across files, stack arrays and the deepest call chain, from the
-           compiler's LLVM IR of the project's test build.
+           Recursion across files, stack arrays and the deepest call chain: from the
+           compiler's LLVM IR for Zig and Rust, from the source for the others.
   mutate [--changed[=<ref>]] [--workers <n>] [<file>...]
            Mutation testing: one-token changes the tests should notice. --changed keeps
            only functions changed since <ref>, in files changed since it.
@@ -36,7 +36,7 @@ usage: guardian <command> [options]
   clippy   Clippy with guardian's lint set, on a Cargo project. Its rule findings fail;
            a lint guardian doesn't map to a rule counts as R10.
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
-  agents <language> [--verify <path>]
+  agents <zig|rust|python|typescript|swift> [--verify <path>]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.
 
 languages: zig, rust (rules only, for now)";

@@ -110,6 +110,10 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
         crate::registry::Language::TypeScript => {
             return typescript(registry, project, build_root);
         }
+        // Swift's call graph is its phase 4: `language_for` refuses it until then.
+        crate::registry::Language::Swift => {
+            return Err("guardian has no Swift call graph yet".to_owned());
+        }
         crate::registry::Language::Zig | crate::registry::Language::Rust => {}
     }
     let paths = crate::languages::emit_ir(language, build_root, &directory)?;
@@ -552,9 +556,12 @@ fn waive(project: &Project, path: &str, findings: Vec<Finding>) -> Vec<Finding> 
     let exceptions = match crate::languages::detect(path) {
         Some(crate::registry::Language::Python) => Exceptions::python(&text),
         Some(crate::registry::Language::TypeScript) => Exceptions::typescript(&text),
-        Some(crate::registry::Language::Zig | crate::registry::Language::Rust) | None => {
-            Exceptions::new(&text)
-        }
+        Some(
+            crate::registry::Language::Zig
+            | crate::registry::Language::Rust
+            | crate::registry::Language::Swift,
+        )
+        | None => Exceptions::new(&text),
     };
     findings
         .into_iter()

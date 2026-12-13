@@ -33,6 +33,7 @@ pub struct Entry {
     pub rust: Option<String>,
     pub python: Option<String>,
     pub typescript: Option<String>,
+    pub swift: Option<String>,
     pub c: Option<String>,
 }
 
@@ -43,6 +44,7 @@ impl Entry {
             Language::Rust => self.rust.as_deref(),
             Language::Python => self.python.as_deref(),
             Language::TypeScript => self.typescript.as_deref(),
+            Language::Swift => self.swift.as_deref(),
         }
     }
 }
@@ -139,6 +141,7 @@ pub struct Languages {
     pub rust: LanguageInfo,
     pub python: LanguageInfo,
     pub typescript: LanguageInfo,
+    pub swift: LanguageInfo,
 }
 
 fn line_comment() -> String {
@@ -164,6 +167,7 @@ impl Registry {
             Language::Rust => &self.languages.rust,
             Language::Python => &self.languages.python,
             Language::TypeScript => &self.languages.typescript,
+            Language::Swift => &self.languages.swift,
         }
     }
 
@@ -173,21 +177,23 @@ impl Registry {
     }
 }
 
-/// The languages guardian has rules for. TypeScript covers JavaScript too. C follows it.
+/// The languages guardian has rules for. TypeScript covers JavaScript too. C follows Swift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Zig,
     Rust,
     Python,
     TypeScript,
+    Swift,
 }
 
 impl Language {
-    pub const ALL: [Language; 4] = [
+    pub const ALL: [Language; 5] = [
         Language::Zig,
         Language::Rust,
         Language::Python,
         Language::TypeScript,
+        Language::Swift,
     ];
 
     pub fn from_name(name: &str) -> Option<Language> {
@@ -196,6 +202,7 @@ impl Language {
             "rust" => Some(Language::Rust),
             "python" => Some(Language::Python),
             "typescript" | "ts" => Some(Language::TypeScript),
+            "swift" => Some(Language::Swift),
             _ => None,
         }
     }
@@ -206,6 +213,7 @@ impl Language {
             Language::Rust => "rust",
             Language::Python => "python",
             Language::TypeScript => "typescript",
+            Language::Swift => "swift",
         }
     }
 }
@@ -282,11 +290,11 @@ pub fn load() -> Result<Registry, RegistryError> {
 }
 
 /// Every registry ID, as the `&'static str` findings carry. A test checks it holds them all.
-const IDS: [&str; 48] = [
+const IDS: [&str; 51] = [
     "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
-    "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R25", "S1", "S2", "S3", "S4",
-    "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17", "S18",
-    "S19", "S20", "S21", "S22", "S23",
+    "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R25", "R26", "S1", "S2", "S3",
+    "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17",
+    "S18", "S19", "S20", "S21", "S22", "S23", "S24", "S25",
 ];
 
 /// The `&'static str` for a registry ID read at run time, such as from the lint table.
@@ -405,6 +413,7 @@ mod tests {
             rust: None,
             python: None,
             typescript: None,
+            swift: None,
             c: None,
         }
     }

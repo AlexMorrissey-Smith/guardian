@@ -204,6 +204,12 @@ Each behavior change gets the tests that apply:
 
 ## 6. Memory, ownership and threads
 
+### R21
+
+**Why:** the compiler assumes undefined behavior never happens, so a bug that triggers it can do anything, far from where it is.
+
+- Know which operations the language leaves undefined, and never rely on how one behaves today.
+
 ### R22
 
 - A pointer to many elements travels with its count. Prefer a type that carries both.
@@ -222,6 +228,10 @@ Each behavior change gets the tests that apply:
 - Shared data is atomic, or guarded by exactly one lock, and the code says which lock guards what.
 - Atomics name their memory ordering.
 - Code that runs on several threads has a test that runs it on several.
+
+### R26
+
+**Why:** a UI framework builds a view's description whenever and as often as it likes, in an order you don't control. Code that changes state while describing runs an unknown number of times.
 
 ## 7. Suggestions
 

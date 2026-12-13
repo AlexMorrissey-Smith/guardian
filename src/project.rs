@@ -53,7 +53,9 @@ impl Project {
     /// root, with a build file (`build.zig`, `Cargo.toml`, `package.json`, ...). A package
     /// inside a workspace belongs to the workspace, which builds and tests as one: for Cargo,
     /// the nearest `Cargo.toml` above it with a `[workspace]` table; for npm, Yarn and Bun, the
-    /// nearest `package.json` with a `workspaces` field; for pnpm, `pnpm-workspace.yaml`.
+    /// nearest `package.json` with a `workspaces` field; for pnpm, `pnpm-workspace.yaml`. A
+    /// Swift package is its own build: one it depends on by path builds as part of it, but is
+    /// checked from its own `Package.swift`.
     pub fn build_root(&self, start: &Path) -> std::path::PathBuf {
         let inside: Vec<&Path> = start
             .ancestors()
@@ -300,6 +302,28 @@ mod tests {
         assert_eq!(
             alone.build_root(&dir.path().join("lone/inner")),
             dir.path().join("lone/inner")
+        );
+    }
+
+    /// A Swift package builds from its own `Package.swift`, even inside an app folder or
+    /// another package.
+    #[test]
+    fn swift_packages_build_alone() {
+        let dir = TempDir::new("swift");
+        dir.write("Package.swift", "// swift-tools-version: 6.2\n");
+        dir.write("Sources/App/App.swift", "");
+        dir.write("AppKit/Package.swift", "// swift-tools-version: 6.2\n");
+        dir.write("AppKit/Sources/Core/Store.swift", "");
+        let project = Project {
+            root: dir.path().to_path_buf(),
+            git: false,
+        };
+        let root = |path: &str| project.build_root(&dir.path().join(path));
+        assert_eq!(root("Sources/App"), dir.path());
+        assert_eq!(root("AppKit/Sources/Core"), dir.path().join("AppKit"));
+        assert_eq!(
+            languages::language_of_build(dir.path()),
+            Some(crate::registry::Language::Swift)
         );
     }
 
