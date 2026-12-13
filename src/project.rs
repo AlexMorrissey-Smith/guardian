@@ -50,18 +50,30 @@ impl Project {
     }
 
     /// The folder whose build `start` belongs to: the nearest one, from `start` up to the
-    /// root, with a build file (`build.zig`). A repository can hold several builds.
+    /// root, with a build file (`build.zig`, `Cargo.toml`). A Cargo package inside a workspace
+    /// belongs to the workspace, which builds and tests as one: the nearest `Cargo.toml` above
+    /// it with a `[workspace]` table.
     pub fn build_root(&self, start: &Path) -> std::path::PathBuf {
-        let inside = start
+        let inside: Vec<&Path> = start
             .ancestors()
             .take(ANCESTORS_MAX)
-            .take_while(|dir| dir.starts_with(&self.root));
-        let found = inside.into_iter().find(|dir| {
+            .take_while(|dir| dir.starts_with(&self.root))
+            .collect();
+        let Some(&found) = inside.iter().find(|dir| {
             languages::BUILD_FILES
                 .iter()
                 .any(|file| dir.join(file).is_file())
+        }) else {
+            return self.root.clone();
+        };
+        if languages::language_of_build(found) != Some(crate::registry::Language::Rust) {
+            return found.to_path_buf();
+        }
+        let workspace = inside.iter().skip_while(|dir| **dir != found).find(|dir| {
+            std::fs::read_to_string(dir.join("Cargo.toml"))
+                .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
         });
-        found.map_or_else(|| self.root.clone(), Path::to_path_buf)
+        workspace.copied().unwrap_or(found).to_path_buf()
     }
 
     /// `path` relative to the root, or None when it lies outside the project.
@@ -201,6 +213,37 @@ mod tests {
         assert_eq!(
             project.sources(&["vendor".to_owned()]),
             Ok(vec!["vendor/lib/b.zig".to_owned()])
+        );
+    }
+
+    /// A Cargo package's build root is its workspace, when it has one; otherwise itself.
+    #[test]
+    fn cargo_packages_build_in_their_workspace() {
+        let dir = TempDir::new("cargo");
+        dir.write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
+        dir.write("crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
+        dir.write("crates/a/src/lib.rs", "");
+        dir.write("alone/Cargo.toml", "[package]\nname = \"alone\"\n");
+        dir.write("zig/build.zig", "");
+        let project = Project {
+            root: dir.path().to_path_buf(),
+            git: false,
+        };
+        assert_eq!(
+            project.build_root(&dir.path().join("crates/a/src")),
+            dir.path()
+        );
+        assert_eq!(
+            project.build_root(&dir.path().join("zig")),
+            dir.path().join("zig")
+        );
+        let lone = Project {
+            root: dir.path().join("alone"),
+            git: false,
+        };
+        assert_eq!(
+            lone.build_root(&dir.path().join("alone")),
+            dir.path().join("alone")
         );
     }
 

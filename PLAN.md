@@ -74,10 +74,15 @@ What rust-guardrails had (now `legacy/rust`):
     - The registry's `rust` column now names guardian's checks (`lint`, `callgraph`, `mutate`, Clippy in `check`). `Language::Rust` is in, with its setup prefixes and commands.
     - The generated `docs/AGENTS.rust.md` is 4,898 words against the legacy 6,523, with R22, R24 and R25 added. Tests check that it renders and stays current.
     - Until phase 3, `detect()` never returns Rust. The per-language functions' Rust arms are `unreachable!` with that proof.
-3. **Language plumbing.**
-    - `.rs` files are detected, and `target/` skipped.
-    - Each place that assumes Zig picks the language from the build root instead: `check`, `callgraph`, `mutate` and `fuzz`.
-    - The comment lexer.
+3. **Done.** Language plumbing.
+    - `.rs` files are Rust; `target/` is never source. Rust files get the checks every language shares (R11, R20, exceptions) until phase 4 adds the `syn` checks.
+    - A comment lexer for Rust: nested block comments, raw strings with any number of `#`, byte and C strings, line continuations, and character literals told apart from lifetimes.
+    - Exceptions read through `#[...]` attributes above a function, as the legacy tool did. Only comments carry markers; an `#[expect]` reason is Clippy's.
+    - A build root is the nearest `build.zig` or `Cargo.toml`. A Cargo package inside a workspace belongs to the workspace.
+    - `check`, `callgraph`, `mutate` and `fuzz` dispatch on the build's language. `check` runs `cargo test` in `dev`, and in `release-safe` when the project defines it. Steps a language can't run yet are skipped, and the report says why.
+    - **Parity on 60 registry crates (2,159 files):** R11 matches legacy exactly (6,541 findings). R20 is 363 against 362; the extra is a TODO in a `/* */` comment, which legacy never read. The comparison found a lexer bug, fixed: a `\` line continuation in a string lost a line.
+    - Speed: 10 ms for a 43,991-line file, 192 ms for all 2,159 files.
+    - **For phase 4:** legacy `tidy` aborts the whole run on the first file `syn` can't parse, as Rust's std (unstable syntax) shows. guardian must report a parse failure per file and carry on.
 4. **The per-file checks.**
     - Port `lint.rs` and `errors.rs`, and turn the 23 legacy tests into fixtures holding the legacy tool's own findings.
     - The parity gate: compare guardian with the legacy `cargo xtask tidy` on Rust's standard library source and a sample of the 61,564 registry files, as with Zig's std.

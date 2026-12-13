@@ -14,7 +14,7 @@
 use crate::finding::{Exceptions, Finding};
 use crate::graph;
 use crate::project::Project;
-use crate::registry::{Language, Limits, Registry};
+use crate::registry::{Limits, Registry};
 use crate::report::{FileFindings, append};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -80,7 +80,8 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     let output = project.root.join(IR_PATH);
     let parent = output.parent().expect("the IR path is inside .guardian");
     std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    crate::languages::emit_ir(Language::Zig, build_root, &output)?;
+    let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
+    crate::languages::emit_ir(language, build_root, &output)?;
     let ir = std::fs::read_to_string(&output)
         .map_err(|error| format!("{}: {error}", output.display()))?;
     let program = parse(&ir);

@@ -117,9 +117,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         };
         paths = changed.keys().cloned().collect();
     }
-    let targets = targets(&project, &build_root, &paths, changed.as_ref());
+    let language = languages::language_for(&build_root, languages::Step::Mutation)?;
+    let targets = targets(&project, &build_root, language, &paths, changed.as_ref());
     let tallies = run(
-        Language::Zig,
+        language,
         &build_root,
         &targets,
         options.workers.unwrap_or_else(default_workers),
@@ -169,14 +170,16 @@ pub fn default_workers() -> usize {
 pub fn targets(
     project: &Project,
     build_root: &Path,
+    language: Language,
     paths: &[String],
     changed: Option<&std::collections::BTreeMap<String, ChangedLines>>,
 ) -> Vec<Target> {
     let mut targets = Vec::new();
     for path in paths {
-        let Some(language) = languages::detect(path) else {
+        // Only the build's own language: its tests can't notice changes to other files.
+        if languages::detect(path) != Some(language) {
             continue;
-        };
+        }
         let absolute = project.root.join(path);
         let Ok(relative) = absolute.strip_prefix(build_root) else {
             continue; // Another build's file: its tests are elsewhere.

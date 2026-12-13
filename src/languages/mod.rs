@@ -1,6 +1,7 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
 
+mod rust;
 mod zig;
 
 use crate::finding::{Exceptions, Finding};
@@ -25,6 +26,7 @@ pub fn detect(path: &str) -> Option<Language> {
     let extension = name.rsplit_once('.').map(|(_, extension)| extension)?;
     match extension {
         "zig" => Some(Language::Zig),
+        "rs" => Some(Language::Rust),
         _ => None,
     }
 }
@@ -42,7 +44,78 @@ pub const GENERATED_DIRECTORIES: [&str; 7] = [
 ];
 
 /// The files that mark the root of a build.
-pub const BUILD_FILES: [&str; 1] = ["build.zig"];
+pub const BUILD_FILES: [&str; 2] = ["build.zig", "Cargo.toml"];
+
+/// The language a build root builds, from its build file.
+pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
+    if root.join("build.zig").is_file() {
+        Some(Language::Zig)
+    } else if root.join("Cargo.toml").is_file() {
+        Some(Language::Rust)
+    } else if zig::TEST_ROOTS
+        .iter()
+        .any(|entry| root.join(entry).is_file())
+    {
+        // `zig test src/root.zig` needs no build file.
+        Some(Language::Zig)
+    } else {
+        None
+    }
+}
+
+/// Which whole-project steps guardian can run for a language yet. A step a language lacks
+/// is skipped, and the report says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub call_graph: bool,
+    pub mutation: bool,
+    pub fuzzing: bool,
+}
+
+/// A whole-project step that not every language has yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    CallGraph,
+    Mutation,
+    Fuzzing,
+}
+
+/// The language a step runs in for this build, or why it can't run there: no build file, or
+/// a language guardian can't run the step for yet.
+pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
+    let language = language_of_build(build_root)
+        .ok_or_else(|| format!("no build.zig or Cargo.toml in {}", build_root.display()))?;
+    let capabilities = capabilities(language);
+    let (supported, name) = match step {
+        Step::CallGraph => (capabilities.call_graph, "the call graph"),
+        Step::Mutation => (capabilities.mutation, "mutation testing"),
+        Step::Fuzzing => (capabilities.fuzzing, "fuzzing"),
+    };
+    if supported {
+        Ok(language)
+    } else {
+        Err(format!(
+            "guardian doesn't run {name} for {} yet",
+            language.name()
+        ))
+    }
+}
+
+pub fn capabilities(language: Language) -> Capabilities {
+    match language {
+        Language::Zig => Capabilities {
+            call_graph: true,
+            mutation: true,
+            fuzzing: true,
+        },
+        // Rust's call graph is phase 6; mutation testing and fuzzing are phase 7.
+        Language::Rust => Capabilities {
+            call_graph: false,
+            mutation: false,
+            fuzzing: false,
+        },
+    }
+}
 
 /// Builds the LLVM IR of the project's test build at `output`, for the call graph.
 pub fn emit_ir(
@@ -52,9 +125,9 @@ pub fn emit_ir(
 ) -> Result<(), String> {
     match language {
         Language::Zig => zig::emit_ir(root, output),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        Language::Rust => {
+            unreachable!("callers check capabilities() first, and Rust has none of these yet")
+        }
     }
 }
 
@@ -62,9 +135,9 @@ pub fn emit_ir(
 pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        Language::Rust => {
+            unreachable!("callers check capabilities() first, and Rust has none of these yet")
+        }
     }
 }
 
@@ -73,9 +146,7 @@ pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
 pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Vec<String>> {
     match language {
         Language::Zig => zig::test_commands(build_root),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        Language::Rust => vec![vec!["cargo".to_owned(), "test".to_owned()]],
     }
 }
 
@@ -83,9 +154,8 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
 pub fn is_compile_error(language: Language, output: &str) -> bool {
     match language {
         Language::Zig => zig::is_compile_error(output),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        // rustc reports `error[E0308]: ...`, then Cargo says the crate didn't compile.
+        Language::Rust => output.contains("error[E") || output.contains("error: could not compile"),
     }
 }
 
@@ -93,9 +163,9 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
 pub fn fuzz_command(language: Language, sources: &[String], runs: u64) -> Option<Vec<String>> {
     match language {
         Language::Zig => zig::fuzz_command(sources, runs),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        Language::Rust => {
+            unreachable!("callers check capabilities() first, and Rust has none of these yet")
+        }
     }
 }
 
@@ -111,15 +181,12 @@ pub struct Comment<'a> {
 pub fn lint(registry: &Registry, language: Language, text: &str) -> Vec<Finding> {
     let comments = match language {
         Language::Zig => zig::comments(text),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        Language::Rust => rust::comments(text),
     };
     let mut findings = match language {
         Language::Zig => zig::check(registry, text, &comments),
-        Language::Rust => unreachable!(
-            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
-        ),
+        // The syn-based checks are Rust phase 4; until then, only the shared checks below.
+        Language::Rust => Vec::new(),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);

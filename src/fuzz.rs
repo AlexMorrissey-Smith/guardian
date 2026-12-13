@@ -3,7 +3,6 @@
 
 use crate::languages;
 use crate::project::Project;
-use crate::registry::Language;
 use crate::report::append;
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -41,6 +40,13 @@ pub fn run(
     runs: u64,
     report: &mut String,
 ) -> Result<bool, String> {
+    let language = match languages::language_for(build_root, languages::Step::Fuzzing) {
+        Ok(language) => language,
+        Err(reason) => {
+            append(report, format_args!("fuzz: skipped: {reason}\n"));
+            return Ok(true);
+        }
+    };
     let prefix = project
         .relative(build_root)
         .unwrap_or_else(|| ".".to_owned());
@@ -49,7 +55,7 @@ pub fn run(
         .iter()
         .filter_map(|path| std::fs::read_to_string(project.root.join(path)).ok())
         .collect();
-    let Some(command) = languages::fuzz_command(Language::Zig, &texts, runs) else {
+    let Some(command) = languages::fuzz_command(language, &texts, runs) else {
         report.push_str("fuzz: none (no fuzz tests)\n");
         return Ok(true);
     };

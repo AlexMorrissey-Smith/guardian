@@ -17,7 +17,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// The files a Zig project's tests are built from, in the order guardian tries them.
-const TEST_ROOTS: [&str; 2] = ["src/root.zig", "src/main.zig"];
+pub const TEST_ROOTS: [&str; 2] = ["src/root.zig", "src/main.zig"];
 /// The last lines of the compiler's output shown when the IR can't be built.
 const ERROR_LINES_SHOWN_MAX: usize = 20;
 

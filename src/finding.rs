@@ -52,8 +52,8 @@ impl<'a> Exceptions<'a> {
         Exceptions { lines, file_wide }
     }
 
-    /// True when `<id> exception:` is on the 1-based `line`, in the comment block directly
-    /// above it, or in a file-wide `//!` comment.
+    /// True when `<id> exception:` is on the 1-based `line`, in the comments and attributes
+    /// directly above it, or in a file-wide `//!` comment.
     pub fn waives(&self, id: &str, line: usize) -> bool {
         assert!(line >= 1);
         let marker = format!("{id} exception:");
@@ -66,11 +66,13 @@ impl<'a> Exceptions<'a> {
             return true;
         }
         let above = self.lines[..index.min(self.lines.len())].iter().rev();
+        // The block above runs through attributes (`#[test]`, `#[must_use]`) as well as
+        // comments, but only comments carry markers: an `#[expect]` reason is Clippy's.
         let block = above
             .map(|text| text.trim_start())
-            .take_while(|text| text.starts_with("//"));
+            .take_while(|text| text.starts_with("//") || text.starts_with("#["));
         for text in block {
-            if contains_marker(text, &marker) {
+            if text.starts_with("//") && contains_marker(text, &marker) {
                 return true;
             }
         }
@@ -117,6 +119,21 @@ fn f() void {
             "a blank line ends the comment block"
         );
         assert!(!exceptions.waives("R7", 5));
+    }
+
+    /// A Rust exception above a function reads through its attributes; an attribute's own
+    /// text never waives anything.
+    #[test]
+    fn exceptions_read_through_attributes() {
+        let text = "\
+// R4 exception: a generated table, kept in one place.
+#[must_use]
+#[expect(clippy::too_many_lines, reason = \"R6 exception: not a comment\")]
+fn table() {}
+";
+        let exceptions = Exceptions::new(text);
+        assert!(exceptions.waives("R4", 4));
+        assert!(!exceptions.waives("R6", 4));
     }
 
     /// `R12 exception:` names R12 only: it must not waive R2.

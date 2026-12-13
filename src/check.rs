@@ -13,7 +13,7 @@ use crate::git::{self, Fingerprint};
 use crate::languages;
 use crate::lint;
 use crate::project::Project;
-use crate::registry::Registry;
+use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -49,7 +49,11 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     eprintln!("guardian: checking changes since {base}");
     let build_root = project.build_root(&cwd);
     let mut steps = String::new();
-    let tested = run_tests(&build_root, &mut steps);
+    let tested = run_tests(
+        crate::languages::language_of_build(&build_root),
+        &build_root,
+        &mut steps,
+    );
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
     let mutated = mutate_changed(registry, &project, &build_root, &base, &mut steps)?;
@@ -75,23 +79,50 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 
 /// The project's tests in both builds. A project guardian can't build is a failure, not a
 /// skip, unless it has no build at all.
-fn run_tests(root: &Path, steps: &mut String) -> bool {
-    if !root.join("build.zig").is_file() {
-        steps.push_str("test: skipped, no build.zig\n");
-        return true;
+fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> bool {
+    match language {
+        None => {
+            steps.push_str("test: skipped: no build.zig or Cargo.toml\n");
+            true
+        }
+        Some(Language::Zig) => run_zig_tests(root, steps),
+        Some(Language::Rust) => run_rust_tests(root, steps),
     }
-    let mut passed = run_step(root, "test-debug", &["build", "test"], steps);
+}
+
+fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
+    let mut passed = run_step(root, "test-debug", &["zig", "build", "test"], steps);
     if offers_optimize(root) {
-        passed &= run_step(
-            root,
-            "test-safe",
-            &["build", "test", "-Doptimize=ReleaseSafe"],
-            steps,
-        );
+        let argv = ["zig", "build", "test", "-Doptimize=ReleaseSafe"];
+        passed &= run_step(root, "test-safe", &argv, steps);
     } else {
         // A build without `-Doptimize` picks its own modes; its test step runs whichever it
-        // ships, as the legacy template's runs both Debug and ReleaseSafe.
-        steps.push_str("test-safe: skipped: the build has no -Doptimize option; its test step chooses its own modes\n");
+        // ships, as guardian's template runs both Debug and ReleaseSafe.
+        steps.push_str(
+            "test-safe: skipped: the build has no -Doptimize option; its test step chooses its own modes\n",
+        );
+    }
+    passed
+}
+
+/// `cargo test` in `dev`, and in `release-safe` (what ships) when the project defines it.
+fn run_rust_tests(root: &Path, steps: &mut String) -> bool {
+    let mut passed = run_step(root, "test-dev", &["cargo", "test", "--all-targets"], steps);
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    if manifest
+        .lines()
+        .any(|line| line.trim() == "[profile.release-safe]")
+    {
+        let argv = [
+            "cargo",
+            "test",
+            "--all-targets",
+            "--profile",
+            "release-safe",
+        ];
+        passed &= run_step(root, "test-release-safe", &argv, steps);
+    } else {
+        steps.push_str("test-release-safe: skipped: Cargo.toml defines no release-safe profile\n");
     }
     passed
 }
@@ -106,16 +137,16 @@ fn offers_optimize(root: &Path) -> bool {
     help.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("-Doptimize="))
 }
 
-fn run_step(root: &Path, name: &str, arguments: &[&str], steps: &mut String) -> bool {
-    eprintln!("guardian: zig {}", arguments.join(" "));
-    let output = Command::new("zig")
-        .args(arguments)
+fn run_step(root: &Path, name: &str, argv: &[&str], steps: &mut String) -> bool {
+    eprintln!("guardian: {}", argv.join(" "));
+    let output = Command::new(argv[0])
+        .args(&argv[1..])
         .current_dir(root)
         .output();
     let (ok, detail) = match output {
         Ok(output) if output.status.success() => (true, String::new()),
         Ok(output) => (false, tail(&String::from_utf8_lossy(&output.stderr))),
-        Err(error) => (false, format!("zig: {error}\n")),
+        Err(error) => (false, format!("{}: {error}\n", argv[0])),
     };
     append(
         steps,
@@ -192,26 +223,30 @@ fn mutate_changed(
     base: &str,
     steps: &mut String,
 ) -> Result<bool, String> {
+    let language =
+        match crate::languages::language_for(build_root, crate::languages::Step::Mutation) {
+            Ok(language) => language,
+            Err(reason) => {
+                append(steps, format_args!("mutate: skipped: {reason}\n"));
+                eprintln!("guardian: mutate skipped: {reason}");
+                return Ok(true);
+            }
+        };
     let changed = crate::git::changed(&project.root, base, &[".".to_owned()])?;
     let paths: Vec<String> = changed.keys().cloned().collect();
-    let targets = crate::mutate::targets(project, build_root, &paths, Some(&changed));
+    let targets = crate::mutate::targets(project, build_root, language, &paths, Some(&changed));
     if targets.iter().all(|target| target.mutants.is_empty()) {
         steps.push_str("mutate: nothing changed to mutate\n");
         return Ok(true);
     }
-    if crate::languages::test_commands(crate::registry::Language::Zig, build_root).is_empty() {
-        let reason = "no build.zig or src/root.zig, so there are no tests to run";
+    if crate::languages::test_commands(language, build_root).is_empty() {
+        let reason = "no src/root.zig or src/main.zig, so there are no tests to run";
         append(steps, format_args!("mutate: skipped: {reason}\n"));
         eprintln!("guardian: mutate skipped: {reason}");
         return Ok(true);
     }
     let workers = crate::mutate::default_workers();
-    let tallies = match crate::mutate::run(
-        crate::registry::Language::Zig,
-        build_root,
-        &targets,
-        workers,
-    ) {
+    let tallies = match crate::mutate::run(language, build_root, &targets, workers) {
         Ok(tallies) => tallies,
         Err(reason) => {
             append(steps, format_args!("mutate: fail: {reason}\n"));

@@ -329,3 +329,52 @@ fn mutate_reports_untested_boundaries() {
         "the copies are cleaned up"
     );
 }
+
+/// `check` on a Cargo project runs its tests in `dev` and `release-safe`, holds changed lines
+/// to the shared rules, and skips, with reasons, the steps guardian can't run for Rust yet.
+#[test]
+fn check_runs_a_rust_project() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("cargo isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("rust");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [profile.release-safe]\ninherits = \"release\"\noverflow-checks = true\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    repo.write(".gitignore", "target/\n");
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "// TODO: halve too\npub fn double(x: u32) -> u32 {\n    x * 2\n}\n",
+    );
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(report.contains("test-dev: pass"), "{report}");
+    assert!(report.contains("test-release-safe: pass"), "{report}");
+    assert!(
+        report.contains("src/lib.rs:1:4: R20 TODO comment"),
+        "{report}"
+    );
+    assert!(
+        report.contains("callgraph: skipped: guardian doesn't run the call graph for rust yet"),
+        "{report}"
+    );
+    assert!(
+        report.contains("mutate: skipped: guardian doesn't run mutation testing for rust yet"),
+        "{report}"
+    );
+    assert!(
+        report.contains("fuzz: skipped: guardian doesn't run fuzzing for rust yet"),
+        "{report}"
+    );
+}
