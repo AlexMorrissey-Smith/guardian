@@ -3,6 +3,8 @@
 
 pub mod python;
 pub mod rust;
+mod tree;
+pub mod typescript;
 mod zig;
 
 use crate::finding::{Exceptions, Finding};
@@ -321,16 +323,15 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
         Language::Rust => (rust::comments(text), rust::check(registry, path, text)),
         // One parse gives Python's comments and its findings.
         Language::Python => python::check(registry, path, text),
-        // TypeScript's checks, comments included, come in its phase 2: until then, the
-        // shared line-length check only.
-        Language::TypeScript => (Vec::new(), Vec::new()),
+        Language::TypeScript => typescript::check(registry, path, text),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
 
     let exceptions = match language {
         Language::Python => Exceptions::python(text),
-        Language::Zig | Language::Rust | Language::TypeScript => Exceptions::new(text),
+        Language::TypeScript => Exceptions::typescript(text),
+        Language::Zig | Language::Rust => Exceptions::new(text),
     };
     findings.retain(|finding| !exceptions.waives(finding.id, finding.line));
     findings.sort_by_key(|finding| (finding.line, finding.column));
@@ -545,6 +546,31 @@ mod tests {
         );
     }
 
+    /// Every TypeScript and JavaScript check against fixtures marked by hand: each
+    /// `.expected` file lists the line and ID of every finding its source must give, and no
+    /// others. TSX and JavaScript fixtures go through their own grammar and rules.
+    #[test]
+    fn typescript_fixtures_match_their_expectations() {
+        let mut checked = 0;
+        let mut failures = Vec::new();
+        for (extension, path) in [
+            ("ts", "src/fixture.ts"),
+            ("tsx", "src/fixture.tsx"),
+            ("js", "src/fixture.js"),
+        ] {
+            let (count, found) = fixture_failures(Language::TypeScript, extension, path);
+            checked += count;
+            failures.extend(found);
+        }
+        assert!(checked >= 20, "only {checked} fixtures found");
+        assert!(
+            failures.is_empty(),
+            "{} fixture(s) differ:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn rust_fixtures_match_the_legacy_tidy() {
         let (checked, failures) = fixture_failures(Language::Rust, "rs", "src/fixture.rs");
@@ -712,6 +738,68 @@ mod tests {
             let text = random.mutate(&fixtures[fixture], &PIECES);
             let lines = text.lines().count() + 1;
             for finding in lint(&registry, Language::Python, "src/pkg/fuzz.py", &text) {
+                assert!(
+                    (1..=lines).contains(&finding.line),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+                assert!(finding.column >= 1, "GUARDIAN_SEED={seed}: {finding:?}");
+                assert!(
+                    registry.find(finding.id).is_some(),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+            }
+        }
+    }
+
+    /// Seeded random edits of every TypeScript, TSX and JavaScript fixture, through
+    /// tree-sitter-typescript and the checks: nothing panics, every finding points inside the
+    /// file at a registered ID.
+    #[test]
+    fn fuzz_typescript_lint() {
+        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        const PIECES: [&str; 18] = [
+            "function ",
+            "class ",
+            "{",
+            "}",
+            "(",
+            ")",
+            "\"",
+            "`${",
+            "//",
+            "/*",
+            "\n",
+            "=>",
+            "as unknown as ",
+            "!",
+            "<div>",
+            "while (true)",
+            "assert(",
+            "catch ",
+        ];
+        const PATHS: [&str; 3] = ["src/fuzz.ts", "src/fuzz.tsx", "src/fuzz.js"];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript");
+        let fixtures: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .filter(|entry| {
+                entry.path().extension().is_some_and(|extension| {
+                    ["ts", "tsx", "js"].iter().any(|kind| extension == *kind)
+                })
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect();
+        let base = fuzz_seed();
+        for run in 0..fuzz_runs() {
+            let seed = base.wrapping_add(run);
+            let mut random = Random::new(seed);
+            let fixture = random.below(fixtures.len());
+            let path = PATHS[random.below(PATHS.len())];
+            let text = random.mutate(&fixtures[fixture], &PIECES);
+            let lines = text.lines().count() + 1;
+            for finding in lint(&registry, Language::TypeScript, path, &text) {
                 assert!(
                     (1..=lines).contains(&finding.line),
                     "GUARDIAN_SEED={seed}: {finding:?}"

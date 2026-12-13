@@ -19,13 +19,13 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 | R4  | Functions are 60 lines or fewer                                  | `lint`                                                                     |
 | R5  | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail                       |
 | R6  | Smallest possible scope; no mutable globals                      | `lint`: `var`, module-level `let`, exported mutable objects                |
-| R7  | Handle every error; validate every parameter                     | `lint`: empty `catch`, non-`Error` throws; ESLint: promises nobody awaits  |
+| R7  | Handle every error; validate every parameter                     | `lint`: empty `catch`, non-`Error` throws; oxlint: promises nobody awaits  |
 | R8  | No metaprogramming beyond the simple                             | `lint`: `eval`, `new Function`, `with`, `Proxy`, prototype changes         |
 | R9  | One level of pointers; no function pointers; casts justified     | `lint`: `any`, `as unknown as`, non-null `!`, dispatch tables of functions |
-| R10 | Tests pass in debug and safe builds; every check is clean        | `guardian check`: tests, `tsc` strict, ESLint type-checked, the formatter  |
-| R11 | Lines are 100 columns or fewer                                   | The formatter; `lint` for what it can't wrap                               |
+| R10 | Tests pass in debug and safe builds; every check is clean        | `guardian check`: tests, `tsc` strict, oxlint `--type-aware`, oxfmt        |
+| R11 | Lines are 100 columns or fewer                                   | oxfmt; `lint` for what it can't wrap                                       |
 | R12 | Split compound assertions                                        | `lint`                                                                     |
-| R13 | Simple, positive conditions                                      | Review; ESLint: exhaustive `switch`                                        |
+| R13 | Simple, positive conditions                                      | Review; oxlint: exhaustive `switch`                                        |
 | R14 | Index, count and size are different quantities                   | Review                                                                     |
 | R15 | Explicit options at call sites                                   | Review; `lint`: `boolean` parameters                                       |
 | R16 | Explicitly sized integers for data; checked conversions          | `tsc` strict; `lint`: exported functions without types, `as` casts         |
@@ -66,8 +66,8 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 
 MUST NOT delete an assertion, raise a limit, add an exception to get past a finding, raise a baseline count, skip a git hook (`--no-verify`), or change guardian's or the project's check configuration. **If a check seems wrong, stop and ask.** If no one will answer, write the code the check wants; if you can't, record the conflict and your choice in your summary.
 
-- The project's check configuration is `tsconfig.json`, `eslint.config.*`, the formatter's configuration, `package.json`'s `scripts`, and `.githooks/`. Don't edit them.
-- `guardian check` passes its own strict flags to `tsc` and picks ESLint's rules itself, so loosening `tsconfig.json` changes nothing it checks.
+- The project's check configuration is `tsconfig.json`, `.oxlintrc.json`, `.oxfmtrc.json`, `package.json`'s `scripts`, and `.githooks/`. Don't edit them.
+- `guardian check` passes its own strict flags to `tsc` and picks oxlint's rules itself, so loosening `tsconfig.json` changes nothing it checks.
 
 ## 3. Exceptions
 
@@ -83,14 +83,14 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 **Baseline.** In an older codebase, `guardian-baseline.txt` records each file's existing violations, and a file fails only when a count rises. It never covers lines you changed. MUST NOT add to it or raise it; when your fixes lower a count, run `guardian baseline` and say so.
 
-**Found by ESLint or tsc:** a directive naming the rule, with the guardian rule in the same comment.
+**Found by oxlint or tsc:** a directive naming the rule, with the guardian rule in the same comment.
 
 ```ts
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- R9 exception: the JSON parser's output, checked below.
+// oxlint-disable-next-line typescript/no-explicit-any -- R9 exception: the JSON parser's output, checked below.
 // @ts-expect-error R16 exception: the DOM types lag the spec; `fetchLater` exists in Chrome 135.
 ```
 
-- `@ts-expect-error` fails when the error it waives goes away, so stale exceptions get removed. **`@ts-ignore` and `@ts-nocheck` are themselves reported (R10),** as is an `eslint-disable` that names no rule or no guardian rule.
+- `@ts-expect-error` fails when the error it waives goes away, so stale exceptions get removed. **`@ts-ignore` and `@ts-nocheck` are themselves reported (R10),** as is an `oxlint-disable` (or `eslint-disable`) that names no rule or no guardian rule.
 - A file-wide exception is a `//` comment before the module's first statement.
 
 ## 4. The Power of Ten rules
@@ -263,7 +263,7 @@ function apply(operation: Operation, a: number, b: number): number {
 
 ### R10: Tests pass in debug and safe builds; every check is clean
 
-- `guardian check` runs `tsc --noEmit` with `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride` and `noFallthroughCasesInSwitch`. It also runs ESLint with typescript-eslint's type-checked rules, the project's formatter in check mode, and the project's `test` script. Each MUST be clean.
+- `guardian check` runs `tsc --noEmit` with `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride` and `noFallthroughCasesInSwitch`. It also runs `oxlint --type-aware`, `oxfmt --check`, and the project's `test` script. Each MUST be clean.
 - The tests run with deprecations thrown as errors (`--throw-deprecation`), and an unhandled rejection fails them.
 - Every exported function is called by a test. Each test says at the top, in its description or a comment, what it checks and how.
 
@@ -284,7 +284,7 @@ Each behavior change gets the tests that apply:
 
 - No exceptions. Let the formatter wrap a trailing-comma list, or name a long expression.
 
-- The formatter wraps code at 100 columns, but not strings, template literals or comments. Split a long string with `+` across lines.
+- oxfmt wraps code at 100 columns, but not strings, template literals or comments. Split a long string with `+` across lines.
 
 ### R12: Split compound assertions
 
@@ -401,18 +401,18 @@ Each behavior change gets the tests that apply:
 | Command                                 | What it does                                                                                       |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`               | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`                        | Tests, `tsc`, ESLint, the formatter, changed lines, call graph, mutants, fuzz                      |
+| `guardian check`                        | Tests, `tsc`, oxlint, oxfmt, changed lines, call graph, mutants, fuzz                              |
 | `guardian callgraph`                    | Recursion across modules, from the source                                                          |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project                                                |
 | `guardian fuzz [--runs n]`              | The fuzz tests                                                                                     |
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
 | `npm test`                              | The project's tests: the fast loop while you work                                                  |
 
-The edit hook doesn't run `tsc` or ESLint's type-checked rules, which take seconds; `guardian check` does. Run `tsc --noEmit` yourself as you go. `guardian check` writes `.guardian/check-report.txt`; it mutation-tests only the functions you changed, so run it when the work is done.
+The edit hook doesn't run `tsc` or oxlint's type-aware rules, which take seconds; `guardian check` does. Run `tsc --noEmit` yourself as you go. `guardian check` writes `.guardian/check-report.txt`; it mutation-tests only the functions you changed, so run it when the work is done.
 
 ## 9. TypeScript notes
 
-- **guardian's per-file checks read syntax only.** They can't see types; `tsc` and ESLint can.
+- **guardian's per-file checks read syntax only.** They can't see types; `tsc` and oxlint `--type-aware` can.
 - **TypeScript and JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) follow the same rules. Declaration files (`.d.ts`) only declare.
 - **Test code** is code under `test/`, `tests/` or `__tests__/`, or in a file named `*.test.*` or `*.spec.*`. Test code may allocate, may use `any` in test doubles, and doesn't count toward assertion density.
 - **The entry point** is one call to a `main()` function; `main` may allocate and print.

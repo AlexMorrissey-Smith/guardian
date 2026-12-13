@@ -10,19 +10,19 @@
 
 ### Never weaken a check
 
-- The project's check configuration is `tsconfig.json`, `eslint.config.*`, the formatter's configuration, `package.json`'s `scripts`, and `.githooks/`. Don't edit them.
-- `{{check}}` passes its own strict flags to `tsc` and picks ESLint's rules itself, so loosening `tsconfig.json` changes nothing it checks.
+- The project's check configuration is `tsconfig.json`, `.oxlintrc.json`, `.oxfmtrc.json`, `package.json`'s `scripts`, and `.githooks/`. Don't edit them.
+- `{{check}}` passes its own strict flags to `tsc` and picks oxlint's rules itself, so loosening `tsconfig.json` changes nothing it checks.
 
 ## Exceptions
 
-**Found by ESLint or tsc:** a directive naming the rule, with the guardian rule in the same comment.
+**Found by oxlint or tsc:** a directive naming the rule, with the guardian rule in the same comment.
 
 ```ts
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- R9 exception: the JSON parser's output, checked below.
+// oxlint-disable-next-line typescript/no-explicit-any -- R9 exception: the JSON parser's output, checked below.
 // @ts-expect-error R16 exception: the DOM types lag the spec; `fetchLater` exists in Chrome 135.
 ```
 
-- `@ts-expect-error` fails when the error it waives goes away, so stale exceptions get removed. **`@ts-ignore` and `@ts-nocheck` are themselves reported (R10),** as is an `eslint-disable` that names no rule or no guardian rule.
+- `@ts-expect-error` fails when the error it waives goes away, so stale exceptions get removed. **`@ts-ignore` and `@ts-nocheck` are themselves reported (R10),** as is an `oxlint-disable` (or `eslint-disable`) that names no rule or no guardian rule.
 - A file-wide exception is a `//` comment before the module's first statement.
 
 ### R1
@@ -150,7 +150,7 @@ function apply(operation: Operation, a: number, b: number): number {
 
 <!-- replace -->
 
-- `{{check}}` runs `tsc --noEmit` with `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride` and `noFallthroughCasesInSwitch`. It also runs ESLint with typescript-eslint's type-checked rules, the project's formatter in check mode, and the project's `test` script. Each MUST be clean.
+- `{{check}}` runs `tsc --noEmit` with `strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride` and `noFallthroughCasesInSwitch`. It also runs `oxlint --type-aware`, `oxfmt --check`, and the project's `test` script. Each MUST be clean.
 - The tests run with deprecations thrown as errors (`--throw-deprecation`), and an unhandled rejection fails them.
 - Every exported function is called by a test. Each test says at the top, in its description or a comment, what it checks and how.
 
@@ -167,7 +167,7 @@ Each behavior change gets the tests that apply:
 
 ### R11
 
-- The formatter wraps code at 100 columns, but not strings, template literals or comments. Split a long string with `+` across lines.
+- oxfmt wraps code at 100 columns, but not strings, template literals or comments. Split a long string with `+` across lines.
 
 ### R13
 
@@ -236,18 +236,18 @@ Each behavior change gets the tests that apply:
 | Command                                 | What it does                                                                                       |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`               | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`                        | Tests, `tsc`, ESLint, the formatter, changed lines, call graph, mutants, fuzz                      |
+| `guardian check`                        | Tests, `tsc`, oxlint, oxfmt, changed lines, call graph, mutants, fuzz                              |
 | `guardian callgraph`                    | Recursion across modules, from the source                                                          |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project                                                |
 | `guardian fuzz [--runs n]`              | The fuzz tests                                                                                     |
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
 | `{{unit}}`                              | The project's tests: the fast loop while you work                                                  |
 
-The edit hook doesn't run `tsc` or ESLint's type-checked rules, which take seconds; `guardian check` does. Run `tsc --noEmit` yourself as you go. `guardian check` writes `.guardian/check-report.txt`; it mutation-tests only the functions you changed, so run it when the work is done.
+The edit hook doesn't run `tsc` or oxlint's type-aware rules, which take seconds; `guardian check` does. Run `tsc --noEmit` yourself as you go. `guardian check` writes `.guardian/check-report.txt`; it mutation-tests only the functions you changed, so run it when the work is done.
 
 ## TypeScript notes
 
-- **guardian's per-file checks read syntax only.** They can't see types; `tsc` and ESLint can.
+- **guardian's per-file checks read syntax only.** They can't see types; `tsc` and oxlint `--type-aware` can.
 - **TypeScript and JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) follow the same rules. Declaration files (`.d.ts`) only declare.
 - **Test code** is code under `test/`, `tests/` or `__tests__/`, or in a file named `*.test.*` or `*.spec.*`. Test code may allocate, may use `any` in test doubles, and doesn't count toward assertion density.
 - **The entry point** is one call to a `main()` function; `main` may allocate and print.

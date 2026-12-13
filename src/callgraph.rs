@@ -518,12 +518,10 @@ fn waive(project: &Project, path: &str, findings: Vec<Finding>) -> Vec<Finding> 
     };
     let exceptions = match crate::languages::detect(path) {
         Some(crate::registry::Language::Python) => Exceptions::python(&text),
-        Some(
-            crate::registry::Language::Zig
-            | crate::registry::Language::Rust
-            | crate::registry::Language::TypeScript,
-        )
-        | None => Exceptions::new(&text),
+        Some(crate::registry::Language::TypeScript) => Exceptions::typescript(&text),
+        Some(crate::registry::Language::Zig | crate::registry::Language::Rust) | None => {
+            Exceptions::new(&text)
+        }
     };
     findings
         .into_iter()

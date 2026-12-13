@@ -256,7 +256,7 @@ hint = "Handle the error, return it, or prove in a comment that it can't happen.
 zig = "`lint`: `catch {}`, error switches, `_ = f()`, proofs, error sets"
 rust = "Clippy: `unwrap`, ignored results; `lint`: `Err(..) => {}`, proofs"
 python = "`lint`: bare and empty `except`; Ruff"
-typescript = "`lint`: empty `catch`, non-`Error` throws; ESLint: promises nobody awaits"
+typescript = "`lint`: empty `catch`, non-`Error` throws; oxlint: promises nobody awaits"
 c = "compiler: `[[nodiscard]]`, `-Wswitch-enum`; `tidy`: `(void)f()`"
 
 [[entries]]
@@ -289,7 +289,7 @@ hint = "Run the full check and fix what it reports."
 zig = "`guardian check`"
 rust = "`guardian check`"
 python = "`guardian check`: tests under `-X dev -W error`, Ruff, mypy `--strict`"
-typescript = "`guardian check`: tests, `tsc` strict, ESLint type-checked, the formatter"
+typescript = "`guardian check`: tests, `tsc` strict, oxlint `--type-aware`, oxfmt"
 c = "`make test`; `tidy`: every `test_*` function runs"
 
 # TigerStyle.
@@ -302,7 +302,7 @@ hint = "Wrap with a trailing comma, or name a long expression."
 zig = "`lint`"
 rust = "rustfmt; `lint` for what rustfmt can't wrap"
 python = "`ruff format`; `lint` for what it can't wrap"
-typescript = "The formatter; `lint` for what it can't wrap"
+typescript = "oxfmt; `lint` for what it can't wrap"
 c = "`tidy`; clang-format"
 
 [[entries]]
@@ -324,7 +324,7 @@ hint = "State the condition positively; nest the parts that mean different thing
 zig = "Review"
 rust = "Review"
 python = "Review"
-typescript = "Review; ESLint: exhaustive `switch`"
+typescript = "Review; oxlint: exhaustive `switch`"
 c = "`tidy`: braces; review"
 
 [[entries]]

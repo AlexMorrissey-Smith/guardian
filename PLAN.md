@@ -63,13 +63,13 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
     - `// <ID> exception: <reason>` comments, as in Rust.
     - For ESLint, `// eslint-disable-next-line <rule> -- <ID> exception: <reason>`.
     - For tsc, `// @ts-expect-error <ID> exception: <reason>`.
-    - A bare `eslint-disable`, a `@ts-ignore` or `@ts-nocheck`, or a `@ts-expect-error` with no rule is R10.
-- **Type-aware lint is TypeScript's Clippy:** ESLint with typescript-eslint's `strict-type-checked` rules. That is where R7's floating promises, R9's `no-unsafe-*` and R13's `switch-exhaustiveness-check` come from.
-    - guardian writes its own flat config to `.guardian/` and passes it with `--config`, so a project needs no ESLint setup.
+    - A bare `oxlint-disable` or `eslint-disable`, a `@ts-ignore` or `@ts-nocheck`, or a `@ts-expect-error` with no rule is R10.
+- **Type-aware lint is TypeScript's Clippy: oxlint with `--type-aware`** (decided: fast, as Ruff is for Python). Its type-aware rules come from `oxlint-tsgolint`, built on tsgo. That is where R7's floating promises, R9's `no-unsafe-*` and R13's `switch-exhaustiveness-check` come from. ESLint and typescript-eslint aren't used.
+    - guardian writes its own config to `.guardian/` and passes it with `--config`, so a project needs no lint setup. `--deny-warnings` makes every finding fail.
     - A registry table maps each rule to its ID.
-    - oxlint is the fast alternative, but its type-aware mode is newer. Measure both in phase 3 and decide.
+    - If a rule the plan relies on is missing from oxlint, record the gap here rather than add ESLint.
 - **tsc in `check` only:** it takes seconds. The project's own `typescript` comes first, and if that is TypeScript 7 (the native compiler), all the better. guardian's strict flags go on the command line, over the project's `tsconfig.json`.
-- **Formatting:** the project's own formatter, Prettier or Biome, in check mode. With neither, Prettier.
+- **Formatting: oxfmt** in check mode (decided), at 100 columns, for every project.
 - **Finding the tools:**
     - The package manager comes from the lockfile: `package-lock.json` is npm, `pnpm-lock.yaml` is pnpm, `bun.lock` is Bun.
     - Tools come from `node_modules/.bin`, else `PATH`, else the package manager's `exec` or `dlx`.
@@ -89,13 +89,18 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
     - Detection covers `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`. It skips `node_modules`, `dist`, `coverage`, framework caches and `*.min.*`.
     - `package.json` marks a build root. An npm, Yarn or Bun `workspaces` field, or `pnpm-workspace.yaml`, makes the workspace the build root for the packages under it.
     - Every whole-project step is off until its phase, and `lint` checks only line length until phase 2.
-2. **Per-file checks** on tree-sitter-typescript, with exceptions, fixtures, the corpus run and fuzz targets.
-3. **Check-time tools:** tsc, ESLint with typescript-eslint (or oxlint), the formatter and the tests, with tool discovery and the rule-to-ID maps.
+2. **Per-file checks** on tree-sitter-typescript, with exceptions, fixtures, the corpus run and fuzz targets. **Done.**
+    - One checker for both grammars: TypeScript for `.ts`, `.mts` and `.cts`; TSX for `.tsx` and JavaScript. JavaScript skips R16's signature check, since its types live in JSDoc.
+    - Exceptions read `//` and block comments and decorators. File-wide exceptions are the comments before the first statement. `@ts-ignore`, `@ts-nocheck`, and an `@ts-expect-error` or `oxlint-disable`/`eslint-disable` without a rule or an exception are R10.
+    - R9's dispatch tables are objects of functions stored in a variable, field or assignment. An object passed or returned is callbacks, which the rules allow.
+    - 22 hand-marked fixtures (`.ts`, `.tsx`, `.js`), a seeded fuzz test and the `typescript_lint` cargo-fuzz target (300,000 runs clean).
+    - The corpus is npm's own source, already on the machine: 1,145 files in 0.24 s with no crash. Sampled findings were real, such as a recursion npm's own comment admits.
+3. **Check-time tools:** tsc, oxlint `--type-aware`, `oxfmt --check` and the tests, with tool discovery and the rule-to-ID map.
 4. **Call graph** from the source, across modules.
 5. **Mutation testing and fuzzing,** measured against StrykerJS.
 6. **Integration:** `guardian init typescript` and fish `init --ts`.
     - The template runs on Node, which runs `.ts` files directly (type stripping) and has `node:test`, so the tests need no extra dependency.
-    - It has a `package.json` with `typescript`, `eslint` and `typescript-eslint` as dev dependencies, and a `tsconfig.json` and `eslint.config.js` generated from the registry.
+    - It has a `package.json` with `typescript`, `oxlint`, `oxlint-tsgolint` and `oxfmt` as dev dependencies, and a `tsconfig.json`, `.oxlintrc.json` and `.oxfmtrc.json` generated from the registry.
     - It also has `src/`, a test, and the shared files.
     - Bun as the runtime is the open choice, to settle at phase 6.
 
@@ -105,6 +110,7 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
 
 ## Known gaps and possible follow-ups
 
+- **TypeScript's per-file checks** can't see types, so these are left to tsc, oxlint or review: computed property writes on objects (R8), shadowing (R6), and `/` on integers (S5).
 - **tree-sitter-zig 1.1.2** can't parse Zig 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). guardian drops findings in unparsed regions. The grammar needs fixing, upstream or vendored.
 - **Rust findings have column 1:** the ported checks report lines only. Columns could come from `syn` spans.
 - **Python's call graph** can't see calls through variables, callbacks or dynamic dispatch. `rules/python.md` leaves those to review.

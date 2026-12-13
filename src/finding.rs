@@ -41,8 +41,9 @@ pub struct Exceptions<'a> {
     /// The file-wide comment lines: `//!` in Zig and Rust; in Python, the comments before
     /// the module's first statement.
     file_wide: Vec<&'a str>,
-    /// What starts a comment line.
-    comment: &'static str,
+    /// What starts a comment line: `//`; `#` in Python; `//`, `/*` and `*` in TypeScript,
+    /// whose doc comments are blocks.
+    comments: &'static [&'static str],
     /// What starts a line that the comment block above a declaration reads through:
     /// Rust's attributes, Python's decorators.
     annotation: &'static str,
@@ -63,8 +64,37 @@ impl<'a> Exceptions<'a> {
         Exceptions {
             lines,
             file_wide,
-            comment: "//",
+            comments: &["//"],
             annotation: "#[",
+        }
+    }
+
+    /// The exceptions in a TypeScript or JavaScript file. File-wide ones are the comments
+    /// before the first statement, after any `#!` line and `"use strict"`.
+    pub fn typescript(text: &'a str) -> Exceptions<'a> {
+        const COMMENTS: [&str; 3] = ["//", "/*", "*"];
+        let lines: Vec<&str> = text.lines().collect();
+        let mut file_wide = Vec::new();
+        for line in &lines {
+            let trimmed = line.trim();
+            let is_preamble = trimmed.is_empty()
+                || trimmed.starts_with("#!")
+                || ["\"use strict\"", "'use strict'"]
+                    .iter()
+                    .any(|directive| trimmed.starts_with(directive));
+            if is_preamble {
+                continue;
+            }
+            if !COMMENTS.iter().any(|comment| trimmed.starts_with(comment)) {
+                break;
+            }
+            file_wide.push(trimmed);
+        }
+        Exceptions {
+            lines,
+            file_wide,
+            comments: &COMMENTS,
+            annotation: "@",
         }
     }
 
@@ -103,7 +133,7 @@ impl<'a> Exceptions<'a> {
         Exceptions {
             lines,
             file_wide,
-            comment: "#",
+            comments: &["#"],
             annotation: "@",
         }
     }
@@ -124,11 +154,12 @@ impl<'a> Exceptions<'a> {
         let above = self.lines[..index.min(self.lines.len())].iter().rev();
         // The block above runs through attributes (`#[test]`) and decorators as well as
         // comments, but only comments carry markers: an `#[expect]` reason is Clippy's.
+        let is_comment = |text: &str| self.comments.iter().any(|start| text.starts_with(start));
         let block = above
             .map(|text| text.trim_start())
-            .take_while(|text| text.starts_with(self.comment) || text.starts_with(self.annotation));
+            .take_while(|text| is_comment(text) || text.starts_with(self.annotation));
         for text in block {
-            if text.starts_with(self.comment) && contains_marker(text, &marker) {
+            if is_comment(text) && contains_marker(text, &marker) {
                 return true;
             }
         }
