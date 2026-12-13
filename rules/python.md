@@ -10,6 +10,7 @@
 ### Never weaken a check
 
 - The project's check configuration is `pyproject.toml`'s `[tool.ruff]`, `[tool.mypy]` and `[tool.pytest]` tables and `.githooks/`. Don't edit them.
+- `{{check}}` picks Ruff's rules and mypy's strictness itself. A `[tool.ruff]` table changes only settings such as the line length, and a `[tool.mypy]` table can only add checks.
 - **Never run with `-O` or set `PYTHONOPTIMIZE`:** they strip every `assert`, and R5 with them.
 
 ## Exceptions

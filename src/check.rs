@@ -50,11 +50,13 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let build_root = project.build_root(&cwd);
     let mut steps = String::new();
     let language = crate::languages::language_of_build(&build_root);
-    let tested = run_tests(language, &build_root, &mut steps);
-    let compiler_clean = match language {
-        Some(Language::Rust) => rust_lints(registry, &project, &build_root, &mut steps),
-        // Ruff and mypy come in Python's phase 3.
-        Some(Language::Zig | Language::Python) | None => true,
+    let (tested, compiler_clean) = match language {
+        Some(Language::Python) => python_steps(registry, &project, &build_root, &mut steps),
+        Some(Language::Rust) => (
+            run_tests(language, &build_root, &mut steps),
+            rust_lints(registry, &project, &build_root, &mut steps),
+        ),
+        Some(Language::Zig) | None => (run_tests(language, &build_root, &mut steps), true),
     };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
@@ -87,10 +89,8 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
             steps.push_str("test: skipped: no build.zig, Cargo.toml or pyproject.toml\n");
             true
         }
-        Some(Language::Python) => {
-            steps.push_str("test: skipped: guardian doesn't run Python's tests yet\n");
-            true
-        }
+        // Python's tests run with its other tools, in its environment.
+        Some(Language::Python) => true,
         Some(Language::Zig) => run_zig_tests(root, steps),
         Some(Language::Rust) => run_rust_tests(root, steps),
     }
@@ -140,19 +140,33 @@ fn offers_optimize(root: &Path) -> bool {
 }
 
 fn run_step(root: &Path, name: &str, argv: &[&str], steps: &mut String) -> bool {
-    eprintln!("guardian: {}", argv.join(" "));
-    let output = Command::new(argv[0])
+    run_checked(root, name, argv, |status| status == Some(0), steps)
+}
+
+/// Runs `argv` as a step that passes when `passes` accepts its exit status. `PYTHONOPTIMIZE`
+/// is cleared: it would strip the assertions the tests rely on.
+fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
+    root: &Path,
+    name: &str,
+    argv: &[S],
+    passes: impl Fn(Option<i32>) -> bool,
+    steps: &mut String,
+) -> bool {
+    let shown: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
+    eprintln!("guardian: {}", shown.join(" "));
+    let output = Command::new(&argv[0])
         .args(&argv[1..])
+        .env_remove("PYTHONOPTIMIZE")
         .current_dir(root)
         .output();
     let (ok, detail) = match output {
-        Ok(output) if output.status.success() => (true, String::new()),
+        Ok(output) if passes(output.status.code()) => (true, String::new()),
         Ok(output) => {
             // `cargo fmt --check` writes its diff to stdout; compilers write to stderr.
             let text = [output.stdout, output.stderr].concat();
             (false, tail(&String::from_utf8_lossy(&text)))
         }
-        Err(error) => (false, format!("{}: {error}\n", argv[0])),
+        Err(error) => (false, format!("{}: {error}\n", shown[0])),
     };
     append(
         steps,
@@ -195,24 +209,78 @@ fn rust_lints(
 ) -> bool {
     let formatted = run_step(build_root, "fmt", &["cargo", "fmt", "--check"], steps);
     eprintln!("guardian: cargo clippy");
-    let files = match crate::languages::rust::clippy::run(registry, project, build_root) {
-        Ok(files) => files,
+    let files = crate::languages::rust::clippy::run(registry, project, build_root);
+    let clean = tool_findings(registry, steps, "clippy", files);
+    formatted && clean
+}
+
+/// Python's tools, in the project's environment: the tests under `-X dev -W error`, then
+/// `ruff format --check`, Ruff and mypy. Returns whether the tests passed, and whether the
+/// rest was clean. Ruff's and mypy's rule findings fail the check wherever they are, as
+/// Clippy's do; Ruff's suggestions are listed.
+fn python_steps(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    steps: &mut String,
+) -> (bool, bool) {
+    use crate::languages::python::tools;
+    let environment = match tools::Environment::find(build_root) {
+        Ok(environment) => environment,
         Err(reason) => {
-            append(steps, format_args!("clippy: fail: {reason}\n"));
+            append(steps, format_args!("python: fail: {reason}\n"));
             eprintln!("guardian: {reason}");
-            return false;
+            return (false, false);
         }
+    };
+    let test_argv = environment.test_command();
+    let tested = run_checked(build_root, "test", &test_argv, tools::tests_passed, steps);
+    let formatted = match tools::format_command(registry, &environment, build_root) {
+        Ok(argv) => run_checked(
+            build_root,
+            "format",
+            &argv,
+            |status| status == Some(0),
+            steps,
+        ),
+        Err(reason) => failed_step(steps, "format", &reason),
+    };
+    eprintln!("guardian: ruff check");
+    let ruff = tools::ruff(registry, &environment, project, build_root);
+    let ruff_clean = tool_findings(registry, steps, "ruff", ruff);
+    eprintln!("guardian: mypy");
+    let mypy = tools::mypy(registry, &environment, project, build_root);
+    let mypy_clean = tool_findings(registry, steps, "mypy", mypy);
+    (tested, formatted && ruff_clean && mypy_clean)
+}
+
+fn failed_step(steps: &mut String, name: &str, reason: &str) -> bool {
+    append(steps, format_args!("{name}: fail: {reason}\n"));
+    eprintln!("guardian: {reason}");
+    false
+}
+
+/// Reports a linter's findings as a step: it passes with no rule findings.
+fn tool_findings(
+    registry: &Registry,
+    steps: &mut String,
+    name: &str,
+    files: Result<Vec<crate::report::FileFindings>, String>,
+) -> bool {
+    let files = match files {
+        Ok(files) => files,
+        Err(reason) => return failed_step(steps, name, &reason),
     };
     let rendered = report::render(registry, &files, Show::Both, None);
     let clean = rendered.rules == 0;
     let result = if clean { "pass" } else { "fail" };
     append(
         steps,
-        format_args!("clippy: {result} ({} rule violation(s))\n", rendered.rules),
+        format_args!("{name}: {result} ({} rule violation(s))\n", rendered.rules),
     );
     steps.push_str(&rendered.text);
     eprint!("{}", rendered.text);
-    formatted && clean
+    clean
 }
 
 /// Recursion across files and stack arrays, from the IR of the test build. Every finding in

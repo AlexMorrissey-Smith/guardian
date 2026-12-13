@@ -2,9 +2,11 @@
 //! ID with its title and the registry's fix, so the fix is printed once, not per finding.
 
 use crate::finding::Finding;
+use crate::project::Project;
 use crate::registry::{Kind, Registry};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
+use std::path::Path;
 
 /// A file's findings, as they will be shown.
 #[derive(Debug)]
@@ -13,6 +15,34 @@ pub struct FileFindings {
     pub findings: Vec<Finding>,
     /// Notes about the file: a read error, or counts over the baseline.
     pub notes: Vec<String>,
+}
+
+/// One diagnostic from an outside tool: its file (absolute, or relative to the build root),
+/// and the finding.
+pub type Located = (String, Finding);
+
+/// Findings by project-relative path. Files outside the project (dependencies, the standard
+/// library) are left out: they aren't the project's to fix.
+pub fn group(project: &Project, build_root: &Path, found: Vec<Located>) -> Vec<FileFindings> {
+    let mut by_path: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+    for (file, finding) in found {
+        let absolute = build_root.join(&file);
+        let Some(path) = project.relative(&absolute) else {
+            continue;
+        };
+        by_path.entry(path).or_default().push(finding);
+    }
+    by_path
+        .into_iter()
+        .map(|(path, mut findings)| {
+            findings.sort_by_key(|finding| (finding.line, finding.column));
+            FileFindings {
+                path,
+                findings,
+                notes: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]

@@ -66,6 +66,7 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 MUST NOT delete an assertion, raise a limit, add an exception to get past a finding, raise a baseline count, skip a git hook (`--no-verify`), or change guardian's or the project's check configuration. **If a check seems wrong, stop and ask.** If no one will answer, write the code the check wants; if you can't, record the conflict and your choice in your summary.
 
 - The project's check configuration is `pyproject.toml`'s `[tool.ruff]`, `[tool.mypy]` and `[tool.pytest]` tables and `.githooks/`. Don't edit them.
+- `guardian check` picks Ruff's rules and mypy's strictness itself. A `[tool.ruff]` table changes only settings such as the line length, and a `[tool.mypy]` table can only add checks.
 - **Never run with `-O` or set `PYTHONOPTIMIZE`:** they strip every `assert`, and R5 with them.
 
 ## 3. Exceptions

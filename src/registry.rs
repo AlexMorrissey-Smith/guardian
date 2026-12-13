@@ -110,6 +110,22 @@ pub struct LanguageInfo {
     /// The compiler linter `guardian check` runs, for languages that have one.
     #[serde(default)]
     pub lints: Option<LintSettings>,
+    /// The type checker `guardian check` runs, for languages that have one apart from the
+    /// compiler.
+    #[serde(default)]
+    pub types: Option<TypeSettings>,
+}
+
+/// A type checker's settings: mypy's, for Python.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeSettings {
+    /// Passed on every run, on top of the project's own configuration.
+    pub flags: Vec<String>,
+    /// The ID for an error code missing from `ids`.
+    pub default: String,
+    /// The rule or suggestion each error code checks.
+    pub ids: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]

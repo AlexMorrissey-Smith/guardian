@@ -35,6 +35,42 @@ advice = "guardian lint --advice"
 baseline = "guardian baseline"
 unit = "python -m pytest"
 
+# Ruff, as `guardian check` runs it. `warn` and `advice` are passed as `--select`, `allow` as
+# `--ignore`, so the project needs no Ruff setup; a project's own Ruff configuration replaces
+# `config`. An `ids` key matches a code or a code prefix, the longest winning.
+[languages.python.lints]
+warn = [
+	"E", "W", "F", "B", "BLE", "S", "ANN", "FBT", "N", "A", "PL", "UP", "RUF", "T10", "ERA",
+	"PT", "ARG", "SLF", "SIM115",
+]
+deny = []
+# Rules that fight guardian's: assertions are required (R5), tests use seeded `random`,
+# R11 is checked by guardian and `ruff format`, R14's units aren't magic values, and a
+# project may test with unittest's assertions.
+allow = ["S101", "S311", "S603", "S607", "E501", "PLR2004", "PT009", "PT027"]
+advice = ["T20", "RUF015"]
+# A code missing from `ids` counts as R10: every check is clean.
+ids = { "E722" = "R7", "BLE" = "R7", "S110" = "R7", "S112" = "R7", "B012" = "R7", "B904" = "R7", "PLW0602" = "R6", "PLW0603" = "R6", "PLW2901" = "R6", "B006" = "R6", "B008" = "R6", "B023" = "R6", "RUF012" = "R6", "S102" = "R8", "S307" = "R8", "S301" = "R8", "S506" = "R8", "ANN401" = "R9", "ANN" = "R16", "FBT" = "R15", "PLR0913" = "R15", "PLR0917" = "R15", "PLR0911" = "R4", "PLR0912" = "R4", "PLR0915" = "R4", "T10" = "R20", "SIM115" = "R24", "N" = "R17", "A" = "R17", "T20" = "S13", "RUF015" = "S23" }
+
+# Passed as `--config` options, unless the project configures Ruff itself. Test code may
+# skip annotations, print, and use the patterns `lint` allows in tests.
+[languages.python.lints.config]
+"line-length" = 100
+"lint.per-file-ignores" = { "tests/**" = ["S", "ANN", "FBT", "ARG", "SLF", "T20"], "**/test_*.py" = ["S", "ANN", "FBT", "ARG", "SLF", "T20"], "**/*_test.py" = ["S", "ANN", "FBT", "ARG", "SLF", "T20"], "**/conftest.py" = ["S", "ANN", "FBT", "ARG", "SLF", "T20"] }
+
+# mypy, as `guardian check` runs it, on top of the project's own `[tool.mypy]`. A code
+# missing from `ids` counts as `default`.
+[languages.python.types]
+flags = [
+	"--strict",
+	"--warn-unreachable",
+	"--enable-error-code=ignore-without-code",
+	"--enable-error-code=redundant-expr",
+	"--enable-error-code=truthy-bool",
+]
+default = "R16"
+ids = { "ignore-without-code" = "R10", "unused-ignore" = "R10", "unreachable" = "R10", "redundant-expr" = "R10", "truthy-bool" = "R10", "explicit-any" = "R9" }
+
 [languages.rust]
 name = "Rust"
 setup_prefixes = ["new", "init", "with_capacity", "create", "setup", "build", "test"]

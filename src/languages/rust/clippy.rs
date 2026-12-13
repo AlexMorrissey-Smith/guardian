@@ -9,7 +9,7 @@ use crate::finding::Finding;
 use crate::project::Project;
 use crate::registry::{Language, LintSettings, Registry};
 use crate::report::FileFindings;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -50,7 +50,7 @@ pub fn run(
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("cargo clippy failed:\n{}", stderr.trim_end()));
     }
-    Ok(group(project, build_root, findings))
+    Ok(crate::report::group(project, build_root, findings))
 }
 
 /// `guardian clippy`: Clippy with guardian's lint set, on the build around the working
@@ -164,8 +164,7 @@ fn write_config(directory: &Path, lints: &LintSettings) -> Result<(), String> {
     std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// One diagnostic: the file relative to the build root, and the finding.
-type Located = (String, Finding);
+use crate::report::Located;
 
 /// Reads Clippy's JSON messages. Each top-level warning or error with a primary span becomes
 /// a finding; a lint Clippy reports for several targets (library and tests) is kept once.
@@ -222,30 +221,6 @@ fn finding(message: &serde_json::Value, lints: &LintSettings) -> Option<Located>
         file.to_owned(),
         Finding::at(id, line.max(1), column.max(1), shown),
     ))
-}
-
-/// Findings by project-relative path. Files outside the project (dependencies, the standard
-/// library) are left out: they aren't the project's to fix.
-fn group(project: &Project, build_root: &Path, found: Vec<Located>) -> Vec<FileFindings> {
-    let mut by_path: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
-    for (file, finding) in found {
-        let absolute = build_root.join(&file);
-        let Some(path) = project.relative(&absolute) else {
-            continue;
-        };
-        by_path.entry(path).or_default().push(finding);
-    }
-    by_path
-        .into_iter()
-        .map(|(path, mut findings)| {
-            findings.sort_by_key(|finding| (finding.line, finding.column));
-            FileFindings {
-                path,
-                findings,
-                notes: Vec::new(),
-            }
-        })
-        .collect()
 }
 
 #[cfg(test)]

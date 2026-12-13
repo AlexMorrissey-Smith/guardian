@@ -3,6 +3,7 @@
 mod checks;
 mod signature;
 pub(crate) mod syntax;
+pub mod tools;
 
 use super::Comment;
 use crate::finding::Finding;
@@ -39,10 +40,67 @@ pub fn check<'a>(
     checker.finish();
     let unparsed = syntax::unparsed_lines(root);
     let mut findings = checker.findings;
+    check_suppressions(text, &checker.comments, &mut findings);
     findings.retain(|finding| {
         finding.whole_file || !unparsed.get(finding.line).copied().unwrap_or(false)
     });
     (checker.comments, findings)
+}
+
+/// R10: a `# noqa` or `# type: ignore` must name the code it silences, and say on its line
+/// which rule it is an exception to and why. Ruff and mypy honour the suppression itself;
+/// this keeps it from being a quiet way around them.
+fn check_suppressions(text: &str, comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
+    let lines: Vec<&str> = text.lines().collect();
+    for comment in comments {
+        let Some((kind, names_code)) = suppression(comment.text) else {
+            continue;
+        };
+        let line = lines.get(comment.line - 1).copied().unwrap_or("");
+        let message = if !names_code {
+            format!("`# {kind}` names no code; name the one it silences")
+        } else if !has_exception_marker(line) {
+            format!("`# {kind}` needs an `<ID> exception: <why>` comment on its line")
+        } else {
+            continue;
+        };
+        findings.push(Finding::at("R10", comment.line, comment.column, message));
+    }
+}
+
+/// The suppression a comment holds, as Ruff and mypy read it: a `#` directly followed by
+/// `noqa` (or `ruff: noqa`) or `type: ignore`. Returns its kind and whether it names a code.
+fn suppression(comment: &str) -> Option<(&'static str, bool)> {
+    comment.split('#').skip(1).find_map(|part| {
+        let lower = part.trim_start().to_ascii_lowercase();
+        let lower = lower
+            .strip_prefix("ruff:")
+            .or_else(|| lower.strip_prefix("flake8:"))
+            .map_or(lower.as_str(), str::trim_start);
+        if let Some(rest) = lower.strip_prefix("noqa") {
+            Some(("noqa", rest.trim_start().starts_with(':')))
+        } else {
+            let rest = lower
+                .strip_prefix("type:")?
+                .trim_start()
+                .strip_prefix("ignore")?;
+            Some(("type: ignore", rest.starts_with('[')))
+        }
+    })
+}
+
+/// Whether the line has `R<n> exception:` or `S<n> exception:`.
+fn has_exception_marker(line: &str) -> bool {
+    line.match_indices(" exception:").any(|(at, _)| {
+        let id = line[..at]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        let mut characters = id.chars();
+        matches!(characters.next(), Some('R' | 'S'))
+            && !characters.as_str().is_empty()
+            && characters.all(|c| c.is_ascii_digit())
+    })
 }
 
 #[cfg(test)]
