@@ -37,7 +37,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         _ => return Err("usage: guardian check [--base=<ref>]".to_owned()),
     };
     let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
-    let project = Project::containing(&cwd.map_err(|error| format!("working directory: {error}"))?);
+    let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
+    let project = Project::containing(&cwd);
     if !project.git {
         return Err("check needs a git repository, to know what changed".to_owned());
     }
@@ -46,12 +47,14 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         None => default_base(&project.root),
     };
     eprintln!("guardian: checking changes since {base}");
+    let build_root = project.build_root(&cwd);
     let mut steps = String::new();
-    let tested = run_tests(&project.root, &mut steps);
+    let tested = run_tests(&build_root, &mut steps);
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
-    steps.push_str("callgraph: not yet\nmutate: not yet\nfuzz: not yet\n");
+    let graphed = callgraph(registry, &project, &build_root, &mut steps);
+    steps.push_str("mutate: not yet\nfuzz: not yet\n");
 
-    let passed = tested && linted;
+    let passed = tested && linted && graphed;
     let report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
         fingerprint: fingerprint(&project.root),
@@ -125,6 +128,40 @@ fn lint_changed(
     steps.push_str(&rendered.text);
     eprint!("{}", rendered.text);
     Ok(passed)
+}
+
+/// Recursion across files and stack arrays, from the IR of the test build. Every finding in
+/// the program counts, not just changed lines: a new call can close a cycle anywhere. A
+/// project guardian can't build the IR for is skipped, loudly, rather than failed.
+fn callgraph(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    steps: &mut String,
+) -> bool {
+    eprintln!("guardian: callgraph");
+    let outcome = match crate::callgraph::run(registry, project, build_root) {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            append(steps, format_args!("callgraph: skipped: {reason}\n"));
+            eprintln!("guardian: callgraph skipped: {reason}");
+            return true;
+        }
+    };
+    let rendered = report::render(registry, &outcome.files, Show::Both, None);
+    let passed = rendered.rules == 0;
+    let result = if passed { "pass" } else { "fail" };
+    append(
+        steps,
+        format_args!(
+            "callgraph: {result} ({} rule violation(s))\n",
+            rendered.rules
+        ),
+    );
+    steps.push_str(&rendered.text);
+    steps.push_str(&outcome.chain);
+    eprint!("{}{}", rendered.text, outcome.chain);
+    passed
 }
 
 /// The last lines of a step's output.

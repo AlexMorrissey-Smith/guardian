@@ -16,7 +16,7 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 | -------------------------------- | ---------------------------------------------------------- | --------------- |
 | Each edit (hook, editor on save) | One file: parse, every per-file rule                       | < 50 ms         |
 | Each shell command or commit     | Changed files, in parallel, with unchanged results cached  | < 500 ms        |
-| On demand / `guardian watch`     | Recursion across files, from an index of the parsed source | < 1 s           |
+| On demand: `guardian callgraph` | Recursion across files and stack arrays, from LLVM IR      | about 1 s       |
 | `guardian check`, before done    | Tests in both modes, IR call graph, mutation testing, fuzz | seconds–minutes |
 
 - Results are cached in `.guardian/` by content hash.
@@ -44,7 +44,13 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
         - the Bash hook takes about 27 ms
         - a 13,700-line file takes about 51 ms, of which 28 ms is tree-sitter's parse
         - all 563 files of std take about 270 ms
-5. **Whole program.** The fast cross-file recursion index, then the LLVM IR call graph (recursion, stack frames, deepest chain) in `check`.
+5. **Done.** The whole-program checks, from LLVM IR.
+    - `guardian callgraph`, and a step in `guardian check`, report three things: R1 recursion across files and through callbacks, R3 and S14 stack arrays, and the deepest call chain with its estimated stack use.
+    - The IR comes from `zig test src/root.zig -femit-llvm-ir -fno-emit-bin`, so the project's build needs no changes. A project whose root imports modules only `build.zig` provides can't be compiled that way; `check` then reports the call graph as skipped, not passed. A `guardian.toml` setting for those projects is a possible follow-up.
+    - The IR analysis is language-neutral; only producing the IR is per language, so Rust and C can reuse it.
+    - It matches the legacy `callgraph` exactly on the legacy example project (deepest chain included) and on a project with cross-file recursion and large stack arrays.
+    - It takes about 1 s on the legacy example: about 0.65 s for Zig to compile, and the rest to read 24 MB of IR.
+    - The planned source-level recursion index is dropped. The IR graph is already about 1 s, and source alone can't resolve method calls without types.
 6. **Mutation and fuzzing** in `check`, with the speedups above.
 7. **Integration.**
     - `guardian init zig` writes AGENTS.md, CLAUDE.md and a starter, and replaces the fish `init --zig`.

@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** for Zig, the rules, the AGENTS.md generator, the analyser and every per-file check are done. Whole-program checks (the call graph), mutation testing and fuzzing are next. See [PLAN.md](PLAN.md).
+**Status:** for Zig, the rules, the AGENTS.md generator, the analyser and every per-file check are done. The call graph is done too. Mutation testing and fuzzing are next. See [PLAN.md](PLAN.md).
 
 ## Layout
 
@@ -29,7 +29,8 @@ cargo install --path .
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `guardian lint [--advice] [--changed[=ref]] [path...]` | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                       |
 | `guardian baseline [path...]`                          | Records today's rule violations in `guardian-baseline.txt`                                                                                                  |
-| `guardian check [--base=ref]`                          | Before calling work done: tests in Debug and ReleaseSafe, and every rule on lines changed since the last passing check. Writes `.guardian/check-report.txt` |
+| `guardian check [--base=ref]`                          | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, and the call graph. Writes `.guardian/check-report.txt` |
+| `guardian callgraph`                           | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR |
 | `guardian hook`                                        | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                 |
 | `guardian agents <language>`                           | Prints the language's AGENTS.md                                                                                                                             |
 

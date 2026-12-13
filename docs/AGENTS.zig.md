@@ -389,14 +389,15 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 
 ## 8. Tools
 
-| Command                   | What it does                                                                   |
-| ------------------------- | ------------------------------------------------------------------------------ |
-| `guardian lint [path...]` | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines   |
-| `guardian check`          | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing    |
-| `guardian baseline`       | Records today's counts in `guardian-baseline.txt`                              |
-| `zig build test`          | The project's own tests: the fast loop while you work                          |
+| Command                   | What it does                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------- |
+| `guardian lint [path...]` | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines |
+| `guardian check`          | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing  |
+| `guardian callgraph`      | Recursion across files, stack arrays and the deepest call chain              |
+| `guardian baseline`       | Records today's counts in `guardian-baseline.txt`                            |
+| `zig build test`          | The project's own tests: the fast loop while you work                        |
 
-`guardian check` writes `.guardian/check-report.txt`. Mutation testing makes it slow, so run it when the work is done. guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
+The call graph comes from the compiler's LLVM IR for `zig test src/root.zig` (or `src/main.zig`). It needs no build changes, but it can't see modules that only `build.zig` provides; then `guardian check` says it skipped the call graph. `guardian check` writes `.guardian/check-report.txt`. Mutation testing makes it slow, so run it when the work is done. guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
 
 ## 9. Zig notes
 

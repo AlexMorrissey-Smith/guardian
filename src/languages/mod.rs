@@ -12,7 +12,12 @@ pub const PATHSPECS: [&str; 1] = ["*.zig"];
 
 /// The language of a file guardian checks, or None for every other file.
 pub fn detect(path: &str) -> Option<Language> {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let mut parts = path.split(['/', '\\']);
+    let name = parts.next_back().unwrap_or(path);
+    // Build outputs, caches and dependencies are nobody's source.
+    if parts.any(|part| GENERATED_DIRECTORIES.contains(&part)) {
+        return None;
+    }
     // build.zig is the project's build configuration, which the rules don't cover.
     if name == "build.zig" {
         return None;
@@ -21,6 +26,32 @@ pub fn detect(path: &str) -> Option<Language> {
     match extension {
         "zig" => Some(Language::Zig),
         _ => None,
+    }
+}
+
+/// Folders that hold build outputs, caches, fetched dependencies and version control:
+/// nothing in them is the project's own source.
+pub const GENERATED_DIRECTORIES: [&str; 7] = [
+    ".git",
+    ".zig-cache",
+    "zig-out",
+    "zig-pkg",
+    "target",
+    "node_modules",
+    ".guardian",
+];
+
+/// The files that mark the root of a build.
+pub const BUILD_FILES: [&str; 1] = ["build.zig"];
+
+/// Builds the LLVM IR of the project's test build at `output`, for the call graph.
+pub fn emit_ir(
+    language: Language,
+    root: &std::path::Path,
+    output: &std::path::Path,
+) -> Result<(), String> {
+    match language {
+        Language::Zig => zig::emit_ir(root, output),
     }
 }
 
@@ -108,6 +139,9 @@ mod tests {
         assert_eq!(detect("tools/build.zig"), None);
         assert_eq!(detect("README.md"), None);
         assert_eq!(detect("Makefile"), None);
+        assert_eq!(detect(".zig-cache/o/ab/dependencies.zig"), None);
+        assert_eq!(detect("vendor/zig-pkg/lib/a.zig"), None);
+        assert_eq!(detect("src/cache/a.zig"), Some(Language::Zig));
     }
 
     /// Every ID a check reports is a registry entry for the language.

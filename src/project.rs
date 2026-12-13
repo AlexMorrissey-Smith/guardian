@@ -5,17 +5,6 @@ use crate::git;
 use crate::languages;
 use std::path::{Path, PathBuf};
 
-/// Directories never checked when walking a tree without git: build outputs and caches.
-const DIRECTORIES_SKIPPED: [&str; 8] = [
-    ".git",
-    ".zig-cache",
-    "zig-out",
-    "zig-pkg",
-    "target",
-    "node_modules",
-    ".guardian",
-    "build",
-];
 /// More files than this in one walk means the walk started in the wrong place.
 const FILES_MAX: usize = 200_000;
 /// How far up the tree guardian looks for a project root.
@@ -58,6 +47,21 @@ impl Project {
             root: root.to_path_buf(),
             git: root.join(".git").exists(),
         })
+    }
+
+    /// The folder whose build `start` belongs to: the nearest one, from `start` up to the
+    /// root, with a build file (`build.zig`). A repository can hold several builds.
+    pub fn build_root(&self, start: &Path) -> std::path::PathBuf {
+        let inside = start
+            .ancestors()
+            .take(ANCESTORS_MAX)
+            .take_while(|dir| dir.starts_with(&self.root));
+        let found = inside.into_iter().find(|dir| {
+            languages::BUILD_FILES
+                .iter()
+                .any(|file| dir.join(file).is_file())
+        });
+        found.map_or_else(|| self.root.clone(), Path::to_path_buf)
     }
 
     /// `path` relative to the root, or None when it lies outside the project.
@@ -129,7 +133,10 @@ impl Project {
                 std::fs::read_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if !DIRECTORIES_SKIPPED.iter().any(|skipped| name == *skipped) {
+                if !languages::GENERATED_DIRECTORIES
+                    .iter()
+                    .any(|skipped| name == *skipped)
+                {
                     pending.push(entry.path());
                 }
             }

@@ -248,3 +248,52 @@ fn check_fails_on_changed_lines_that_break_rules() {
     assert!(report.contains("result: fail"));
     assert!(report.contains("lint-changed: fail (1 rule violation(s))"));
 }
+
+/// `check` builds the call graph of a real Zig project and fails on recursion that crosses
+/// files, which no per-file check can see. Needs `zig` on the PATH.
+#[test]
+fn check_finds_recursion_across_files() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("callgraph");
+    repo.write(
+        "build.zig",
+        "const std = @import(\"std\");\n\
+         pub fn build(b: *std.Build) void {\n\
+         \x20   const tests = b.addTest(.{ .root_module = b.createModule(.{\n\
+         \x20       .root_source_file = b.path(\"src/root.zig\"),\n\
+         \x20       .target = b.standardTargetOptions(.{}),\n\
+         \x20       .optimize = b.standardOptimizeOption(.{}),\n\
+         \x20   }) });\n\
+         \x20   b.step(\"test\", \"Run the tests\").dependOn(&b.addRunArtifact(tests).step);\n\
+         }\n",
+    );
+    repo.write(
+        "src/root.zig",
+        "const std = @import(\"std\");\nconst other = @import(\"other.zig\");\n\n\
+         pub fn even(n: u32) bool {\n    if (n == 0) return true;\n    return other.odd(n - 1);\n}\n\n\
+         test \"even\" {\n    try std.testing.expect(even(4));\n}\n",
+    );
+    repo.write(
+        "src/other.zig",
+        "const root = @import(\"root.zig\");\n\n\
+         pub fn odd(n: u32) bool {\n    if (n == 0) return false;\n    return root.even(n - 1);\n}\n",
+    );
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(report.contains("test-debug: pass"), "{report}");
+    assert!(
+        report.contains("callgraph: fail (2 rule violation(s))"),
+        "{report}"
+    );
+    assert!(
+        report
+            .contains("src/other.zig:3:1: R1 other.odd is recursive (cycle: other.odd, root.even)"),
+        "{report}"
+    );
+    assert!(report.contains("stack depth is unbounded"), "{report}");
+}

@@ -5,9 +5,11 @@
 
 mod agents;
 mod baseline;
+mod callgraph;
 mod check;
 mod finding;
 mod git;
+mod graph;
 mod hook;
 mod languages;
 mod lint;
@@ -32,6 +34,9 @@ usage: guardian <command> [options]
            Everything before calling work done: the tests in debug and safe builds, and
            every rule on lines changed since the last passing check. Writes
            .guardian/check-report.txt.
+  callgraph
+           Recursion across files, stack arrays and the deepest call chain, from the
+           compiler's LLVM IR of the project's test build.
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
   agents <language> [--verify <path>]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.
@@ -55,6 +60,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "lint" => lint::command(&registry, rest),
         Some((command, rest)) if command == "baseline" => lint::baseline_command(&registry, rest),
         Some((command, rest)) if command == "check" => check::command(&registry, rest),
+        Some((command, rest)) if command == "callgraph" => callgraph::command(&registry, rest),
         Some((command, _)) if command == "hook" => hook::command(&registry),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),
         Some((command, _)) if !matches!(command.as_str(), "help" | "--help" | "-h") => {

@@ -41,6 +41,10 @@ pub fn head(root: &Path) -> Option<String> {
 /// `HEAD`, so compare against the empty tree: every file is then new.
 pub fn resolve_base(root: &Path, base: &str) -> Result<String, String> {
     assert_ne!(base, "");
+    // The empty tree isn't a commit, but it is what a repository with none compares against.
+    if base == EMPTY_TREE {
+        return Ok(base.to_owned());
+    }
     let commit = format!("{base}^{{commit}}");
     if run(root, &["rev-parse", "--verify", "--quiet", &commit]).is_ok() {
         return Ok(base.to_owned());

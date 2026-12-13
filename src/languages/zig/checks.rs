@@ -597,7 +597,7 @@ fn check_recursion(context: &mut Context<'_, '_>) {
         calls[i].sort_unstable();
         calls[i].dedup();
     }
-    for (function, recursive) in functions.iter().zip(in_cycles(&calls)) {
+    for (function, recursive) in functions.iter().zip(crate::graph::in_cycles(&calls)) {
         if recursive {
             let message = format!(
                 "fn {} is recursive, directly or through other functions in this file",
@@ -606,70 +606,6 @@ fn check_recursion(context: &mut Context<'_, '_>) {
             context.at_function("R1", function, message);
         }
     }
-}
-
-/// Which nodes of a directed graph lie on a cycle: Tarjan's strongly connected components,
-/// written with an explicit stack so it doesn't recurse itself. Linear in nodes and edges.
-fn in_cycles(edges: &[Vec<usize>]) -> Vec<bool> {
-    const UNVISITED: usize = usize::MAX;
-    let count = edges.len();
-    let mut order = vec![UNVISITED; count];
-    let mut low = vec![0; count];
-    let mut on_stack = vec![false; count];
-    let mut stack: Vec<usize> = Vec::with_capacity(count);
-    let mut cyclic = vec![false; count];
-    let mut next = 0;
-    for root in 0..count {
-        if order[root] != UNVISITED {
-            continue;
-        }
-        // Each entry is a node and how many of its edges are done.
-        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
-        order[root] = next;
-        low[root] = next;
-        next += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        while let Some(&(node, done)) = work.last() {
-            if let Some(&target) = edges[node].get(done) {
-                work.last_mut()
-                    .expect("the loop just read the last entry")
-                    .1 += 1;
-                if order[target] == UNVISITED {
-                    order[target] = next;
-                    low[target] = next;
-                    next += 1;
-                    stack.push(target);
-                    on_stack[target] = true;
-                    work.push((target, 0));
-                } else if on_stack[target] {
-                    low[node] = low[node].min(order[target]);
-                }
-                continue;
-            }
-            work.pop();
-            if let Some(&(parent, _)) = work.last() {
-                low[parent] = low[parent].min(low[node]);
-            }
-            if low[node] == order[node] {
-                let mut component = Vec::new();
-                for _ in 0..count {
-                    let member = stack.pop().expect("a component's members are on the stack");
-                    on_stack[member] = false;
-                    component.push(member);
-                    if member == node {
-                        break;
-                    }
-                }
-                if component.len() > 1 || edges[node].contains(&node) {
-                    for &member in &component {
-                        cyclic[member] = true;
-                    }
-                }
-            }
-        }
-    }
-    cyclic
 }
 
 #[expect(
@@ -763,27 +699,5 @@ fn check_members(context: &mut Context<'_, '_>) {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Cycles of every shape are found, and nothing else.
-    #[test]
-    fn in_cycles_finds_exactly_the_cycles() {
-        assert_eq!(in_cycles(&[]), Vec::<bool>::new());
-        assert_eq!(in_cycles(&[vec![0]]), [true]);
-        assert_eq!(in_cycles(&[vec![1], vec![0], vec![]]), [true, true, false]);
-        assert_eq!(
-            in_cycles(&[vec![1], vec![2], vec![]]),
-            [false, false, false]
-        );
-        // 0 -> 1 -> 2 -> 1, and 3 -> 0.
-        assert_eq!(
-            in_cycles(&[vec![1], vec![2], vec![1], vec![0]]),
-            [false, true, true, false]
-        );
     }
 }
