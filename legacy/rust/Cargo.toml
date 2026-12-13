@@ -1,0 +1,84 @@
+[package]
+name = "rust-guardrails"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "An example crate that passes every check in AGENTS.md. Replace it with your own."
+
+[lints]
+workspace = true
+
+# R3 at runtime; see the file. It has its own `main`, so nothing else runs while it counts.
+[[test]]
+name = "no_alloc"
+harness = false
+
+[workspace]
+members = ["tools/xtask"]
+# The template that `init --rust` starts a project from; it is its own workspace.
+exclude = ["starter"]
+resolver = "3"
+
+# R10: `cargo xtask test` runs the tests in `dev` and in this profile. It is what ships:
+# optimized, but overflow checks and `debug_assert!` stay on, like Zig's ReleaseSafe.
+# A failed assertion aborts: no unwinding through half-updated state, no `catch_unwind`.
+# (Test binaries always unwind; Cargo ignores `panic` for them.)
+[profile.release-safe]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
+panic = "abort"
+
+[profile.release]
+overflow-checks = true
+debug-assertions = true
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+# Rules that the compiler and Clippy check. `cargo xtask test` runs Clippy with -D warnings, so
+# every `warn` here fails the build. To waive one, see AGENTS.md section 3: use
+# `#[expect(clippy::name, reason = "R7 exception: ...")]`, never `#[allow]`.
+[workspace.lints.rust]
+unsafe_code = "deny" # R9: raw pointers, transmute, FFI.
+unused_must_use = "deny" # R7
+unfulfilled_lint_expectations = "deny" # A stale exception fails, so it gets removed.
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+# Exceptions must use #[expect] with a reason, so they are visible and go stale loudly.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# R7: handle every error. `expect` stays allowed: its message is the proof that it can't fail.
+unwrap_used = "warn"
+let_underscore_must_use = "warn"
+unused_result_ok = "warn" # `f().ok();` discards the error.
+let_underscore_untyped = "warn"
+map_err_ignore = "warn"
+# R3: no large stack arrays (threshold in clippy.toml).
+large_stack_arrays = "warn"
+# R6: a name means one thing within its scope.
+shadow_unrelated = "warn"
+# R7: a new enum variant must be handled everywhere, so no `_ =>` over an enum.
+wildcard_enum_match_arm = "warn"
+# R9: no hand-built indirection.
+borrowed_box = "warn"
+redundant_allocation = "warn"
+# R16: explicit, checked integer conversions (cast_* lints come from pedantic).
+as_underscore = "warn"
+as_conversions = "warn" # Use From / TryFrom, which say whether they can fail.
+# R20: no stubs, no debugging leftovers.
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+# Pedantic lints that fight the rules or each other.
+missing_panics_doc = "allow" # R5 asks for assert! in public functions.
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+too_many_lines = "allow" # tidy owns R4, counting every line as AGENTS.md does.
