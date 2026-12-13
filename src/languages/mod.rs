@@ -1,6 +1,7 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
 
+pub mod python;
 pub mod rust;
 mod zig;
 
@@ -253,22 +254,23 @@ pub struct Comment<'a> {
 /// Every finding in one file's source, after exceptions, sorted by place. `path` is the
 /// file's project-relative path, which some languages read (Rust's test files).
 pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> Vec<Finding> {
-    let comments = match language {
-        Language::Zig => zig::comments(text),
-        Language::Rust => rust::comments(text),
-        // Python's checks, comments included, come in phase 2: until then, the shared
-        // line-length check only.
-        Language::Python => Vec::new(),
-    };
-    let mut findings = match language {
-        Language::Zig => zig::check(registry, text, &comments),
-        Language::Rust => rust::check(registry, path, text),
-        Language::Python => Vec::new(),
+    let (comments, mut findings) = match language {
+        Language::Zig => {
+            let comments = zig::comments(text);
+            let findings = zig::check(registry, text, &comments);
+            (comments, findings)
+        }
+        Language::Rust => (rust::comments(text), rust::check(registry, path, text)),
+        // One parse gives Python's comments and its findings.
+        Language::Python => python::check(registry, path, text),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
 
-    let exceptions = Exceptions::new(text);
+    let exceptions = match language {
+        Language::Python => Exceptions::python(text),
+        Language::Zig | Language::Rust => Exceptions::new(text),
+    };
     findings.retain(|finding| !exceptions.waives(finding.id, finding.line));
     findings.sort_by_key(|finding| (finding.line, finding.column));
     findings
@@ -454,6 +456,20 @@ mod tests {
 
     /// Every Rust fixture, taken from rust-guardrails' tests, gets exactly the legacy
     /// `cargo xtask tidy`'s findings, by line and ID.
+    /// Every Python check against fixtures marked by hand: each `.expected` file lists the
+    /// line and ID of every finding its `.py` file must give, and no others.
+    #[test]
+    fn python_fixtures_match_their_expectations() {
+        let (checked, failures) = fixture_failures(Language::Python, "py", "src/pkg/fixture.py");
+        assert!(checked >= 20, "only {checked} fixtures found");
+        assert!(
+            failures.is_empty(),
+            "{} fixture(s) differ:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn rust_fixtures_match_the_legacy_tidy() {
         let (checked, failures) = fixture_failures(Language::Rust, "rs", "src/fixture.rs");
@@ -572,6 +588,64 @@ mod tests {
             }
             for mutant in mutants(Language::Rust, "src/fuzz.rs", &text) {
                 check_mutant(&text, &mutant, &format!("GUARDIAN_SEED={seed}"));
+            }
+        }
+    }
+
+    /// Seeded random edits of every Python fixture, through tree-sitter-python and the
+    /// checks: nothing panics, every finding points inside the file at a registered ID.
+    #[test]
+    fn fuzz_python_lint() {
+        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        const PIECES: [&str; 16] = [
+            "def ",
+            "class ",
+            ":",
+            "(",
+            ")",
+            "\"",
+            "'''",
+            "#",
+            "\n    ",
+            "\n",
+            "@",
+            "*",
+            "**",
+            "while True:",
+            "assert ",
+            "except",
+        ];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python");
+        let fixtures: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "py")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect();
+        let base = fuzz_seed();
+        for run in 0..fuzz_runs() {
+            let seed = base.wrapping_add(run);
+            let mut random = Random::new(seed);
+            let fixture = random.below(fixtures.len());
+            let text = random.mutate(&fixtures[fixture], &PIECES);
+            let lines = text.lines().count() + 1;
+            for finding in lint(&registry, Language::Python, "src/pkg/fuzz.py", &text) {
+                assert!(
+                    (1..=lines).contains(&finding.line),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+                assert!(finding.column >= 1, "GUARDIAN_SEED={seed}: {finding:?}");
+                assert!(
+                    registry.find(finding.id).is_some(),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
             }
         }
     }

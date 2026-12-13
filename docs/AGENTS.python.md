@@ -372,7 +372,7 @@ Each behavior change gets the tests that apply:
 | S7  | R15      | Two adjacent parameters of the same number or `bool` type     | `lint`                                     |
 | S9  | R17      | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`) | `lint`                                     |
 | S10 | R17      | A `max_` or `min_` prefix                                     | `lint`                                     |
-| S11 | R8, R9   | A parameter whose type accepts anything                       | `lint`: an unannotated or `Any` parameter  |
+| S11 | R8, R9   | A parameter whose type accepts anything                       | `lint`: a parameter typed `object`         |
 | S13 | R20      | Printing outside a test                                       | Ruff: `print`                              |
 | S15 | R5, R10  | A code change that no test or assertion notices               | `mutate`                                   |
 | S16 | R7       | A catch-all over errors or enum values                        | `lint`: `except Exception`                 |
@@ -394,7 +394,7 @@ Each behavior change gets the tests that apply:
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project                                                |
 | `guardian fuzz [--runs n]`              | The fuzz tests                                                                                     |
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
-| `python -m pytest`                      | The project's tests: the fast loop while you work                                                  |
+| `python -m pytest`                              | The project's tests: the fast loop while you work                                                  |
 
 The edit hook doesn't run mypy, which takes seconds; `guardian check` does. Run `mypy --strict .` yourself as you go. `guardian check` writes `.guardian/check-report.txt`; it mutation-tests only the functions you changed, so run it when the work is done.
 

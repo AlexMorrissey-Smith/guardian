@@ -19,6 +19,7 @@ syn = { version = "3", default-features = false, features = [
 ] }
 toml = "1.2.3"
 tree-sitter = "0.27.2"
+tree-sitter-python = "0.25"
 tree-sitter-zig = "1.1.2"
 
 # What ships: optimized, but overflow checks and debug assertions stay on, and a failed

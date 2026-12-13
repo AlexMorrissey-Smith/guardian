@@ -51,3 +51,10 @@ path = "fuzz_targets/rust_lint.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "python_lint"
+path = "fuzz_targets/python_lint.rs"
+test = false
+doc = false
+bench = false

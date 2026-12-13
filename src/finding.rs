@@ -33,15 +33,26 @@ impl Finding {
     }
 }
 
-/// The exception comments of one file, for `// <ID> exception: <reason>`.
+/// The exception comments of one file, for `// <ID> exception: <reason>`, or
+/// `# <ID> exception: <reason>` in Python.
 #[derive(Debug)]
 pub struct Exceptions<'a> {
     lines: Vec<&'a str>,
-    /// The file-wide `//!` comment lines.
+    /// The file-wide comment lines: `//!` in Zig and Rust; in Python, the comments before
+    /// the module's first statement.
     file_wide: Vec<&'a str>,
+    /// What starts a comment line.
+    comment: &'static str,
+    /// What starts a line that the comment block above a declaration reads through:
+    /// Rust's attributes, Python's decorators.
+    annotation: &'static str,
 }
 
+/// The quotes that open a Python docstring.
+const DOCSTRING_QUOTES: [&str; 2] = ["\"\"\"", "'''"];
+
 impl<'a> Exceptions<'a> {
+    /// The exceptions in a Zig or Rust file.
     pub fn new(text: &'a str) -> Exceptions<'a> {
         let lines: Vec<&str> = text.lines().collect();
         let file_wide = lines
@@ -49,7 +60,52 @@ impl<'a> Exceptions<'a> {
             .map(|line| line.trim_start())
             .filter(|line| line.starts_with("//!"))
             .collect();
-        Exceptions { lines, file_wide }
+        Exceptions {
+            lines,
+            file_wide,
+            comment: "//",
+            annotation: "#[",
+        }
+    }
+
+    /// The exceptions in a Python file. File-wide ones are the `#` comments before the first
+    /// statement; the module docstring may come among them.
+    pub fn python(text: &'a str) -> Exceptions<'a> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut file_wide = Vec::new();
+        let mut open_quote: Option<&str> = None;
+        for line in &lines {
+            let trimmed = line.trim();
+            if let Some(quote) = open_quote {
+                if trimmed.contains(quote) {
+                    open_quote = None;
+                }
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('#') {
+                file_wide.push(trimmed);
+                continue;
+            }
+            let quote = DOCSTRING_QUOTES
+                .into_iter()
+                .find(|quote| trimmed.starts_with(quote));
+            match quote {
+                // A docstring that closes on its own line takes just that line.
+                Some(quote)
+                    if trimmed.len() > quote.len() && trimmed[quote.len()..].contains(quote) => {}
+                Some(quote) => open_quote = Some(quote),
+                None => break,
+            }
+        }
+        Exceptions {
+            lines,
+            file_wide,
+            comment: "#",
+            annotation: "@",
+        }
     }
 
     /// True when `<id> exception:` is on the 1-based `line`, in the comments and attributes
@@ -66,13 +122,13 @@ impl<'a> Exceptions<'a> {
             return true;
         }
         let above = self.lines[..index.min(self.lines.len())].iter().rev();
-        // The block above runs through attributes (`#[test]`, `#[must_use]`) as well as
+        // The block above runs through attributes (`#[test]`) and decorators as well as
         // comments, but only comments carry markers: an `#[expect]` reason is Clippy's.
         let block = above
             .map(|text| text.trim_start())
-            .take_while(|text| text.starts_with("//") || text.starts_with("#["));
+            .take_while(|text| text.starts_with(self.comment) || text.starts_with(self.annotation));
         for text in block {
-            if text.starts_with("//") && contains_marker(text, &marker) {
+            if text.starts_with(self.comment) && contains_marker(text, &marker) {
                 return true;
             }
         }
@@ -134,6 +190,38 @@ fn table() {}
         let exceptions = Exceptions::new(text);
         assert!(exceptions.waives("R4", 4));
         assert!(!exceptions.waives("R6", 4));
+    }
+
+    /// Python's exceptions use `#`, read through decorators, and are file-wide in the
+    /// comments before the first statement, around the module docstring.
+    #[test]
+    fn python_exceptions() {
+        let text = "\
+#!/usr/bin/env python3
+\"\"\"The module.
+
+R6 exception: in a docstring, which is not a comment.
+\"\"\"
+# R8 exception: this module is the plugin loader.
+import os
+
+# R4 exception: a generated table, kept in one place.
+@decorator
+def table():
+    while True:  # R2 exception: the server loop runs until SIGTERM.
+        pass
+# R7 exception: not file-wide, it comes after code.
+";
+        let exceptions = Exceptions::python(text);
+        assert!(exceptions.waives("R8", 13));
+        assert!(exceptions.waives("R4", 11));
+        assert!(exceptions.waives("R2", 12));
+        assert!(!exceptions.waives("R6", 12));
+        assert!(!exceptions.waives("R7", 12));
+        assert!(
+            !exceptions.waives("R4", 13),
+            "a statement ends the block above"
+        );
     }
 
     /// `R12 exception:` names R12 only: it must not waive R2.

@@ -468,7 +468,7 @@ title = "A parameter whose type accepts anything"
 hint = "Take a concrete type, so the interface is visible."
 protects = ["R8", "R9"]
 zig = "`lint`: `anytype` (format `args` excepted)"
-python = "`lint`: an unannotated or `Any` parameter"
+python = "`lint`: a parameter typed `object`"
 c = "`tidy`: `void *`"
 
 [[entries]]
