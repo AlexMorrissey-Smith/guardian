@@ -3,6 +3,7 @@ name = "rust-guardrails"
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT"
 description = "An example crate that passes every check in AGENTS.md. Replace it with your own."
 
 [lints]
