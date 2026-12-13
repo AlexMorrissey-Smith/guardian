@@ -16,7 +16,7 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 | -------------------------------- | ---------------------------------------------------------- | --------------- |
 | Each edit (hook, editor on save) | One file: parse, every per-file rule                       | < 50 ms         |
 | Each shell command or commit     | Changed files, in parallel, with unchanged results cached  | < 500 ms        |
-| On demand: `guardian callgraph` | Recursion across files and stack arrays, from LLVM IR      | about 1 s       |
+| On demand: `guardian callgraph`  | Recursion across files and stack arrays, from LLVM IR      | about 1 s       |
 | `guardian check`, before done    | Tests in both modes, IR call graph, mutation testing, fuzz | seconds–minutes |
 
 - Results are cached in `.guardian/` by content hash.
@@ -62,6 +62,7 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
         - A hung run is cut off at 20 times the baseline test time (at least 60 s), not after 10 minutes, and its whole process group is killed.
     - **Results:** the whole file took 41 s under legacy, 30 s on one guardian worker, and 5.3 s on eight. A full `guardian check` after editing one function took 3.8 s with warm caches.
     - `check` passes `-Doptimize=ReleaseSafe` only to builds that offer that option; a build that picks its own modes is recorded as doing so.
+      6a. **Done.** Fuzzing guardian itself. A cargo-fuzz harness in `fuzz/` has four targets: the Zig lint, the git diff parser, the LLVM IR analysis and the baseline parser. Seeded random-input tests also run in `cargo test`. Within seconds the fuzzer found a crash in the diff parser: a hunk whose new side started at line 0, with an overflow next to it. Both are fixed, and the crash input is a regression test. guardian is now a library plus a thin binary, so the fuzz targets can call it.
 7. **Integration.**
     - `guardian init zig` writes AGENTS.md, CLAUDE.md and a starter, and replaces the fish `init --zig`.
     - User-level hooks.

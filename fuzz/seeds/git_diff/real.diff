@@ -1,0 +1,150 @@
+commit 1b93f8b946984b99545304151a7548b3be751513
+Author: zmscode <7893006+zmscode@users.noreply.github.com>
+Date:   Sun Dec 13 20:08:23 2026 +1100
+
+    Add the whole-program call graph, from LLVM IR
+    
+    guardian callgraph, also a step in guardian check, reads the LLVM IR of the
+    project's debug test build and reports R1 recursion across files and through
+    callbacks, R3 and S14 stack arrays, and the deepest call chain. The IR comes
+    from `zig test src/root.zig -femit-llvm-ir -fno-emit-bin`, so the project's
+    build needs no changes; a root that can't compile on its own is reported as
+    skipped. The analysis is language-neutral. It matches the legacy callgraph
+    exactly, and takes about 1 s on the legacy example.
+    
+    Also:
+    - graph.rs: the iterative Tarjan pass, shared by both recursion checks.
+    - check and callgraph use the nearest build.zig, not the git root.
+    - check works in a repository with no commits.
+    - Build outputs, caches and dependencies are never treated as source.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git src/git.rs src/git.rs
+index e6c2dfc..2a41f4b 100644
+--- src/git.rs
++++ src/git.rs
+@@ -43,0 +44,4 @@ pub fn resolve_base(root: &Path, base: &str) -> Result<String, String> {
++    // The empty tree isn't a commit, but it is what a repository with none compares against.
++    if base == EMPTY_TREE {
++        return Ok(base.to_owned());
++    }
+
+commit 0854c4c3479fd61885dc53f704d3bafb8e99a017
+Author: zmscode <7893006+zmscode@users.noreply.github.com>
+Date:   Sun Dec 13 19:39:23 2026 +1100
+
+    Add the analyser core: lint, baseline, check and the Claude Code hooks
+    
+    guardian now runs on any source tree:
+    
+    - lint: per-file rules over files in parallel, using git's file list and
+      ignore rules when there is a repository. --advice adds suggestions;
+      --changed[=ref] holds changed lines to every rule, without the baseline.
+    - baseline: records an old codebase's violations in guardian-baseline.txt.
+    - check: the project's tests in Debug and ReleaseSafe, then every rule on
+      lines changed since the last passing check; writes a fingerprinted report.
+    - hook: Claude Code's edit, Bash and Stop hooks, installed once per user.
+      They act only in projects that opted in (guardian.toml, or a generated
+      AGENTS.md), found from the edited file.
+    
+    Exceptions, the baseline format and the hook behavior follow the legacy
+    Zig tools. The only checks so far are R11 and R20; the parser-based Zig
+    checks come next. A release build lints all 563 files of Zig's standard
+    library in about 20 ms; the edit hook takes 2-5 ms.
+    
+    Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+diff --git src/git.rs src/git.rs
+new file mode 100644
+index 0000000..e6c2dfc
+--- /dev/null
++++ src/git.rs
+@@ -0,0 +1,259 @@
++//! Git: what changed since a revision, line by line, and a fingerprint of the working tree.
++
++use crate::finding::Finding;
++use std::collections::BTreeMap;
++use std::path::Path;
++use std::process::Command;
++
++/// Git's hash for a tree with no files: the base before the first commit.
++pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
++
++/// The lines of one file that changed. Line numbers are 1-based and ranges inclusive.
++#[derive(Debug, Clone, PartialEq, Eq, Default)]
++pub struct ChangedLines {
++    /// Untracked, or added since the base: every line counts as changed.
++    pub new_file: bool,
++    pub ranges: Vec<(usize, usize)>,
++}
++
++/// Runs git in `root` and returns its standard output.
++pub fn run(root: &Path, arguments: &[&str]) -> Result<String, String> {
++    let output = Command::new("git")
++        .arg("-C")
++        .arg(root)
++        .args(arguments)
++        .output()
++        .map_err(|error| format!("git: {error}"))?;
++    if !output.status.success() {
++        let stderr = String::from_utf8_lossy(&output.stderr);
++        return Err(format!("git {}: {}", arguments.join(" "), stderr.trim()));
++    }
++    String::from_utf8(output.stdout).map_err(|error| format!("git output: {error}"))
++}
++
++/// The commit at HEAD, or None before the first commit.
++pub fn head(root: &Path) -> Option<String> {
++    let output = run(root, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).ok()?;
++    Some(output.trim().to_owned())
++}
++
++/// `base` as a revision git can compare against. Before the first commit there is no
++/// `HEAD`, so compare against the empty tree: every file is then new.
++pub fn resolve_base(root: &Path, base: &str) -> Result<String, String> {
++    assert_ne!(base, "");
++    let commit = format!("{base}^{{commit}}");
++    if run(root, &["rev-parse", "--verify", "--quiet", &commit]).is_ok() {
++        return Ok(base.to_owned());
++    }
++    if base == "HEAD" {
++        return Ok(EMPTY_TREE.to_owned());
++    }
++    Err(format!("{base} is not a commit in this repository"))
++}
++
++/// Every file changed since `base` under the pathspecs, with its changed lines. Untracked
++/// files count as entirely new; deleted files are left out.
++pub fn changed(
++    root: &Path,
++    base: &str,
++    pathspecs: &[String],
++) -> Result<BTreeMap<String, ChangedLines>, String> {
++    let base = resolve_base(root, base)?;
++    let mut arguments = vec!["diff", "-U0", "--no-color", "--no-ext-diff", "--no-prefix"];
++    arguments.extend(["--no-renames", &base, "--"]);
++    arguments.extend(pathspecs.iter().map(String::as_str));
++    let mut changed = parse_diff(&run(root, &arguments)?)?;
++
++    let mut untracked = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
++    untracked.extend(pathspecs.iter().map(String::as_str));
++    for path in run(root, &untracked)?
++        .split('\0')
++        .filter(|path| !path.is_empty())
++    {
++        changed.insert(
++            path.to_owned(),
++            ChangedLines {
++                new_file: true,
++                ranges: Vec::new(),
++            },
++        );
++    }
++    Ok(changed)
++}
++
++/// Reads `git diff -U0 --no-prefix`: `+++ path` names a file, and each hunk header
++/// `@@ -a,b +c,d @@` changes lines c to c + d - 1. A file that was `/dev/null` is new.
++pub fn parse_diff(diff: &str) -> Result<BTreeMap<String, ChangedLines>, String> {
++    let mut changed: BTreeMap<String, ChangedLines> = BTreeMap::new();

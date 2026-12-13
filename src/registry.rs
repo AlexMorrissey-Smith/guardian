@@ -30,15 +30,7 @@ pub struct Entry {
     pub protects: Vec<String>,
     /// How each language checks the entry. None: the entry doesn't apply to that language.
     pub zig: Option<String>,
-    #[expect(
-        dead_code,
-        reason = "read once guardian has Rust's rules; parsed now so IDs stay unique"
-    )]
     pub rust: Option<String>,
-    #[expect(
-        dead_code,
-        reason = "read once guardian has C's rules; parsed now so IDs stay unique"
-    )]
     pub c: Option<String>,
 }
 

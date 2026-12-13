@@ -1,0 +1,3 @@
+# comment
+2 R4 src/a b.zig
+1 R6 src/c.zig

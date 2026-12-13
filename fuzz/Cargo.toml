@@ -1,0 +1,46 @@
+# Coverage-guided fuzzing of guardian's own parsers, with cargo-fuzz (libFuzzer). Its own
+# workspace, so guardian's binary gains no dependency. Needs nightly Rust:
+#   cargo +nightly fuzz run zig_lint
+[package]
+name = "guardian-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+guardian = { path = ".." }
+
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "zig_lint"
+path = "fuzz_targets/zig_lint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "git_diff"
+path = "fuzz_targets/git_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "llvm_ir"
+path = "fuzz_targets/llvm_ir.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "baseline"
+path = "fuzz_targets/baseline.rs"
+test = false
+doc = false
+bench = false

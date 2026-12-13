@@ -139,7 +139,12 @@ fn parse_hunk(header: &str) -> Option<Hunk> {
     if count == 0 {
         return Some(Hunk::Deletion);
     }
-    Some(Hunk::Lines(start, start + count - 1))
+    // Lines are 1-based, so a hunk with lines in it can't start at 0; and a range past the
+    // end of memory isn't a range. Both are a bad hunk, not a panic.
+    if start == 0 {
+        return None;
+    }
+    Some(Hunk::Lines(start, start.checked_add(count - 1)?))
 }
 
 /// The findings that touch a changed line. A finding about a whole file counts only for a
@@ -164,6 +169,12 @@ pub fn keep_changed(findings: Vec<Finding>, lines: &ChangedLines) -> Vec<Finding
 #[derive(Debug)]
 pub struct Fingerprint(u64);
 
+impl Default for Fingerprint {
+    fn default() -> Fingerprint {
+        Fingerprint::new()
+    }
+}
+
 impl Fingerprint {
     pub fn new() -> Fingerprint {
         Fingerprint(0xcbf2_9ce4_8422_2325)
@@ -187,12 +198,47 @@ impl Fingerprint {
 mod tests {
     use super::*;
 
+    /// Seeded random edits of a real diff: nothing panics, and every range is 1-based and in
+    /// order.
+    #[test]
+    fn fuzz_parse_diff() {
+        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        const SEED: &str = "--- a.zig\n+++ a.zig\n@@ -1,0 +2,3 @@\n@@ -9 +11,0 @@\n--- /dev/null\n+++ b.zig\n@@ -0,0 +1,2 @@\n";
+        const PIECES: [&str; 8] = [
+            "@@ ",
+            "+",
+            "-",
+            ",",
+            "0",
+            "18446744073709551615",
+            "+++ ",
+            "\n",
+        ];
+        let base = fuzz_seed();
+        for run in 0..fuzz_runs() {
+            let seed = base.wrapping_add(run);
+            let text = Random::new(seed).mutate(SEED, &PIECES);
+            let Ok(changed) = parse_diff(&text) else {
+                continue;
+            };
+            for lines in changed.values() {
+                for &(first, last) in &lines.ranges {
+                    assert!(first >= 1, "GUARDIAN_SEED={seed}");
+                    assert!(first <= last, "GUARDIAN_SEED={seed}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn hunks_give_new_side_ranges() {
         assert_eq!(parse_hunk("@@ -3,2 +5,4 @@ fn f"), Some(Hunk::Lines(5, 8)));
         assert_eq!(parse_hunk("@@ -3 +7 @@"), Some(Hunk::Lines(7, 7)));
         assert_eq!(parse_hunk("@@ -3,2 +4,0 @@"), Some(Hunk::Deletion));
         assert_eq!(parse_hunk("@@ nonsense @@"), None);
+        // Found by the git_diff fuzz target: a 0 start with lines in it, and an overflow.
+        assert_eq!(parse_hunk("@@ -1 +0,2 @@"), None);
+        assert_eq!(parse_hunk(&format!("@@ -1 +{},2 @@", usize::MAX)), None);
     }
 
     /// A diff names each file's changed lines; deletions and removed files add nothing, and a

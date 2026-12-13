@@ -69,3 +69,67 @@ fn remove(path: &Path) {
         Ok(()) | Err(_) => {}
     }
 }
+
+/// How many random inputs each seeded fuzz test tries: a few by default, so `cargo test`
+/// stays fast; `GUARDIAN_FUZZ_RUNS` raises it. The deep fuzzing is `cargo fuzz` (see fuzz/).
+pub fn fuzz_runs() -> u64 {
+    std::env::var("GUARDIAN_FUZZ_RUNS")
+        .ok()
+        .and_then(|runs| runs.parse().ok())
+        .unwrap_or(200)
+}
+
+/// The first seed: `GUARDIAN_SEED` replays a failure, which prints its seed.
+pub fn fuzz_seed() -> u64 {
+    std::env::var("GUARDIAN_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or(0x5eed)
+}
+
+/// A small, deterministic random generator (xorshift64*): enough to vary inputs, and the
+/// same seed always gives the same inputs.
+#[derive(Debug)]
+pub struct Random(u64);
+
+impl Random {
+    pub fn new(seed: u64) -> Random {
+        Random(seed.max(1))
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// A number below `bound`, which must be above zero.
+    pub fn below(&mut self, bound: usize) -> usize {
+        assert!(bound > 0);
+        let bound = u64::try_from(bound).expect("a usize fits in u64 on supported targets");
+        usize::try_from(self.next() % bound).expect("the result is below a usize bound")
+    }
+
+    /// `text` with a few random edits: a span deleted, a span duplicated, or a piece of
+    /// `pieces` inserted, at char boundaries so the result stays valid UTF-8.
+    pub fn mutate(&mut self, text: &str, pieces: &[&str]) -> String {
+        let mut result = text.to_owned();
+        for _ in 0..=self.below(4) {
+            let boundaries: Vec<usize> = (0..=result.len())
+                .filter(|&at| result.is_char_boundary(at))
+                .collect();
+            let start = boundaries[self.below(boundaries.len())];
+            let end = boundaries[self.below(boundaries.len())].max(start);
+            match self.below(3) {
+                0 => result.replace_range(start..end, ""),
+                1 => {
+                    let span = result[start..end].to_owned();
+                    result.insert_str(start, &span);
+                }
+                _ => result.insert_str(start, pieces[self.below(pieces.len())]),
+            }
+        }
+        result
+    }
+}

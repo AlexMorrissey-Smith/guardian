@@ -3,25 +3,8 @@
 //!
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
 
-mod agents;
-mod baseline;
-mod callgraph;
-mod check;
-mod finding;
-mod fuzz;
-mod git;
-mod graph;
-mod hook;
-mod languages;
-mod lint;
-mod mutate;
-mod project;
-mod registry;
-mod report;
-#[cfg(test)]
-mod testing;
-
-use registry::Language;
+use guardian::registry::{self, Language};
+use guardian::{agents, callgraph, check, fuzz, hook, lint, mutate};
 use std::process::ExitCode;
 
 const USAGE: &str = "\

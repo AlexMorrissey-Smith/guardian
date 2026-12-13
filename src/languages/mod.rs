@@ -260,6 +260,69 @@ mod tests {
         );
     }
 
+    /// Seeded random edits of every fixture, through the whole lint and mutant selection:
+    /// nothing panics, findings point inside the file, and mutants hold their tokens.
+    #[test]
+    fn fuzz_lint_and_mutants() {
+        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        const PIECES: [&str; 16] = [
+            "fn ",
+            "{",
+            "}",
+            "(",
+            ")",
+            "\"",
+            "'",
+            "//",
+            "\\\\",
+            "\n",
+            "assert(",
+            "catch ",
+            "while (true)",
+            "error{",
+            "!",
+            "pub ",
+        ];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zig");
+        let fixtures: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "zig")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect();
+        let base = fuzz_seed();
+        for run in 0..fuzz_runs() {
+            let seed = base.wrapping_add(run);
+            let mut random = Random::new(seed);
+            let fixture = random.below(fixtures.len());
+            let text = random.mutate(&fixtures[fixture], &PIECES);
+            let lines = text.lines().count() + 1;
+            for finding in lint(&registry, Language::Zig, &text) {
+                assert!(
+                    (1..=lines).contains(&finding.line),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+                assert!(
+                    finding.line_last >= finding.line,
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+            }
+            for mutant in mutants(Language::Zig, &text) {
+                assert_eq!(
+                    text.get(mutant.start..mutant.end),
+                    Some(mutant.original.as_str()),
+                    "GUARDIAN_SEED={seed}"
+                );
+            }
+        }
+    }
+
     /// An exception comment waives the finding it names.
     #[test]
     fn exceptions_are_applied() {

@@ -25,16 +25,16 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 cargo install --path .
 ```
 
-| Command                                                | What it does                                                                                                                                                |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian lint [--advice] [--changed[=ref]] [path...]` | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                       |
-| `guardian baseline [path...]`                          | Records today's rule violations in `guardian-baseline.txt`                                                                                                  |
-| `guardian check [--base=ref]`                          | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
-| `guardian callgraph`                           | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR |
-| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref` |
-| `guardian fuzz [--runs n]` | Runs the fuzz tests for `n` inputs each |
-| `guardian hook`                                        | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                 |
-| `guardian agents <language>`                           | Prints the language's AGENTS.md                                                                                                                             |
+| Command                                                     | What it does                                                                                                                                                                                                                |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                       |
+| `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                  |
+| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
+| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                |
+| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref`                                                                                                                    |
+| `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                     |
+| `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                 |
+| `guardian agents <language>`                                | Prints the language's AGENTS.md                                                                                                                                                                                             |
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
 
@@ -76,6 +76,30 @@ The hooks find the project from the edited file, so a session started in a paren
 ```bash
 cargo run -q -- agents zig > docs/AGENTS.zig.md
 ```
+
+## Testing guardian
+
+```bash
+cargo test
+```
+
+The unit and end-to-end tests include seeded random-input tests of guardian's parsers. Each failure prints a seed that `GUARDIAN_SEED=<seed>` replays, and `GUARDIAN_FUZZ_RUNS=<n>` runs more inputs.
+
+For deep, coverage-guided fuzzing there is a cargo-fuzz harness in `fuzz/`. It needs nightly Rust and `cargo install cargo-fuzz`:
+
+```bash
+cd fuzz
+cargo +nightly fuzz run zig_lint corpus/zig_lint seeds/zig_lint -- -max_total_time=300
+```
+
+| Target     | What it feeds arbitrary text to                                                     |
+| ---------- | ----------------------------------------------------------------------------------- |
+| `zig_lint` | The whole Zig lint and mutant selection; findings and mutants must stay in the file |
+| `git_diff` | The `git diff -U0` parser; changed ranges must be 1-based and in order              |
+| `llvm_ir`  | The LLVM IR parser and the call-graph analysis                                      |
+| `baseline` | The `guardian-baseline.txt` parser                                                  |
+
+`seeds/` holds real starting inputs, and is committed. `corpus/` grows as the fuzzer runs, and isn't.
 
 ## Rule IDs
 
