@@ -14,6 +14,7 @@ use std::fmt;
 
 const CORE: &str = include_str!("../rules/core.md");
 const ZIG: &str = include_str!("../rules/zig.md");
+const RUST: &str = include_str!("../rules/rust.md");
 const FIRST_MARKER: &str = "<!-- first -->";
 /// More placeholders than this in one file means a runaway substitution.
 const PLACEHOLDERS_MAX: usize = 1_000;
@@ -68,6 +69,7 @@ impl fmt::Display for AgentsError {
 fn language_text(language: Language) -> &'static str {
     match language {
         Language::Zig => ZIG,
+        Language::Rust => RUST,
     }
 }
 
@@ -483,6 +485,39 @@ mod tests {
             .expect("core R1 text");
         let zig_r1 = text.find("@call(.always_tail").expect("Zig R1 text");
         assert!(core_r1 < zig_r1);
+    }
+
+    /// The Rust file merges the same way: its own sections land under the core ones, the
+    /// Clippy exception form joins the comment form, and rules only C has are left out.
+    #[test]
+    fn rust_renders_merged() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let text = render(&registry, Language::Rust).expect("the Rust AGENTS.md renders");
+        assert!(text.starts_with("# AGENTS.md: Rust engineering rules (guardian)"));
+        assert!(text.contains("### R9: One level of pointers"));
+        assert!(text.contains("#[expect(clippy::cast_possible_truncation"));
+        assert!(!text.contains("R21"));
+        assert!(!text.contains("| S11"));
+        assert!(text.contains("| S23"));
+        assert!(!text.contains("{{"));
+        let toolchain = text
+            .find("Run `rustc --version`")
+            .expect("the Rust toolchain step");
+        let read = text.find("Read the code around").expect("the core step");
+        assert!(toolchain < read);
+    }
+
+    /// `docs/AGENTS.rust.md` is current. If this fails, regenerate it with
+    /// `cargo run -- agents rust > docs/AGENTS.rust.md`.
+    #[test]
+    fn generated_rust_agents_is_current() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let committed = include_str!("../docs/AGENTS.rust.md");
+        let current = render(&registry, Language::Rust).expect("the Rust AGENTS.md renders");
+        assert!(
+            committed == current,
+            "docs/AGENTS.rust.md is stale: regenerate it"
+        );
     }
 
     /// `docs/AGENTS.zig.md` is what the generator produces now. If this fails, regenerate it

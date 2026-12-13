@@ -69,10 +69,11 @@ What rust-guardrails had (now `legacy/rust`):
 1. **Done.** Brought in the history. rust-guardrails' three commits are in guardian under `legacy/rust` (merge `2f455b3`). Its GitHub repository is deleted, and the local checkout is in the Trash.
     - The legacy tools still build and pass their 35 tests from there.
     - The legacy `tidy` lints outside code, which is how phase 4 compares against it: `cd legacy/rust && cargo xtask tidy <path>`. All of Rust's std takes 3.2 s.
-2. **Rules.**
-    - `rules/rust.md`: rust-guardrails' AGENTS.md, tightened and split into what `core.md` already says and what Rust adds.
-    - Registry: the `rust` column now names guardian's checks, plus `Language::Rust`, its setup prefixes (`new`, `init`, `with_capacity`, `create`, `setup`, `build`, `test`) and its commands.
-    - Generate `docs/AGENTS.rust.md`.
+2. **Done.** Rules.
+    - `rules/rust.md` is what Rust adds to `core.md`, condensed from the legacy AGENTS.md: `#[expect]` exceptions, recursive types, endless iterators and channels, hidden allocation, `unsafe` with Miri, and the rest.
+    - The registry's `rust` column now names guardian's checks (`lint`, `callgraph`, `mutate`, Clippy in `check`). `Language::Rust` is in, with its setup prefixes and commands.
+    - The generated `docs/AGENTS.rust.md` is 4,898 words against the legacy 6,523, with R22, R24 and R25 added. Tests check that it renders and stays current.
+    - Until phase 3, `detect()` never returns Rust. The per-language functions' Rust arms are `unreachable!` with that proof.
 3. **Language plumbing.**
     - `.rs` files are detected, and `target/` skipped.
     - Each place that assumes Zig picks the language from the build root instead: `check`, `callgraph`, `mutate` and `fuzz`.

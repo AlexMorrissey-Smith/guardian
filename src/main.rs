@@ -37,7 +37,7 @@ usage: guardian <command> [options]
   agents <language> [--verify <path>]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.
 
-languages: zig";
+languages: zig, rust (rules only, for now)";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

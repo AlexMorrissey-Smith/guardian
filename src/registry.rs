@@ -38,6 +38,7 @@ impl Entry {
     pub fn checked_by(&self, language: Language) -> Option<&str> {
         match language {
             Language::Zig => self.zig.as_deref(),
+            Language::Rust => self.rust.as_deref(),
         }
     }
 }
@@ -89,6 +90,7 @@ pub struct LanguageInfo {
 #[serde(deny_unknown_fields)]
 pub struct Languages {
     pub zig: LanguageInfo,
+    pub rust: LanguageInfo,
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +105,7 @@ impl Registry {
     pub fn language(&self, language: Language) -> &LanguageInfo {
         match language {
             Language::Zig => &self.languages.zig,
+            Language::Rust => &self.languages.rust,
         }
     }
 
@@ -112,16 +115,18 @@ impl Registry {
     }
 }
 
-/// The languages guardian has rules for. Rust and C follow once Zig's analyser is done.
+/// The languages guardian has rules for. C follows Rust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Zig,
+    Rust,
 }
 
 impl Language {
     pub fn from_name(name: &str) -> Option<Language> {
         match name {
             "zig" => Some(Language::Zig),
+            "rust" => Some(Language::Rust),
             _ => None,
         }
     }
@@ -129,6 +134,7 @@ impl Language {
     pub fn name(self) -> &'static str {
         match self {
             Language::Zig => "zig",
+            Language::Rust => "rust",
         }
     }
 }

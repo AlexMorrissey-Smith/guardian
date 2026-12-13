@@ -52,6 +52,9 @@ pub fn emit_ir(
 ) -> Result<(), String> {
     match language {
         Language::Zig => zig::emit_ir(root, output),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     }
 }
 
@@ -59,6 +62,9 @@ pub fn emit_ir(
 pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     }
 }
 
@@ -67,6 +73,9 @@ pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
 pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Vec<String>> {
     match language {
         Language::Zig => zig::test_commands(build_root),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     }
 }
 
@@ -74,6 +83,9 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
 pub fn is_compile_error(language: Language, output: &str) -> bool {
     match language {
         Language::Zig => zig::is_compile_error(output),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     }
 }
 
@@ -81,6 +93,9 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
 pub fn fuzz_command(language: Language, sources: &[String], runs: u64) -> Option<Vec<String>> {
     match language {
         Language::Zig => zig::fuzz_command(sources, runs),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     }
 }
 
@@ -96,9 +111,15 @@ pub struct Comment<'a> {
 pub fn lint(registry: &Registry, language: Language, text: &str) -> Vec<Finding> {
     let comments = match language {
         Language::Zig => zig::comments(text),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     };
     let mut findings = match language {
         Language::Zig => zig::check(registry, text, &comments),
+        Language::Rust => unreachable!(
+            "detect() returns Rust only once Rust's checks exist, so no Rust file gets here"
+        ),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
