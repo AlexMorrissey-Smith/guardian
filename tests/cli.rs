@@ -465,6 +465,48 @@ fn check_finds_rust_recursion_across_modules() {
 
 /// A project from `guardian init rust` passes its own check: the template is formatted, lint
 /// clean, Clippy clean with the lints it writes into Cargo.toml, and tests in both profiles.
+/// A new Python project passes its own `guardian check`: tests, `ruff format`, Ruff, mypy,
+/// lint, call graph. Needs uv, which makes `.venv` with the dev tools.
+#[test]
+fn init_python_passes_its_own_check() {
+    if Command::new("uv").arg("--version").output().is_err() {
+        eprintln!("uv isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("init-python");
+    let init = repo.guardian(&["init", "python", ".", "--no-check", "--no-git"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    // The package is named after the directory, as `guardian init` names it.
+    let directory = repo.path.file_name().and_then(|name| name.to_str());
+    let package = directory.expect("a named directory").replace('-', "_");
+    for file in [
+        "pyproject.toml".to_owned(),
+        format!("src/{package}/__init__.py"),
+        format!("src/{package}/__main__.py"),
+        format!("src/{package}/py.typed"),
+        "tests/test_no_alloc.py".to_owned(),
+        "AGENTS.md".to_owned(),
+        "CLAUDE.md".to_owned(),
+        ".gitignore".to_owned(),
+        ".githooks/pre-commit".to_owned(),
+        ".venv".to_owned(),
+    ] {
+        assert!(repo.file(&file).exists(), "{file}");
+    }
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(0), "{report}");
+    for step in ["test: pass", "format: pass", "ruff: pass", "mypy: pass"] {
+        assert!(report.contains(step), "{report}");
+    }
+}
+
 #[test]
 fn init_rust_passes_its_own_check() {
     if Command::new("cargo").arg("--version").output().is_err() {

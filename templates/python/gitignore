@@ -1,0 +1,7 @@
+/.venv/
+/.guardian/
+__pycache__/
+/dist/
+/.pytest_cache/
+/.ruff_cache/
+/.mypy_cache/

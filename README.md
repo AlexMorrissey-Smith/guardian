@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig and Rust: the rules, the analyser, every check from the old zig-guardrails and rust-guardrails (per-file, Clippy, call graph, mutation testing, fuzzing), `guardian init` and the hooks. Python is under way (everything but `guardian init python` done), then C.
+**Status:** done for Zig, Rust and Python: the rules, the per-file checks, the compiler-side linters (Clippy; Ruff and mypy), the call graph, mutation testing, fuzzing, `guardian init` and the hooks. Zig and Rust match the old zig-guardrails and rust-guardrails they replace. C is next.
 
 ## Layout
 
@@ -29,12 +29,12 @@ cargo install --path .
 
 | Command                                                     | What it does                                                                                                                                                                                                                                                                          |
 | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian init <zig\|rust> [dir] [--no-check] [--no-git]`   | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                    |
+| `guardian init <zig\|rust\|python> [dir] [--no-check] [--no-git]` | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                    |
 | `guardian hooks [--install]`                                | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                                    |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                 |
 | `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                            |
-| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe (Rust: `dev` and `release-safe`, plus rustfmt and Clippy), every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
-| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                                                                          |
+| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe (Rust: `dev` and `release-safe`, plus rustfmt and Clippy; Python: under `-X dev -W error`, plus `ruff format`, Ruff and mypy), every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` |
+| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR (Python: from the source)                                                                                                                                                                                         |
 | `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref`                                                                                                                                                                              |
 | `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                                               |
 | `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                                           |
@@ -55,6 +55,12 @@ guardian init rust my-app
 ```
 
 This writes a `Cargo.toml` with the `release-safe` profile and the registry's lints (so `cargo clippy` and editors report what `guardian check` does), `clippy.toml`, `rustfmt.toml`, a starter `src/main.rs` and `src/lib.rs`, `tests/no_alloc.rs` (R3 at runtime), AGENTS.md, CLAUDE.md, a `.gitignore` and the pre-commit hook, which runs `cargo fmt --check` and `guardian lint --changed`. In an existing Cargo project it keeps `Cargo.toml` and the crate roots. `init --rust` in fish does the same through guardian.
+
+```bash
+guardian init python my-app
+```
+
+This writes a `pyproject.toml` (the tools as dev dependencies, and Ruff, mypy and pytest settings generated from the registry, so editors report what `guardian check` does), a `src/my_app/` package with `__main__.py` and `py.typed`, `tests/test_no_alloc.py` (R3 at runtime, with `tracemalloc`), AGENTS.md, CLAUDE.md, a `.gitignore` and the pre-commit hook, which runs `ruff format --check` and `guardian lint --changed`. With uv on `PATH` it makes `.venv` with `uv sync`. In an existing project it keeps `pyproject.toml` and the package. `init --python` in fish does the same through guardian.
 
 ### Opting a project in
 

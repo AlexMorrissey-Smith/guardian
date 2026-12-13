@@ -6,7 +6,7 @@
 - **Written in Rust.** It parallelises across files with threads.
 - **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit, and each language's linter settings (Clippy, Ruff, mypy). The generated AGENTS.md, the analyser and `guardian init` all read it.
 - **guardian runs the project's own tests.** It doesn't own them.
-- **One language at a time.** Zig and Rust are done. Python is under way, then C.
+- **One language at a time.** Zig, Rust and Python are done. C is next.
 - **New dependencies are agreed first.**
 
 ## Speed budgets
@@ -29,23 +29,13 @@ The details are in the git history.
 
 - **Zig:** per-file checks on tree-sitter-zig, matching the legacy zig-guardrails on all 28 fixtures and all 32,824 findings in Zig 0.17's std. Also: the LLVM IR call graph (R1, R3/S14, deepest chain), mutation testing and fuzzing, `guardian init zig`, and the hooks. The legacy tool is retired.
 - **Rust:** per-file checks on `syn` (all 108 fixtures and 59,523 findings on 60 crates match legacy rust-guardrails), and Clippy in `check` with its settings from the registry. Also: the IR call graph through `cargo rustc --emit=llvm-ir`, guardian's own mutation engine with copy-on-write warm builds, `fuzz_*` tests and cargo-fuzz targets, and `guardian init rust`. The legacy tool is retired.
-- **Python, phases 1–4:**
-    - **Rules:** `rules/python.md`, and the registry's `python` column.
-    - **Per-file checks** on tree-sitter-python, with 22 fixtures. CPython's `Lib/` lints in 0.5 s.
-    - **In `check`:** the tests under `-X dev -W error`, Ruff and `ruff format` (with `--isolated` when the project has no Ruff config), and mypy `--strict`. They run from the project's `.venv`, made by `uv sync` for a uv project.
-    - **Call graph** from the source, across modules: CPython's `Lib/` in 1.2 s.
-- **Python, phase 5:**
-    - **Mutants from tree-sitter-python:** the usual operator and `0`/`1` flips, `True`/`False`, a compared string to `""` or `"x"`, and whole-body replacement for `-> bool` and `-> None` functions.
-    - **Test runs:** each worker's tests import its copy (`PYTHONPATH`, ahead of an editable install), and write no bytecode, so a same-size mutant can't run a stale `.pyc`.
-    - **Fuzzing:** `test_fuzz_*` tests run with `-k fuzz` and `FUZZ_RUNS`.
-    - **Against mutmut 3** on a sample project, guardian ran 8 mutants in 1.2 s and mutmut 20 in 1.5 s. guardian's 2 survivors are both real gaps that mutmut also finds. mutmut's other survivors change `assert` conditions or constants other than `0`/`1`, which guardian leaves alone.
-
-## Now: Python phase 6, integration
-
-- `guardian init python` writes `pyproject.toml`, with its Ruff, mypy and pytest settings generated from the registry, as Rust's lints are.
-- It also writes a `src/<package>/` layout with `__main__.py`, `tests/test_no_alloc.py` (`tracemalloc`), AGENTS.md, CLAUDE.md and `.gitignore`.
-- The pre-commit hook runs `ruff format --check` and `guardian lint --changed`.
-- Fish gets `init --python`.
+- **Python:** no legacy tool, so the checks are written from the rules, with fixtures. CPython's `Lib/` is the speed and crash test.
+    - Per-file checks on tree-sitter-python: CPython's `Lib/` lints in 0.5 s.
+    - `check` runs the tests under `-X dev -W error`, `ruff format`, Ruff and mypy `--strict`, from the project's `.venv`. Ruff runs `--isolated` when the project has no Ruff config.
+    - A call graph from the source, across modules: CPython's `Lib/` in 1.2 s.
+    - Mutation testing from tree-sitter: each worker imports its own copy and writes no bytecode. On a sample project it finds the same real gaps as mutmut.
+    - `test_fuzz_*` tests with `FUZZ_RUNS`.
+    - `guardian init python`, a uv project whose tool settings come from the registry. A new project passes its own `check` in 1.3 s, and a test keeps it so. Fish has `init --python`.
 
 ## Next
 

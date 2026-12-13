@@ -1,10 +1,13 @@
-//! `guardian init <zig|rust> [<dir>]`: a new project with guardian's rules, or guardian's rules
+//! `guardian init <zig|rust|python> [<dir>]`: a new project with guardian's rules, or guardian's rules
 //! added to an existing one. Both write AGENTS.md (which also opts the project in to the hooks),
 //! CLAUDE.md, a .gitignore and the git pre-commit hook, and then:
 //!
 //! - Zig: a drop-in build.zig and a starter src/main.zig.
 //! - Rust: Cargo.toml with the `release-safe` profile and the registry's lints, clippy.toml,
 //!   rustfmt.toml, a starter `src/main.rs` and `src/lib.rs`, and `tests/no_alloc.rs`.
+//! - Python: pyproject.toml with the registry's Ruff and mypy settings and the tools as dev
+//!   dependencies, a `src/<package>/` layout with `__main__.py` and `py.typed`, and
+//!   `tests/test_no_alloc.py`. With uv on `PATH`, `uv sync` then makes `.venv`.
 //!
 //! An existing file is never overwritten: it is kept, and said so.
 
@@ -25,6 +28,15 @@ const RUST_NO_ALLOC: &str = include_str!("../templates/rust/tests/no_alloc.rs");
 const RUST_FMT: &str = include_str!("../templates/rust/rustfmt.toml");
 const RUST_GITIGNORE: &str = include_str!("../templates/rust/gitignore");
 const RUST_PRE_COMMIT: &str = include_str!("../templates/rust/githooks/pre-commit");
+const PYTHON_PROJECT: &str = include_str!("../templates/python/pyproject.toml");
+const PYTHON_INIT: &str = include_str!("../templates/python/src/package/__init__.py");
+const PYTHON_MAIN: &str = include_str!("../templates/python/src/package/__main__.py");
+const PYTHON_NO_ALLOC: &str = include_str!("../templates/python/tests/test_no_alloc.py");
+const PYTHON_GITIGNORE: &str = include_str!("../templates/python/gitignore");
+const PYTHON_PRE_COMMIT: &str = include_str!("../templates/python/githooks/pre-commit");
+/// The oldest Python a new project accepts when guardian can't ask the machine's: 3.12 has
+/// the `type` statement and the generic syntax the rules use.
+const PYTHON_VERSION_FALLBACK: &str = "3.12";
 const CLAUDE: &str = include_str!("../templates/zig/CLAUDE.md");
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -35,7 +47,7 @@ struct Options {
 }
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
-    let usage = "usage: guardian init <zig|rust> [<dir>] [--no-check] [--no-git]";
+    let usage = "usage: guardian init <zig|rust|python> [<dir>] [--no-check] [--no-git]";
     let Some((language_name, rest)) = arguments.split_first() else {
         return Err(usage.to_owned());
     };
@@ -49,7 +61,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let name = match language {
         Language::Zig => scaffold_zig(registry, directory)?,
         Language::Rust => scaffold_rust(registry, directory)?,
-        Language::Python => return Err("guardian has no Python template yet".to_owned()),
+        Language::Python => scaffold_python(registry, directory)?,
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -64,10 +76,15 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         );
     }
     if options.check {
-        let argv: &[&str] = match language {
-            Language::Zig => &["zig", "build", "test"],
-            Language::Rust => &["cargo", "test", "--quiet"],
-            Language::Python => &["python", "-m", "pytest", "-q"],
+        let python_tests;
+        let argv: Vec<&str> = match language {
+            Language::Zig => vec!["zig", "build", "test"],
+            Language::Rust => vec!["cargo", "test", "--quiet"],
+            Language::Python => {
+                let environment = crate::languages::python::tools::Environment::find(directory)?;
+                python_tests = environment.test_command();
+                python_tests.iter().map(String::as_str).collect()
+            }
         };
         let shown = argv.join(" ");
         eprintln!("guardian: {shown}");
@@ -196,6 +213,121 @@ fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String
         RUST_PRE_COMMIT,
     )?;
     Ok(name)
+}
+
+/// Writes the Python template into `directory`, keeping every file already there, then makes
+/// the environment with `uv sync` when uv is on `PATH`. Returns the project's name: the
+/// existing pyproject.toml's, else one made from the directory's name.
+fn scaffold_python(registry: &Registry, directory: &Path) -> Result<String, String> {
+    let manifest_path = directory.join("pyproject.toml");
+    let name = if manifest_path.exists() {
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("pyproject.toml: {error}"))?;
+        eprintln!("guardian: kept your pyproject.toml");
+        if !manifest.contains("[tool.ruff") || !manifest.contains("[tool.mypy") {
+            eprintln!(
+                "guardian: it has no [tool.ruff] or [tool.mypy]; `guardian check` uses its own settings"
+            );
+        }
+        python_project_name(&manifest).ok_or("couldn't read [project] name from pyproject.toml")?
+    } else {
+        let name = crate_name(directory)?;
+        let manifest = PYTHON_PROJECT
+            .replace("PROJECT_NAME", &name)
+            .replace("PACKAGE", &package_of(&name))
+            .replace("PYTHON_VERSION", &python_version())
+            .replace(
+                "TOOLS\n",
+                &crate::languages::python::tools::pyproject_tools(registry)?,
+            );
+        write(directory, "pyproject.toml", &manifest, false)?;
+        name
+    };
+    let package = package_of(&name);
+    // A project that already has its package keeps it as it is.
+    let source = format!("src/{package}");
+    if !directory.join(&source).exists() && !directory.join(&package).exists() {
+        write(
+            directory,
+            &format!("{source}/__init__.py"),
+            PYTHON_INIT,
+            false,
+        )?;
+        write(
+            directory,
+            &format!("{source}/__main__.py"),
+            PYTHON_MAIN,
+            false,
+        )?;
+        write(directory, &format!("{source}/py.typed"), "", false)?;
+    }
+    let no_alloc = PYTHON_NO_ALLOC.replace("PACKAGE", &package);
+    write(directory, "tests/test_no_alloc.py", &no_alloc, false)?;
+    write_shared(
+        registry,
+        Language::Python,
+        directory,
+        PYTHON_GITIGNORE,
+        PYTHON_PRE_COMMIT,
+    )?;
+    make_environment(directory)?;
+    Ok(name)
+}
+
+/// The import name of a project: `my-app` is `my_app`.
+fn package_of(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// `[project] name` from a pyproject.toml.
+fn python_project_name(manifest: &str) -> Option<String> {
+    let table: toml::Table = manifest.parse().ok()?;
+    let name = table.get("project")?.get("name")?.as_str()?;
+    Some(name.to_owned())
+}
+
+/// The machine's `python3` as `major.minor`, the oldest Python the new project accepts.
+fn python_version() -> String {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')",
+        ])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        }
+        Ok(_) | Err(_) => PYTHON_VERSION_FALLBACK.to_owned(),
+    }
+}
+
+/// `.venv`, with the project and its dev tools, from `uv sync`. Without uv, says how to make
+/// it by hand.
+fn make_environment(directory: &Path) -> Result<(), String> {
+    let has_uv = Command::new("uv")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !has_uv {
+        eprintln!(
+            "guardian: uv isn't on PATH; make .venv yourself and install pytest, mypy and ruff into it"
+        );
+        return Ok(());
+    }
+    eprintln!("guardian: uv sync");
+    let output = Command::new("uv")
+        .args(["sync", "--quiet"])
+        .current_dir(directory)
+        .output()
+        .map_err(|error| format!("uv sync: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "uv sync failed:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
+    }
+    Ok(())
 }
 
 /// The files every language gets: the rules, CLAUDE.md, .gitignore and the pre-commit hook.
@@ -422,6 +554,31 @@ mod tests {
             clippy.get("print_stdout").is_none(),
             "advice lints stay out"
         );
+    }
+
+    #[test]
+    fn python_names_are_read_and_made() {
+        let manifest = "[project]\nname = \"my-app\"\nversion = \"0.1.0\"\n";
+        assert_eq!(python_project_name(manifest).as_deref(), Some("my-app"));
+        assert_eq!(python_project_name("[tool.ruff]\n"), None);
+        assert_eq!(package_of("my-app"), "my_app");
+    }
+
+    /// The pyproject's tool tables come from the registry, and parse as TOML.
+    #[test]
+    fn python_tool_tables_come_from_the_registry() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let tools = crate::languages::python::tools::pyproject_tools(&registry).expect("renders");
+        let table: toml::Table = tools.parse().expect("valid TOML");
+        let ruff = &table["tool"]["ruff"];
+        assert_eq!(ruff["line-length"].as_integer(), Some(100));
+        let select = ruff["lint"]["select"].as_array().expect("a list");
+        assert!(select.iter().any(|code| code.as_str() == Some("BLE")));
+        assert!(
+            !select.iter().any(|code| code.as_str() == Some("T20")),
+            "advice stays out"
+        );
+        assert_eq!(table["tool"]["mypy"]["strict"].as_bool(), Some(true));
     }
 
     #[test]

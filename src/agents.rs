@@ -106,10 +106,29 @@ pub fn render(registry: &Registry, language: Language) -> Result<String, AgentsE
     }
     output.push('\n');
     assert!(
-        !output.contains("\n\n\n"),
+        !prose_of(&output).contains("\n\n\n"),
         "parts are joined by exactly one blank line"
     );
     Ok(output)
+}
+
+/// The document without its fenced code blocks, where formatters may want two blank lines
+/// (Python between a class and a function).
+fn prose_of(document: &str) -> String {
+    let mut prose = String::with_capacity(document.len());
+    let mut in_code = false;
+    for line in document.lines() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            prose.push_str("```\n");
+            continue;
+        }
+        if !in_code {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    prose
 }
 
 /// Replaces each `{{key}}` with its value from the registry.

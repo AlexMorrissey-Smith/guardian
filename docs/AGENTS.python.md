@@ -240,6 +240,7 @@ class Operation(enum.Enum):
     ADD = enum.auto()
     SUBTRACT = enum.auto()
 
+
 def apply(operation: Operation, a: int, b: int) -> int:
     match operation:
         case Operation.ADD:

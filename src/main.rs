@@ -10,8 +10,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: guardian <command> [options]
 
-  init zig [<dir>] [--no-check] [--no-git]
-           A project with guardian's rules: AGENTS.md, a drop-in build.zig, starter code
+  init <zig|rust|python> [<dir>] [--no-check] [--no-git]
+           A project with guardian's rules: AGENTS.md, the build files, starter code
            and the git pre-commit hook. Existing files are kept, never overwritten.
   hooks [--install]
            Shows the Claude Code hooks guardian needs in your user settings; --install adds

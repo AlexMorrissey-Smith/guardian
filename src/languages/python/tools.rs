@@ -190,6 +190,77 @@ fn ruff_settings(registry: &Registry) -> Result<&LintSettings, String> {
         .ok_or_else(|| "the registry has no Ruff settings for Python".to_owned())
 }
 
+/// The `[tool.ruff]` and `[tool.mypy]` tables for a new project's pyproject.toml: the rule
+/// selection and settings `check` passes itself, so Ruff, mypy and editors report the same.
+/// Advice codes stay out: they are suggestions, which `check` reports without failing.
+pub fn pyproject_tools(registry: &Registry) -> Result<String, String> {
+    let lints = ruff_settings(registry)?;
+    let types = registry
+        .language(Language::Python)
+        .types
+        .as_ref()
+        .ok_or("the registry has no mypy settings for Python")?;
+    let mut ruff = toml::Table::new();
+    for (key, value) in &lints.config {
+        insert_dotted(&mut ruff, key, value.clone())?;
+    }
+    let codes = |codes: &[String]| {
+        toml::Value::Array(codes.iter().cloned().map(toml::Value::String).collect())
+    };
+    insert_dotted(&mut ruff, "lint.select", codes(&lints.warn))?;
+    insert_dotted(&mut ruff, "lint.ignore", codes(&lints.allow))?;
+    let mut mypy = toml::Table::new();
+    for flag in &types.flags {
+        let flag = flag.trim_start_matches('-');
+        match flag.split_once('=') {
+            Some((name, value)) => {
+                let entry = mypy
+                    .entry(name.replace('-', "_"))
+                    .or_insert_with(|| toml::Value::Array(Vec::new()));
+                if let toml::Value::Array(values) = entry {
+                    values.push(toml::Value::String(value.to_owned()));
+                }
+            }
+            None => {
+                mypy.insert(flag.replace('-', "_"), toml::Value::Boolean(true));
+            }
+        }
+    }
+    mypy.insert(
+        "files".to_owned(),
+        codes(&["src".to_owned(), "tests".to_owned()]),
+    );
+    let mut tool = toml::Table::new();
+    tool.insert("ruff".to_owned(), toml::Value::Table(ruff));
+    tool.insert("mypy".to_owned(), toml::Value::Table(mypy));
+    let mut root = toml::Table::new();
+    root.insert("tool".to_owned(), toml::Value::Table(tool));
+    let text = toml::to_string(&root).map_err(|error| format!("pyproject.toml: {error}"))?;
+    Ok(format!(
+        "# The rules Ruff and mypy check, from guardian's registry. `guardian check` passes the same\n\
+         # rule selection itself, and fails on any finding. To waive one, write\n\
+         # `# noqa: <code>  # <ID> exception: <why>` or `# type: ignore[<code>]  # <ID> exception: <why>`.\n\
+         {text}"
+    ))
+}
+
+/// Sets `a.b.c` in `table`, making the tables on the way.
+fn insert_dotted(table: &mut toml::Table, key: &str, value: toml::Value) -> Result<(), String> {
+    let mut parts: Vec<&str> = key.split('.').collect();
+    let last = parts.pop().ok_or("an empty key")?;
+    let mut current = table;
+    for part in parts {
+        let entry = current
+            .entry(part.to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        current = entry
+            .as_table_mut()
+            .ok_or_else(|| format!("`{key}`: `{part}` is not a table"))?;
+    }
+    current.insert(last.to_owned(), value);
+    Ok(())
+}
+
 /// The argv for `ruff format --check`, with guardian's line length unless the project
 /// configures Ruff itself.
 pub fn format_command(
