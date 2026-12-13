@@ -112,10 +112,12 @@ TypeScript and JavaScript are one language to guardian: `.ts`, `.tsx`, `.mts`, `
     - Each worker's copy sits under the build root, so Node finds the project's `node_modules` by walking up: nothing is copied or cloned for dependencies.
     - Fuzz tests are tests named `fuzz…`, run through the `test` script with `FUZZ_RUNS`, narrowed by name under node:test, Vitest and Jest.
     - Against StrykerJS 9 on a sample: guardian makes 6 mutants where Stryker makes 16, and their survivors fall on the same lines, with strong tests and weak. guardian takes 0.8 s, Stryker 2.5 s. Stryker can't rewrite a tsconfig under TypeScript 7, which has no JavaScript API; it ran with that step off.
-6. **Integration:** `guardian init typescript` and fish `init --ts`.
+6. **Integration:** `guardian init typescript` and fish `init --ts`. **Done.**
     - The template runs on Node, which runs `.ts` files directly (type stripping) and has `node:test`, so the tests need no extra dependency.
     - It has a `package.json` with `typescript`, `oxlint`, `oxlint-tsgolint` and `oxfmt` as dev dependencies, and a `tsconfig.json`, `.oxlintrc.json` and `.oxfmtrc.json` generated from the registry.
     - It also has `src/`, a test, and the shared files.
+    - The generated JSON is run through the project's own oxfmt once it is installed, so the files are already formatted; files the user had are left alone. The pre-commit hook checks the staged sources only, as `check` does, since oxfmt also formats Markdown and JSON.
+    - Formatting follows the editor settings: tabs everywhere, a tab counting as 4 columns. `limits.tab_columns` in the registry sets R11's count, oxfmt's `tabWidth`, Ruff's `indent-width` and the Rust template's `tab_spaces`. Ruff's W191 (tab indentation) is off, and the Python and Rust templates and `rules/python.md`'s examples now use tabs.
     - Bun as the runtime is the open choice, to settle at phase 6.
 
 ## Next

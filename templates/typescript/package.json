@@ -1,0 +1,25 @@
+{
+	"name": "PROJECT_NAME",
+	"version": "0.1.0",
+	"private": true,
+	"bin": {
+		"PROJECT_NAME": "./src/main.ts"
+	},
+	"type": "module",
+	"scripts": {
+		"test": "node --expose-gc --test",
+		"typecheck": "tsc --noEmit",
+		"lint": "oxlint --type-aware --deny-warnings",
+		"format": "oxfmt"
+	},
+	"devDependencies": {
+		"@types/node": "^26.6.12",
+		"oxfmt": "^0.82.0",
+		"oxlint": "^1.97.0",
+		"oxlint-tsgolint": "^7.0.2009",
+		"typescript": "^7.0.2"
+	},
+	"engines": {
+		"node": ">=24"
+	}
+}

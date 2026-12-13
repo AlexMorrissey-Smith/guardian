@@ -34,6 +34,13 @@ const PYTHON_MAIN: &str = include_str!("../templates/python/src/package/__main__
 const PYTHON_NO_ALLOC: &str = include_str!("../templates/python/tests/test_no_alloc.py");
 const PYTHON_GITIGNORE: &str = include_str!("../templates/python/gitignore");
 const PYTHON_PRE_COMMIT: &str = include_str!("../templates/python/githooks/pre-commit");
+const TYPESCRIPT_PACKAGE: &str = include_str!("../templates/typescript/package.json");
+const TYPESCRIPT_CONFIG: &str = include_str!("../templates/typescript/tsconfig.json");
+const TYPESCRIPT_INDEX: &str = include_str!("../templates/typescript/src/index.ts");
+const TYPESCRIPT_MAIN: &str = include_str!("../templates/typescript/src/main.ts");
+const TYPESCRIPT_NO_ALLOC: &str = include_str!("../templates/typescript/tests/no_alloc.test.ts");
+const TYPESCRIPT_GITIGNORE: &str = include_str!("../templates/typescript/gitignore");
+const TYPESCRIPT_PRE_COMMIT: &str = include_str!("../templates/typescript/githooks/pre-commit");
 /// The oldest Python a new project accepts when guardian can't ask the machine's: 3.12 has
 /// the `type` statement and the generic syntax the rules use.
 const PYTHON_VERSION_FALLBACK: &str = "3.12";
@@ -47,7 +54,7 @@ struct Options {
 }
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
-    let usage = "usage: guardian init <zig|rust|python> [<dir>] [--no-check] [--no-git]";
+    let usage = "usage: guardian init <zig|rust|python|typescript> [<dir>] [--no-check] [--no-git]";
     let Some((language_name, rest)) = arguments.split_first() else {
         return Err(usage.to_owned());
     };
@@ -62,7 +69,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         Language::Zig => scaffold_zig(registry, directory)?,
         Language::Rust => scaffold_rust(registry, directory)?,
         Language::Python => scaffold_python(registry, directory)?,
-        Language::TypeScript => return Err("guardian has no TypeScript template yet".to_owned()),
+        Language::TypeScript => scaffold_typescript(registry, directory)?,
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -276,6 +283,121 @@ fn scaffold_python(registry: &Registry, directory: &Path) -> Result<String, Stri
     Ok(name)
 }
 
+/// Writes the TypeScript template into `directory`, keeping every file already there, and
+/// installs its dev tools. Returns the project's name, from package.json.
+fn scaffold_typescript(registry: &Registry, directory: &Path) -> Result<String, String> {
+    use crate::languages::typescript::tools;
+    let manifest_path = directory.join("package.json");
+    let name = if manifest_path.exists() {
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("package.json: {error}"))?;
+        eprintln!("guardian: kept your package.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&manifest).map_err(|error| format!("package.json: {error}"))?;
+        manifest["name"]
+            .as_str()
+            .ok_or("couldn't read name from package.json")?
+            .to_owned()
+    } else {
+        let name = crate_name(directory)?;
+        write(
+            directory,
+            "package.json",
+            &TYPESCRIPT_PACKAGE.replace("PROJECT_NAME", &name),
+            false,
+        )?;
+        name
+    };
+    // The JSON guardian writes, to hand to oxfmt once it is installed. Files already there
+    // are the user's, and stay as they are.
+    let generated: Vec<&str> = [
+        "package.json",
+        "tsconfig.json",
+        ".oxlintrc.json",
+        ".oxfmtrc.json",
+    ]
+    .into_iter()
+    .filter(|file| !directory.join(file).exists())
+    .collect();
+    write(
+        directory,
+        "tsconfig.json",
+        &tools::tsconfig(registry, TYPESCRIPT_CONFIG)?,
+        false,
+    )?;
+    let oxlint = tools::json_text(&tools::oxlint_config(registry)?)?;
+    write(directory, ".oxlintrc.json", &oxlint, false)?;
+    let oxfmt = tools::json_text(&tools::oxfmt_config(registry))?;
+    write(directory, ".oxfmtrc.json", &oxfmt, false)?;
+    // A project that already has its sources keeps them as they are.
+    if !directory.join("src").exists() {
+        write(directory, "src/index.ts", TYPESCRIPT_INDEX, false)?;
+        write(directory, "src/main.ts", TYPESCRIPT_MAIN, false)?;
+    }
+    write(
+        directory,
+        "tests/no_alloc.test.ts",
+        TYPESCRIPT_NO_ALLOC,
+        false,
+    )?;
+    write_shared(
+        registry,
+        Language::TypeScript,
+        directory,
+        TYPESCRIPT_GITIGNORE,
+        TYPESCRIPT_PRE_COMMIT,
+    )?;
+    install_packages(directory)?;
+    format_generated(directory, &generated);
+    Ok(name)
+}
+
+/// The project's dev tools, installed by its package manager: the one its lockfile names,
+/// else npm. Without it, says how to install them by hand.
+fn install_packages(directory: &Path) -> Result<(), String> {
+    let project = crate::project::Project::containing(directory);
+    let environment = crate::languages::typescript::tools::Environment::find(&project, directory);
+    let manager = environment.manager.command();
+    let found = Command::new(manager)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !found {
+        eprintln!("guardian: {manager} isn't on PATH; install the dev dependencies yourself");
+        return Ok(());
+    }
+    eprintln!("guardian: {manager} install");
+    let output = Command::new(manager)
+        .arg("install")
+        .current_dir(directory)
+        .output()
+        .map_err(|error| format!("{manager} install: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "{manager} install failed:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        ));
+    }
+    Ok(())
+}
+
+/// Formats the JSON files init wrote with the project's own oxfmt, which lays out short
+/// arrays as serde can't. Without it, they stay valid but unformatted.
+fn format_generated(directory: &Path, files: &[&str]) {
+    let oxfmt = directory.join("node_modules/.bin/oxfmt");
+    if files.is_empty() || !oxfmt.is_file() {
+        return;
+    }
+    let formatted = Command::new(&oxfmt)
+        .arg("--")
+        .args(files)
+        .current_dir(directory)
+        .output();
+    if !formatted.is_ok_and(|output| output.status.success()) {
+        eprintln!("guardian: oxfmt couldn't format {}", files.join(", "));
+    }
+}
+
 /// The import name of a project: `my-app` is `my_app`.
 fn package_of(name: &str) -> String {
     name.replace('-', "_")
@@ -470,7 +592,7 @@ fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
         Language::Zig => "zig fmt",
         Language::Rust => "cargo fmt",
         Language::Python => "ruff format",
-        Language::TypeScript => "the formatter",
+        Language::TypeScript => "oxfmt",
     };
     eprintln!("guardian: git pre-commit hook on ({formatter} and the rules on each commit)");
     Ok(())
@@ -536,6 +658,22 @@ mod tests {
 
     /// The generated `[lints]` table parses, puts groups below single lints, and splits
     /// rustc's lints from Clippy's.
+    /// The Rust template's tabs are as wide as R11 counts them.
+    #[test]
+    fn rustfmt_tabs_match_the_registry() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let settings: toml::Table = RUST_FMT.parse().expect("rustfmt.toml parses");
+        assert_eq!(settings["hard_tabs"].as_bool(), Some(true));
+        let width = settings["tab_spaces"].as_integer();
+        assert_eq!(width, Some(i64::from(registry.limits.tab_columns)));
+        let ruff = registry
+            .language(Language::Python)
+            .lints
+            .as_ref()
+            .expect("Ruff settings");
+        assert_eq!(ruff.config["indent-width"].as_integer(), width);
+    }
+
     #[test]
     fn rust_manifest_lints_come_from_the_registry() {
         let registry = crate::registry::load().expect("registry");

@@ -304,7 +304,7 @@ Each behavior change gets the tests that apply:
 
 - No exceptions. Let the formatter wrap a trailing-comma list, or name a long expression.
 
-- rustfmt wraps code at 100 columns but not strings or comments. Split a long string with `concat!` or a `\` continuation.
+- rustfmt indents with tabs and wraps code at 100 columns, a tab counting as 4, but not strings or comments. Split a long string with `concat!` or a `\` continuation.
 
 ### R12: Split compound assertions
 

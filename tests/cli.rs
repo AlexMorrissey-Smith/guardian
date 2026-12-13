@@ -538,6 +538,49 @@ fn init_python_passes_its_own_check() {
     }
 }
 
+/// `init typescript` writes a project, with tab-indented files formatted as oxfmt keeps them,
+/// that passes `check`: its tests, oxfmt, oxlint and tsc.
+#[test]
+fn init_typescript_passes_its_own_check() {
+    if Command::new("npm").arg("--version").output().is_err() {
+        eprintln!("npm isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("init-typescript");
+    let init = repo.guardian(&["init", "typescript", ".", "--no-check", "--no-git"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    for file in [
+        "package.json",
+        "tsconfig.json",
+        ".oxlintrc.json",
+        ".oxfmtrc.json",
+        "src/index.ts",
+        "src/main.ts",
+        "tests/no_alloc.test.ts",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".gitignore",
+        ".githooks/pre-commit",
+        "node_modules/.bin/oxlint",
+    ] {
+        assert!(repo.file(file).exists(), "{file}");
+    }
+    let tsconfig = std::fs::read_to_string(repo.file("tsconfig.json")).expect("written");
+    assert!(tsconfig.contains("\t\t\"strict\": true"), "{tsconfig}");
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(0), "{report}");
+    for step in ["test: pass", "format: pass", "oxlint: pass", "tsc: pass"] {
+        assert!(report.contains(step), "{report}");
+    }
+}
+
 #[test]
 fn init_rust_passes_its_own_check() {
     if Command::new("cargo").arg("--version").output().is_err() {

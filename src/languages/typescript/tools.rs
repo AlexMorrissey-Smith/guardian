@@ -284,9 +284,45 @@ pub fn oxlint_config(registry: &Registry) -> Result<serde_json::Value, String> {
     Ok(config.into())
 }
 
-/// oxfmt's configuration: lines as long as R11 allows.
+/// JSON as a new project's files hold it: indented with tabs, as oxfmt writes it, and ending
+/// in a newline.
+pub fn json_text(value: &serde_json::Value) -> Result<String, String> {
+    use serde::Serialize;
+    let mut bytes = Vec::new();
+    let formatter = serde_json::ser::PrettyFormatter::with_indent(b"\t");
+    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
+    value
+        .serialize(&mut serializer)
+        .map_err(|error| error.to_string())?;
+    let mut text = String::from_utf8(bytes).map_err(|error| error.to_string())?;
+    text.push('\n');
+    Ok(text)
+}
+
+/// A new project's `tsconfig.json`: `template` with the flags `check` passes tsc written in
+/// as compiler options, in place of its `"FLAGS": true` marker.
+pub fn tsconfig(registry: &Registry, template: &str) -> Result<String, String> {
+    let settings = type_settings(registry)?;
+    let mut config: serde_json::Value =
+        serde_json::from_str(template).map_err(|error| format!("tsconfig template: {error}"))?;
+    let options = config["compilerOptions"]
+        .as_object_mut()
+        .ok_or("the tsconfig template has no compilerOptions")?;
+    options.remove("FLAGS");
+    for flag in &settings.flags {
+        options.insert(flag.trim_start_matches('-').to_owned(), true.into());
+    }
+    json_text(&config)
+}
+
+/// oxfmt's configuration: lines as long as R11 allows, indented with tabs as wide as R11
+/// counts them.
 pub fn oxfmt_config(registry: &Registry) -> serde_json::Value {
-    serde_json::json!({ "printWidth": registry.limits.line_columns_max })
+    serde_json::json!({
+        "printWidth": registry.limits.line_columns_max,
+        "useTabs": true,
+        "tabWidth": registry.limits.tab_columns,
+    })
 }
 
 fn write_config(project: &Project, relative: &str, text: &str) -> Result<PathBuf, String> {
@@ -528,6 +564,20 @@ mod tests {
         let b = dir.path().join("packages/b");
         let reason = environment.test_command(&b).expect_err("no script");
         assert!(reason.contains("no `test` script"));
+    }
+
+    #[test]
+    fn tsconfig_takes_the_registry_flags() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let template = "{\"compilerOptions\": {\"noEmit\": true, \"FLAGS\": true}, \"include\": [\"src\"]}";
+        let text = tsconfig(&registry, template).expect("renders");
+        let config: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let options = &config["compilerOptions"];
+        assert_eq!(options["strict"], true);
+        assert_eq!(options["noUncheckedIndexedAccess"], true);
+        assert_eq!(options["noEmit"], true);
+        assert!(options.get("FLAGS").is_none());
+        assert_eq!(config["include"][0], "src");
     }
 
     #[test]

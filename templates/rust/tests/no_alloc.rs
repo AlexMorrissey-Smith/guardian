@@ -6,8 +6,8 @@
 //! R9 exception: `GlobalAlloc` works in raw pointers; this one only forwards to `System`.
 
 #![expect(
-    unsafe_code,
-    reason = "R9 exception: GlobalAlloc is unsafe; it forwards to System"
+	unsafe_code,
+	reason = "R9 exception: GlobalAlloc is unsafe; it forwards to System"
 )]
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -19,28 +19,28 @@ struct CountingAllocator;
 
 // SAFETY: every call forwards to `System` with the caller's arguments unchanged.
 unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
-        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
-        unsafe { System.alloc(layout) }
-    }
+	unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+		ALLOCATION_COUNT.fetch_add(1, Ordering::Relaxed);
+		// SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` shares.
+		unsafe { System.alloc(layout) }
+	}
 
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        // SAFETY: `pointer` came from `alloc` above, which got it from `System`.
-        unsafe { System.dealloc(pointer, layout) }
-    }
+	unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+		// SAFETY: `pointer` came from `alloc` above, which got it from `System`.
+		unsafe { System.dealloc(pointer, layout) }
+	}
 }
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 fn main() {
-    // Setup: build everything the hot path needs, allocated once, here.
-    let count_before = ALLOCATION_COUNT.load(Ordering::Relaxed);
-    // The hot path: call each one here, at its limits.
-    let count_after = ALLOCATION_COUNT.load(Ordering::Relaxed);
-    assert_eq!(
-        count_after, count_before,
-        "the hot path allocated after setup"
-    );
+	// Setup: build everything the hot path needs, allocated once, here.
+	let count_before = ALLOCATION_COUNT.load(Ordering::Relaxed);
+	// The hot path: call each one here, at its limits.
+	let count_after = ALLOCATION_COUNT.load(Ordering::Relaxed);
+	assert_eq!(
+		count_after, count_before,
+		"the hot path allocated after setup"
+	);
 }

@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig, Rust and Python: the rules, the per-file checks, the compiler-side linters (Clippy; Ruff and mypy), the call graph, mutation testing, fuzzing, `guardian init` and the hooks. Zig and Rust match the old zig-guardrails and rust-guardrails they replace. TypeScript is under way: its rules, per-file checks and check-time tools (tsc, oxlint, oxfmt, the tests), call graph, mutation testing and fuzzing are done; `guardian init typescript` is next. Then C.
+**Status:** done for Zig, Rust, Python and TypeScript: the rules, the per-file checks, the compiler-side linters (Clippy; Ruff and mypy), the call graph, mutation testing, fuzzing, `guardian init` and the hooks. Zig and Rust match the old zig-guardrails and rust-guardrails they replace. TypeScript is done too, with tsc, oxlint and oxfmt as its compiler-side tools. C is next.
 
 ## Layout
 
@@ -29,7 +29,7 @@ cargo install --path .
 
 | Command                                                           | What it does                                                                                                                                                                                                                                                                                                                                              |
 | ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian init <zig\|rust\|python> [dir] [--no-check] [--no-git]` | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                                                                                        |
+| `guardian init <zig\|rust\|python\|typescript> [dir] [--no-check] [--no-git]` | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                                                                                        |
 | `guardian hooks [--install]`                                      | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                                                                                                        |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`            | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                                                                                     |
 | `guardian baseline [path...]`                                     | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                                                                                                |
@@ -61,6 +61,14 @@ guardian init python my-app
 ```
 
 This writes a `pyproject.toml` (the tools as dev dependencies, and Ruff, mypy and pytest settings generated from the registry, so editors report what `guardian check` does), a `src/my_app/` package with `__main__.py` and `py.typed`, `tests/test_no_alloc.py` (R3 at runtime, with `tracemalloc`), AGENTS.md, CLAUDE.md, a `.gitignore` and the pre-commit hook, which runs `ruff format --check` and `guardian lint --changed`. With uv on `PATH` it makes `.venv` with `uv sync`. In an existing project it keeps `pyproject.toml` and the package. `init --python` in fish does the same through guardian.
+
+```bash
+guardian init typescript my-app
+```
+
+This writes a `package.json` (typescript, oxlint, oxlint-tsgolint, oxfmt and `@types/node` as dev dependencies, and a `test` script on `node:test`), a `tsconfig.json` with the registry's strict flags, `.oxlintrc.json` and `.oxfmtrc.json` generated from the registry, a starter `src/index.ts` and `src/main.ts`, `tests/no_alloc.test.ts` (R3 at runtime, under `--expose-gc`), AGENTS.md, CLAUDE.md, a `.gitignore` and the pre-commit hook, which runs `oxfmt --check` on the staged sources and `guardian lint --changed`. It installs the dev dependencies with the project's package manager. In an existing project it keeps `package.json` and `src/`. `init --ts` in fish does the same through guardian.
+
+Every template indents with tabs, a tab counting as 4 columns toward R11's 100 (`limits.tab_columns`), and tells its formatter the same: `rustfmt.toml`, Ruff's settings and `.oxfmtrc.json`. Zig's is the exception: `zig fmt` has no settings.
 
 ### Opting a project in
 

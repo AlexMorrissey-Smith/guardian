@@ -342,16 +342,29 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
     findings
 }
 
-/// R11: lines over the column limit, counted in characters.
+/// R11: lines over the column limit, counted in characters, with tabs expanded.
 fn check_line_length(registry: &Registry, text: &str, findings: &mut Vec<Finding>) {
     let limit = usize::try_from(registry.limits.line_columns_max).expect("a u32 fits in usize");
+    let tab = usize::try_from(registry.limits.tab_columns.max(1)).expect("a u32 fits in usize");
     for (index, line) in text.lines().enumerate() {
-        let columns = line.chars().count();
+        let columns = columns_of(line, tab);
         if columns > limit {
             let message = format!("line is {columns} columns; the limit is {limit}");
             findings.push(Finding::at("R11", index + 1, limit + 1, message));
         }
     }
+}
+
+/// The columns a line takes, as a formatter counts them: a tab moves to the next multiple of
+/// `tab` columns.
+fn columns_of(line: &str, tab: usize) -> usize {
+    line.chars().fold(0, |columns, character| {
+        if character == '\t' {
+            (columns / tab + 1) * tab
+        } else {
+            columns + 1
+        }
+    })
 }
 
 /// R20: `TODO`, `FIXME` and `XXX` in comments, as whole words, so `TODOs` and `\uXXXX`
@@ -461,6 +474,17 @@ mod tests {
         let at_limit = format!("// {}\n", "é".repeat(97));
         assert_eq!(ids(&at_limit), Vec::<&str>::new());
         let over = format!("// {}\n", "x".repeat(98));
+        assert_eq!(ids(&over), ["R11"]);
+    }
+
+    /// A tab counts as the formatters count it: to the next multiple of four columns.
+    #[test]
+    fn line_length_expands_tabs() {
+        assert_eq!(columns_of("\tab", 4), 6);
+        assert_eq!(columns_of("ab\tc", 4), 5);
+        let at_limit = format!("\t\t// {}\n", "x".repeat(89));
+        assert_eq!(ids(&at_limit), Vec::<&str>::new());
+        let over = format!("\t\t// {}\n", "x".repeat(90));
         assert_eq!(ids(&over), ["R11"]);
     }
 

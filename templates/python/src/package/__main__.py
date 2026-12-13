@@ -2,9 +2,9 @@
 
 
 def main() -> int:
-    """Runs the program, and returns its exit status."""
-    return 0
+	"""Runs the program, and returns its exit status."""
+	return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+	raise SystemExit(main())

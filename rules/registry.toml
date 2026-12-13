@@ -6,6 +6,9 @@ function_lines_max = 60
 function_lines_near = 48
 function_lines_trivial = 5
 line_columns_max = 100
+# Code is indented with tabs, as the formatters guardian runs are told; a tab counts as this
+# many columns toward `line_columns_max`.
+tab_columns = 4
 assertions_per_function_min = 2
 proof_words_min = 4
 stack_array_bytes_max = 4096
@@ -62,9 +65,9 @@ warn = [
 ]
 deny = []
 # Rules that fight guardian's: assertions are required (R5), tests use seeded `random`,
-# R11 is checked by guardian and `ruff format`, R14's units aren't magic values, and a
-# project may test with unittest's assertions.
-allow = ["S101", "S311", "S603", "S607", "E501", "PLR2004", "PT009", "PT027"]
+# R11 is checked by guardian and `ruff format`, R14's units aren't magic values, a
+# project may test with unittest's assertions, and code is indented with tabs (W191).
+allow = ["S101", "S311", "S603", "S607", "E501", "PLR2004", "PT009", "PT027", "W191"]
 advice = ["T20", "RUF015"]
 # A code missing from `ids` counts as R10: every check is clean.
 ids = { "E722" = "R7", "BLE" = "R7", "S110" = "R7", "S112" = "R7", "B012" = "R7", "B904" = "R7", "PLW0602" = "R6", "PLW0603" = "R6", "PLW2901" = "R6", "B006" = "R6", "B008" = "R6", "B023" = "R6", "RUF012" = "R6", "S102" = "R8", "S307" = "R8", "S301" = "R8", "S506" = "R8", "ANN401" = "R9", "ANN" = "R16", "FBT" = "R15", "PLR0913" = "R15", "PLR0917" = "R15", "PLR0911" = "R4", "PLR0912" = "R4", "PLR0915" = "R4", "T10" = "R20", "SIM115" = "R24", "N" = "R17", "A" = "R17", "T20" = "S13", "RUF015" = "S23" }
@@ -73,6 +76,9 @@ ids = { "E722" = "R7", "BLE" = "R7", "S110" = "R7", "S112" = "R7", "B012" = "R7"
 # skip annotations, print, and use the patterns `lint` allows in tests.
 [languages.python.lints.config]
 "line-length" = 100
+# Indented with tabs, as wide as R11 counts them (`limits.tab_columns`).
+"indent-width" = 4
+"format.indent-style" = "tab"
 "lint.per-file-ignores" = { "tests/**" = [
 	"S",
 	"ANN",
@@ -160,7 +166,18 @@ ids = { "eslint/no-var" = "R6", "eslint/no-shadow" = "R6", "eslint/eqeqeq" = "R1
 # options; the rule keeps the level the lists above give it.
 [languages.typescript.lints.config.options]
 # node:test's `test` and `describe` return promises the runner awaits.
-"typescript/no-floating-promises" = { allowForKnownSafeCalls = [{ from = "package", package = "node:test", name = ["test", "it", "describe", "suite", "before", "after", "beforeEach", "afterEach"] }] }
+"typescript/no-floating-promises" = { allowForKnownSafeCalls = [
+	{ from = "package", package = "node:test", name = [
+		"test",
+		"it",
+		"describe",
+		"suite",
+		"before",
+		"after",
+		"beforeEach",
+		"afterEach",
+	] },
+] }
 
 # In JavaScript, a value with no JSDoc type is `any`, so the rules about `any` would flag
 # nearly every line. tsc's `checkJs` is where JavaScript's types get checked.

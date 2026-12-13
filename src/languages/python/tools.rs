@@ -275,8 +275,10 @@ pub fn format_command(
     argv.extend(["format", "--check", "--cache-dir", RUFF_CACHE].map(str::to_owned));
     if !has_own_ruff_config(build_root) {
         argv.push("--isolated".to_owned());
-        if let Some(length) = lints.config.get("line-length") {
-            argv.extend(["--config".to_owned(), format!("line-length = {length}")]);
+        // The settings the formatter reads: line length, indentation and `format.*`.
+        let formatting = lints.config.iter().filter(|(key, _)| !key.starts_with("lint."));
+        for (key, value) in formatting {
+            argv.extend(["--config".to_owned(), format!("{key} = {value}")]);
         }
     }
     argv.push(".".to_owned());

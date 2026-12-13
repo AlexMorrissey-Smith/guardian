@@ -57,6 +57,8 @@ pub struct Limits {
     /// Functions this short don't count toward assertion density.
     pub function_lines_trivial: u32,
     pub line_columns_max: u32,
+    /// The columns a tab counts as, toward `line_columns_max`, here and in the formatters.
+    pub tab_columns: u32,
     pub assertions_per_function_min: u32,
     /// A proof that something can't happen needs at least this many words.
     pub proof_words_min: u32,

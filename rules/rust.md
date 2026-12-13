@@ -151,7 +151,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ### R11
 
-- rustfmt wraps code at 100 columns but not strings or comments. Split a long string with `concat!` or a `\` continuation.
+- rustfmt indents with tabs and wraps code at 100 columns, a tab counting as 4, but not strings or comments. Split a long string with `concat!` or a `\` continuation.
 
 ### R14
 

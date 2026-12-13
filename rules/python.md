@@ -33,10 +33,10 @@ value = int(text)  # noqa: PLW2901  # R6 exception: the loop variable is refined
 ```python
 stack = [root]
 for _ in range(NODE_COUNT_MAX):
-    if not stack:
-        break
-    node = stack.pop()
-    # ... visit node; push children after asserting len(stack) < DEPTH_MAX ...
+	if not stack:
+		break
+	node = stack.pop()
+	# ... visit node; push children after asserting len(stack) < DEPTH_MAX ...
 ```
 
 ### R2
@@ -49,11 +49,11 @@ for _ in range(NODE_COUNT_MAX):
 cursor = start
 # A list of n nodes takes at most n hops, plus one pass to see the end.
 for _ in range(len(nodes) + 1):
-    if cursor is None:
-        return None
-    if nodes[cursor].value == target:
-        return cursor
-    cursor = nodes[cursor].next
+	if cursor is None:
+		return None
+	if nodes[cursor].value == target:
+		return cursor
+	cursor = nodes[cursor].next
 raise AssertionError("more hops than nodes: the list has a cycle")
 ```
 
@@ -122,18 +122,18 @@ assert EVENT_SIZE == struct.calcsize("<IB")  # The wire format is 4 + 1 bytes.
 
 ```python
 class Operation(enum.Enum):
-    ADD = enum.auto()
-    SUBTRACT = enum.auto()
+	ADD = enum.auto()
+	SUBTRACT = enum.auto()
 
 
 def apply(operation: Operation, a: int, b: int) -> int:
-    match operation:
-        case Operation.ADD:
-            return a + b
-        case Operation.SUBTRACT:
-            return a - b
-        case _:
-            assert_never(operation)
+	match operation:
+		case Operation.ADD:
+			return a + b
+		case Operation.SUBTRACT:
+			return a - b
+		case _:
+			assert_never(operation)
 ```
 
 - Passing a function to `map`, `sorted(key=...)` or a callback parameter is fine: the call is in plain sight.
@@ -159,7 +159,7 @@ Each behavior change gets the tests that apply:
 
 ### R11
 
-- `ruff format` wraps code at 100 columns, but not strings or comments. Split a long string by implicit concatenation inside parentheses.
+- `ruff format` indents with tabs and wraps code at 100 columns, a tab counting as 4, but not strings or comments. Split a long string by implicit concatenation inside parentheses.
 
 ### R14
 
