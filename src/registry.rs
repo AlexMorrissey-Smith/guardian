@@ -76,6 +76,22 @@ pub struct Commands {
     pub unit: String,
 }
 
+/// A compiler linter's settings, such as Clippy's: the lint levels guardian passes, its
+/// configuration file, and the rule each lint checks.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LintSettings {
+    pub warn: Vec<String>,
+    pub deny: Vec<String>,
+    pub allow: Vec<String>,
+    /// Lints whose findings are suggestions: they never fail the check.
+    pub advice: Vec<String>,
+    /// The rule or suggestion each lint checks. A lint missing here counts as R10.
+    pub ids: std::collections::BTreeMap<String, String>,
+    /// The linter's configuration file, unless the project has its own.
+    pub config: toml::Table,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanguageInfo {
@@ -84,6 +100,9 @@ pub struct LanguageInfo {
     /// Function-name prefixes that mark setup code, which may allocate (R3).
     pub setup_prefixes: Vec<String>,
     pub commands: Commands,
+    /// The compiler linter `guardian check` runs, for languages that have one.
+    #[serde(default)]
+    pub lints: Option<LintSettings>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +142,8 @@ pub enum Language {
 }
 
 impl Language {
+    pub const ALL: [Language; 2] = [Language::Zig, Language::Rust];
+
     pub fn from_name(name: &str) -> Option<Language> {
         match name {
             "zig" => Some(Language::Zig),
@@ -150,6 +171,8 @@ pub enum RegistryError {
     SuggestionProtectsNothing(String),
     ProtectsUnknownRule { id: String, protected: String },
     LimitOrder(&'static str),
+    UnknownLintId { lint: String, id: String },
+    AdviceNotSuggestion(String),
 }
 
 impl fmt::Display for RegistryError {
@@ -178,6 +201,18 @@ impl fmt::Display for RegistryError {
                 )
             }
             RegistryError::LimitOrder(what) => write!(formatter, "registry limits: {what}"),
+            RegistryError::UnknownLintId { lint, id } => {
+                write!(
+                    formatter,
+                    "registry: lint {lint} maps to {id}, which isn't an entry"
+                )
+            }
+            RegistryError::AdviceNotSuggestion(lint) => {
+                write!(
+                    formatter,
+                    "registry: advice lint {lint} doesn't map to a suggestion"
+                )
+            }
         }
     }
 }
@@ -188,7 +223,25 @@ pub fn load() -> Result<Registry, RegistryError> {
         toml::from_str(SOURCE).map_err(|error| RegistryError::Parse(error.to_string()))?;
     validate(&registry.entries)?;
     validate_limits(&registry.limits)?;
+    for language in Language::ALL {
+        if let Some(lints) = &registry.language(language).lints {
+            validate_lints(&registry.entries, lints)?;
+        }
+    }
     Ok(registry)
+}
+
+/// Every registry ID, as the `&'static str` findings carry. A test checks it holds them all.
+const IDS: [&str; 48] = [
+    "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
+    "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R25", "S1", "S2", "S3", "S4",
+    "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17", "S18",
+    "S19", "S20", "S21", "S22", "S23",
+];
+
+/// The `&'static str` for a registry ID read at run time, such as from the lint table.
+pub fn interned(id: &str) -> Option<&'static str> {
+    IDS.iter().find(|known| **known == id).copied()
 }
 
 /// `R12` is a rule and `S3` a suggestion. Anything else isn't an ID.
@@ -241,6 +294,25 @@ fn validate(entries: &[Entry]) -> Result<(), RegistryError> {
                     protected,
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Each lint's ID is a registry entry, and each advice lint is a suggestion.
+fn validate_lints(entries: &[Entry], lints: &LintSettings) -> Result<(), RegistryError> {
+    for (lint, id) in &lints.ids {
+        if !entries.iter().any(|entry| entry.id == *id) {
+            return Err(RegistryError::UnknownLintId {
+                lint: lint.clone(),
+                id: id.clone(),
+            });
+        }
+    }
+    for lint in &lints.advice {
+        let id = lints.ids.get(lint).map(String::as_str);
+        if id.and_then(id_kind) != Some(Kind::Suggestion) {
+            return Err(RegistryError::AdviceNotSuggestion(lint.clone()));
         }
     }
     Ok(())
@@ -314,6 +386,20 @@ mod tests {
                 .title
                 .contains(&columns)
         );
+    }
+
+    /// Every ID in the registry can be interned, so no finding falls back to a wrong ID.
+    #[test]
+    fn every_registry_id_is_interned() {
+        let registry = load().expect("the shipped registry is valid");
+        for entry in &registry.entries {
+            assert_eq!(
+                interned(&entry.id),
+                Some(entry.id.as_str()),
+                "{} is missing from IDS",
+                entry.id
+            );
+        }
     }
 
     #[test]

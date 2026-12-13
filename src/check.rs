@@ -49,17 +49,18 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     eprintln!("guardian: checking changes since {base}");
     let build_root = project.build_root(&cwd);
     let mut steps = String::new();
-    let tested = run_tests(
-        crate::languages::language_of_build(&build_root),
-        &build_root,
-        &mut steps,
-    );
+    let language = crate::languages::language_of_build(&build_root);
+    let tested = run_tests(language, &build_root, &mut steps);
+    let compiler_clean = match language {
+        Some(Language::Rust) => rust_lints(registry, &project, &build_root, &mut steps),
+        Some(Language::Zig) | None => true,
+    };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
     let mutated = mutate_changed(registry, &project, &build_root, &base, &mut steps)?;
     let fuzzed = crate::fuzz::run(&project, &build_root, crate::fuzz::RUNS_DEFAULT, &mut steps)?;
 
-    let passed = tested && linted && graphed && mutated && fuzzed;
+    let passed = tested && compiler_clean && linted && graphed && mutated && fuzzed;
     let report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
         fingerprint: fingerprint(&project.root),
@@ -145,7 +146,11 @@ fn run_step(root: &Path, name: &str, argv: &[&str], steps: &mut String) -> bool 
         .output();
     let (ok, detail) = match output {
         Ok(output) if output.status.success() => (true, String::new()),
-        Ok(output) => (false, tail(&String::from_utf8_lossy(&output.stderr))),
+        Ok(output) => {
+            // `cargo fmt --check` writes its diff to stdout; compilers write to stderr.
+            let text = [output.stdout, output.stderr].concat();
+            (false, tail(&String::from_utf8_lossy(&text)))
+        }
         Err(error) => (false, format!("{}: {error}\n", argv[0])),
     };
     append(
@@ -177,6 +182,36 @@ fn lint_changed(
     steps.push_str(&rendered.text);
     eprint!("{}", rendered.text);
     Ok(passed)
+}
+
+/// `cargo fmt --check`, then Clippy with guardian's lint set. Clippy's rule findings fail the
+/// check, wherever they are, as `-D warnings` did; its suggestions are listed.
+fn rust_lints(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    steps: &mut String,
+) -> bool {
+    let formatted = run_step(build_root, "fmt", &["cargo", "fmt", "--check"], steps);
+    eprintln!("guardian: cargo clippy");
+    let files = match crate::languages::rust::clippy::run(registry, project, build_root) {
+        Ok(files) => files,
+        Err(reason) => {
+            append(steps, format_args!("clippy: fail: {reason}\n"));
+            eprintln!("guardian: {reason}");
+            return false;
+        }
+    };
+    let rendered = report::render(registry, &files, Show::Both, None);
+    let clean = rendered.rules == 0;
+    let result = if clean { "pass" } else { "fail" };
+    append(
+        steps,
+        format_args!("clippy: {result} ({} rule violation(s))\n", rendered.rules),
+    );
+    steps.push_str(&rendered.text);
+    eprint!("{}", rendered.text);
+    formatted && clean
 }
 
 /// Recursion across files and stack arrays, from the IR of the test build. Every finding in

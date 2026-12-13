@@ -89,6 +89,8 @@ pub enum Check {
     R7,
     R8,
     R9,
+    /// An `#[expect]` whose reason doesn't name the rule it waives.
+    R10,
     R12,
     /// R5's per-file assertion density: about the file, not a line.
     R5File,
@@ -118,6 +120,7 @@ impl Check {
             Check::R7 => "R7",
             Check::R8 => "R8",
             Check::R9 => "R9",
+            Check::R10 => "R10",
             Check::R12 => "R12",
             Check::S1 => "S1",
             Check::S2 => "S2",
@@ -216,6 +219,7 @@ fn convert(finding: Finding, spans: &[(u32, u32)], line_count: usize) -> crate::
         }
         // Findings about a line: they cover that line only.
         Check::R2
+        | Check::R10
         | Check::R3
         | Check::R5
         | Check::R6
@@ -593,6 +597,30 @@ impl Visitor {
     }
 }
 
+/// True when an `#[expect(lint, reason = "...")]` reason starts `<ID> exception:`.
+fn expect_names_a_rule(attribute: &Attribute) -> bool {
+    let parser = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    let Ok(items) = attribute.parse_args_with(parser) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let syn::Meta::NameValue(pair) = item else {
+            return false;
+        };
+        let Expr::Lit(literal) = &pair.value else {
+            return false;
+        };
+        let syn::Lit::Str(reason) = &literal.lit else {
+            return false;
+        };
+        let text = reason.value();
+        let Some((id, _)) = text.trim_start().split_once(" exception:") else {
+            return false;
+        };
+        pair.path.is_ident("reason") && crate::registry::id_kind(id).is_some()
+    })
+}
+
 fn is_proof(text: Option<String>, words_min: usize) -> bool {
     text.is_some_and(|text| text.split_whitespace().count() >= words_min)
 }
@@ -807,8 +835,13 @@ impl<'ast> Visit<'ast> for Visitor {
         visit::visit_item_enum(self, node);
     }
 
-    /// R8: every Cargo feature doubles the configurations that need testing.
+    /// R8: every Cargo feature doubles the configurations that need testing. R10: an
+    /// `#[expect]` waives a Clippy or rustc lint, so its reason names the rule it waives.
     fn visit_attribute(&mut self, node: &'ast Attribute) {
+        if node.path().is_ident("expect") && !expect_names_a_rule(node) {
+            let message = "`#[expect]` needs `reason = \"<ID> exception: why\"`";
+            self.report(line_of(node.span()), Check::R10, message);
+        }
         let is_cfg = node.path().is_ident("cfg") || node.path().is_ident("cfg_attr");
         if is_cfg && words(&node.meta).iter().any(|word| word == "feature") {
             let line = line_of(node.span());

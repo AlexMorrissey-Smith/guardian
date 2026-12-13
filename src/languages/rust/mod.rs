@@ -2,6 +2,7 @@
 //! `syn`'s tree, ported from rust-guardrails.
 
 mod checks;
+pub mod clippy;
 mod errors;
 mod lexer;
 

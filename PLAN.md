@@ -93,10 +93,12 @@ What rust-guardrails had (now `legacy/rust`):
     - **Speed:** the edit hook takes 5.8 ms on a 2,085-line file. The largest std file (62,676 lines) takes 139 ms.
     - **Fuzzing:** a `rust_lint` fuzz target and a seeded test. Under cargo-fuzz's `--cfg fuzzing`, proc-macro2 tracks no span locations, so every line is 0. guardian now treats that as line 1 instead of panicking. 3 million inputs, no crash.
     - Columns are 1 for Rust findings: the legacy checks report lines only. Columns from spans are a possible follow-up.
-5. **Clippy** in `check`:
-    - The lint set as flags, and the lint-to-ID table in the registry.
-    - Findings in guardian's report format.
-    - The `#[expect]`-reason and `#[allow]` checks.
+5. **Done.** Clippy in `check`.
+    - **The registry holds Clippy's setup** (`[languages.rust.lints]`): the lint levels, the `clippy.toml` settings, and a lint-to-ID table. A lint not in the table counts as R10. The table is validated: every ID is a registry entry, and every advice lint maps to a suggestion. Advice lints never fail the check.
+    - **The project needs no Clippy setup.** guardian passes the levels as flags and its config through `CLIPPY_CONF_DIR`; a project's own `clippy.toml` wins. `check` runs `cargo fmt --check` and then Clippy on every Rust build. Clippy's rule findings fail wherever they are, as `-D warnings` did. `guardian clippy` runs it on demand.
+    - **`#[expect]` reasons:** an `#[expect]` whose reason doesn't start `<ID> exception:` is R10. This is a `syn` check, so the edit hook catches it at once. `#[allow]` is Clippy's `allow_attributes`, also R10.
+    - **Checked:** guardian finds no rule violations on the legacy example, which passes its own `-D warnings`. On a scratch crate, `unwrap` is R7, `as` is R16, `#[allow]` is R10, division is S5 and `println!` is S13.
+    - **Formatting:** `cargo fmt --check` follows the machine's own rustfmt settings when the project has none, as `cargo fmt` does. A failing step's report now keeps stdout, where rustfmt writes its diff.
 6. **Call graph** from rustc's LLVM IR: build the IR, demangle names, and recognize test code by `::tests::` paths and `#[test]` functions.
 7. **Mutation testing and fuzzing.**
     - The Rust mutants.

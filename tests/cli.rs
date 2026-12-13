@@ -355,12 +355,26 @@ fn check_runs_a_rust_project() {
         "src/lib.rs",
         "// TODO: halve too\npub fn double(x: u32) -> u32 {\n    x * 2\n}\n",
     );
+    // Formatted by the machine's own rustfmt settings, which `cargo fmt --check` then uses.
+    let formatted = Command::new("cargo")
+        .arg("fmt")
+        .current_dir(&repo.path)
+        .status();
+    assert!(
+        formatted.is_ok_and(|status| status.success()),
+        "cargo fmt runs"
+    );
     let check = repo.guardian(&["check"]);
     let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
         .expect("check writes a report");
     assert_eq!(check.status.code(), Some(1), "{report}");
     assert!(report.contains("test-dev: pass"), "{report}");
     assert!(report.contains("test-release-safe: pass"), "{report}");
+    assert!(report.contains("fmt: pass"), "{report}");
+    assert!(
+        report.contains("clippy: pass (0 rule violation(s))"),
+        "{report}"
+    );
     assert!(
         report.contains("src/lib.rs:1:4: R20 TODO comment"),
         "{report}"
@@ -375,6 +389,38 @@ fn check_runs_a_rust_project() {
     );
     assert!(
         report.contains("fuzz: skipped: guardian doesn't run fuzzing for rust yet"),
+        "{report}"
+    );
+}
+
+/// Clippy's findings fail `check` with the rule each lint maps to: `unwrap` is R7.
+#[test]
+fn check_fails_on_clippy_rule_findings() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("cargo isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("clippy");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "pub fn parse(text: &str) -> u32 {\n    text.parse().unwrap()\n}\n",
+    );
+    repo.write(".gitignore", "target/\n");
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("clippy: fail (1 rule violation(s))"),
+        "{report}"
+    );
+    assert!(
+        report.contains("src/lib.rs:2:5: R7 used `unwrap()`"),
         "{report}"
     );
 }

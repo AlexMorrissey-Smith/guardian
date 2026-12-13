@@ -394,26 +394,26 @@ Each behavior change gets the tests that apply:
 
 ## 7. Suggestions
 
-| ID  | Protects | Fires on                                                      | Found by                                  |
-| --- | -------- | ------------------------------------------------------------- | ----------------------------------------- |
-| S1  | R4       | A function at 80% of the length limit                         | `lint`                                    |
-| S2  | R5       | A function over 5 lines with no assertions                    | `lint`                                    |
-| S3  | R13      | A negated condition, `!(...)`                                 | `lint`                                    |
-| S4  | R13      | An `if` / `else if` chain of three or more branches           | `lint`                                    |
-| S5  | R14      | A plain `/` on integers                                       | Clippy                                    |
-| S6  | R15      | Options left unnamed at the call site                         | `lint`: `..Default::default()`            |
-| S7  | R15      | Two adjacent parameters of the same number or `bool` type     | `lint`                                    |
-| S8  | R16      | A platform-sized integer in a struct field                    | `lint`: `usize`                           |
-| S9  | R17      | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`) | `lint`                                    |
-| S10 | R17      | A `max_` or `min_` prefix                                     | `lint`                                    |
-| S12 | R7       | Error propagation written the long way                        | Clippy: `question_mark`                   |
-| S13 | R20      | Printing outside a test                                       | Clippy: `println!`, `eprintln!`           |
-| S14 | R3       | A stack array of 1 KiB or more                                | Clippy: `large_stack_arrays`; `callgraph` |
-| S15 | R5, R10  | A code change that no test or assertion notices               | `mutate`                                  |
-| S16 | R7       | A catch-all over errors or enum values                        | `lint`: `Err(_) =>`                       |
-| S17 | R7       | A declared error nothing produces                             | `lint`: `*Error` variant                  |
-| S18 | R7, R24  | A failure path that leaves state half-changed                 | `lint`: a `?` after a change to `self`    |
-| S23 | R7       | Indexing or slicing that can panic                            | Clippy                                    |
+| ID  | Protects | Fires on                                                      | Found by                               |
+| --- | -------- | ------------------------------------------------------------- | -------------------------------------- |
+| S1  | R4       | A function at 80% of the length limit                         | `lint`                                 |
+| S2  | R5       | A function over 5 lines with no assertions                    | `lint`                                 |
+| S3  | R13      | A negated condition, `!(...)`                                 | `lint`                                 |
+| S4  | R13      | An `if` / `else if` chain of three or more branches           | `lint`                                 |
+| S5  | R14      | A plain `/` on integers                                       | Clippy                                 |
+| S6  | R15      | Options left unnamed at the call site                         | `lint`: `..Default::default()`         |
+| S7  | R15      | Two adjacent parameters of the same number or `bool` type     | `lint`                                 |
+| S8  | R16      | A platform-sized integer in a struct field                    | `lint`: `usize`                        |
+| S9  | R17      | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`) | `lint`                                 |
+| S10 | R17      | A `max_` or `min_` prefix                                     | `lint`                                 |
+| S12 | R7       | Error propagation written the long way                        | Clippy: `question_mark`                |
+| S13 | R20      | Printing outside a test                                       | Clippy: `println!`, `eprintln!`        |
+| S14 | R3       | A stack array of 1 KiB or more                                | `callgraph`                            |
+| S15 | R5, R10  | A code change that no test or assertion notices               | `mutate`                               |
+| S16 | R7       | A catch-all over errors or enum values                        | `lint`: `Err(_) =>`                    |
+| S17 | R7       | A declared error nothing produces                             | `lint`: `*Error` variant               |
+| S18 | R7, R24  | A failure path that leaves state half-changed                 | `lint`: a `?` after a change to `self` |
+| S23 | R7       | Indexing or slicing that can panic                            | Clippy                                 |
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
 - A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".

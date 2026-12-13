@@ -1,7 +1,7 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
 
-mod rust;
+pub mod rust;
 mod zig;
 
 use crate::finding::{Exceptions, Finding};

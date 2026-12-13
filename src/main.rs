@@ -33,6 +33,8 @@ usage: guardian <command> [options]
            only functions changed since <ref>, in files changed since it.
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
+  clippy   Clippy with guardian's lint set, on a Cargo project. Its rule findings fail;
+           a lint guardian doesn't map to a rule counts as R10.
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
   agents <language> [--verify <path>]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.
@@ -60,6 +62,9 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "mutate" => mutate::command(&registry, rest),
         Some((command, rest)) if command == "fuzz" => fuzz::command(rest),
         Some((command, _)) if command == "hook" => hook::command(&registry),
+        Some((command, _)) if command == "clippy" => {
+            guardian::languages::rust::clippy::command(&registry)
+        }
         Some((command, rest)) if command == "hooks" => hook::hooks_command(rest),
         Some((command, rest)) if command == "init" => init::command(&registry, rest),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),

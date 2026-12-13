@@ -33,6 +33,60 @@ advice = "guardian lint --advice"
 baseline = "guardian baseline"
 unit = "cargo test"
 
+# Clippy, as `guardian check` runs it. The levels are passed as flags, groups first, so the
+# project needs no `[lints]` table; a project's own `clippy.toml` replaces `config`.
+[languages.rust.lints]
+warn = [
+	"clippy::all",
+	"clippy::pedantic",
+	"clippy::allow_attributes",
+	"clippy::allow_attributes_without_reason",
+	"clippy::unwrap_used",
+	"clippy::let_underscore_must_use",
+	"clippy::unused_result_ok",
+	"clippy::let_underscore_untyped",
+	"clippy::map_err_ignore",
+	"clippy::large_stack_arrays",
+	"clippy::shadow_unrelated",
+	"clippy::wildcard_enum_match_arm",
+	"clippy::borrowed_box",
+	"clippy::redundant_allocation",
+	"clippy::as_underscore",
+	"clippy::as_conversions",
+	"clippy::todo",
+	"clippy::unimplemented",
+	"clippy::dbg_macro",
+	"missing_debug_implementations",
+	"rust_2018_idioms",
+]
+deny = ["unsafe_code", "unused_must_use", "unfulfilled_lint_expectations"]
+# Pedantic lints that fight the rules or each other.
+allow = [
+	"clippy::missing_panics_doc",
+	"clippy::missing_errors_doc",
+	"clippy::must_use_candidate",
+	"clippy::module_name_repetitions",
+	"clippy::too_many_lines",
+]
+# Lints that are suggestions, not rules: they never fail the check.
+advice = [
+	"clippy::integer_division",
+	"clippy::print_stdout",
+	"clippy::print_stderr",
+	"clippy::indexing_slicing",
+]
+# A lint missing from `ids` counts as R10: every check is clean.
+ids = { "unsafe_code" = "R9", "unused_must_use" = "R7", "clippy::unwrap_used" = "R7", "clippy::let_underscore_must_use" = "R7", "clippy::unused_result_ok" = "R7", "clippy::let_underscore_untyped" = "R7", "clippy::map_err_ignore" = "R7", "clippy::wildcard_enum_match_arm" = "R7", "clippy::large_stack_arrays" = "R3", "clippy::shadow_unrelated" = "R6", "clippy::borrowed_box" = "R9", "clippy::redundant_allocation" = "R9", "clippy::as_underscore" = "R16", "clippy::as_conversions" = "R16", "clippy::cast_possible_truncation" = "R16", "clippy::cast_sign_loss" = "R16", "clippy::cast_possible_wrap" = "R16", "clippy::cast_lossless" = "R16", "clippy::cast_precision_loss" = "R16", "clippy::todo" = "R20", "clippy::unimplemented" = "R20", "clippy::dbg_macro" = "R20", "clippy::fn_params_excessive_bools" = "R15", "clippy::large_types_passed_by_value" = "R19", "clippy::large_enum_variant" = "R19", "clippy::question_mark" = "S12", "clippy::integer_division" = "S5", "clippy::print_stdout" = "S13", "clippy::print_stderr" = "S13", "clippy::indexing_slicing" = "S23" }
+
+# Written to a clippy.toml for the run, unless the project has its own.
+[languages.rust.lints.config]
+array-size-threshold = 4096
+max-fn-params-bools = 2
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = false
+
 # Power of Ten.
 
 [[entries]]
@@ -397,7 +451,7 @@ title = "A stack array of 1 KiB or more"
 hint = "Move it into the struct that owns it."
 protects = ["R3"]
 zig = "`callgraph`"
-rust = "Clippy: `large_stack_arrays`; `callgraph`"
+rust = "`callgraph`"
 c = "`callgraph`"
 
 [[entries]]
