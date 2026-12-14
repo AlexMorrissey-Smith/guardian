@@ -55,18 +55,15 @@ impl Project {
     /// the nearest `Cargo.toml` above it with a `[workspace]` table; for npm, Yarn and Bun, the
     /// nearest `package.json` with a `workspaces` field; for pnpm, `pnpm-workspace.yaml`. A
     /// Swift package is its own build: one it depends on by path builds as part of it, but is
-    /// checked from its own `Package.swift`.
+    /// checked from its own `Package.swift`. A folder with an Xcode project and no
+    /// `Package.swift` is a build root too.
     pub fn build_root(&self, start: &Path) -> std::path::PathBuf {
         let inside: Vec<&Path> = start
             .ancestors()
             .take(ANCESTORS_MAX)
             .take_while(|dir| dir.starts_with(&self.root))
             .collect();
-        let Some(&found) = inside.iter().find(|dir| {
-            languages::BUILD_FILES
-                .iter()
-                .any(|file| dir.join(file).is_file())
-        }) else {
+        let Some(&found) = inside.iter().find(|dir| languages::is_build_root(dir)) else {
             return self.root.clone();
         };
         let is_workspace: fn(&Path) -> bool = match languages::language_of_build(found) {

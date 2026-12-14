@@ -349,7 +349,7 @@ fn swift_steps(
     steps: &mut String,
 ) -> (bool, bool) {
     use crate::languages::swift::tools;
-    eprintln!("guardian: swift build (strict)");
+    eprintln!("guardian: strict build");
     let built = tool_findings(
         registry,
         steps,
@@ -366,12 +366,28 @@ fn swift_steps(
         ),
         Err(reason) => failed_step(steps, "format", &reason),
     };
-    let tested = if let Some([debug, release]) = tools::test_commands(build_root) {
-        let passed = run_step(build_root, "test-debug", &debug, steps);
-        passed & run_step(build_root, "test-release", &release, steps)
-    } else {
-        steps.push_str("test: skipped: Package.swift has no test target\n");
-        true
+    let tested = match tools::test_commands(build_root) {
+        Ok([debug, release]) => {
+            let passed = run_checked(
+                build_root,
+                "test-debug",
+                &debug,
+                |status| status == Some(0),
+                steps,
+            );
+            passed
+                & run_checked(
+                    build_root,
+                    "test-release",
+                    &release,
+                    |status| status == Some(0),
+                    steps,
+                )
+        }
+        Err(reason) => {
+            append(steps, format_args!("test: skipped: {reason}\n"));
+            true
+        }
     };
     (tested, built && formatted)
 }
@@ -478,7 +494,17 @@ fn mutate_changed(
         return Ok(true);
     }
     if crate::languages::test_commands(language, build_root).is_empty() {
-        let reason = "no src/root.zig or src/main.zig, so there are no tests to run";
+        let reason = match language {
+            Language::Swift => crate::languages::swift::tools::test_commands(build_root)
+                .err()
+                .unwrap_or_else(|| "there are no tests to run".to_owned()),
+            Language::Zig => {
+                "no src/root.zig or src/main.zig, so there are no tests to run".to_owned()
+            }
+            Language::Rust | Language::Python | Language::TypeScript => {
+                "there are no tests to run".to_owned()
+            }
+        };
         append(steps, format_args!("mutate: skipped: {reason}\n"));
         eprintln!("guardian: mutate skipped: {reason}");
         return Ok(true);

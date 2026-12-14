@@ -65,6 +65,9 @@ pub fn build(
 ) -> Result<Vec<FileFindings>, String> {
     let settings = type_settings(registry)?;
     let scratch = build_directory(project, build_root);
+    if !build_root.join("Package.swift").is_file() {
+        return build_xcode(project, build_root, &scratch, settings);
+    }
     let mut built = run_build(&scratch, build_root, settings)?;
     // A project moved since its last check: Clang's module cache records the old path, and
     // every compile fails. The cache is guardian's own, so it goes and the build runs again.
@@ -91,8 +94,49 @@ pub fn build(
             strip_color(&tail.join("\n"))
         ));
     }
-    let mut found = printed;
-    for (file, finding) in serialized(&scratch, build_root, settings) {
+    let found = with_serialized(
+        printed,
+        serialized(&dia_files(&scratch), build_root, settings),
+    );
+    Ok(own_files(project, build_root, found))
+}
+
+/// The strict build of an Xcode project, through `xcodebuild`.
+fn build_xcode(
+    project: &Project,
+    build_root: &Path,
+    scratch: &Path,
+    settings: &TypeSettings,
+) -> Result<Vec<FileFindings>, String> {
+    let xcode = super::xcode::Xcode::find(build_root)?;
+    let argv = xcode.build_command(scratch, &super::xcode::swiftc_flags(&settings.flags));
+    let output = Command::new(&argv[0])
+        .args(&argv[1..])
+        .current_dir(build_root)
+        .output()
+        .map_err(|error| format!("xcodebuild: {error}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = parse_build(&text, settings);
+    if printed.is_empty() && !output.status.success() {
+        let failed: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("error:"))
+            .take(20)
+            .collect();
+        return Err(format!("xcodebuild failed:\n{}", failed.join("\n")));
+    }
+    let dia = super::xcode::dia_files(scratch);
+    let found = with_serialized(printed, serialized(&dia, build_root, settings));
+    Ok(own_files(project, build_root, found))
+}
+
+/// The printed diagnostics, and those only the `.dia` files hold, once each.
+fn with_serialized(mut found: Vec<Located>, kept: Vec<Located>) -> Vec<Located> {
+    for (file, finding) in kept {
         let seen = found.iter().any(|(path, earlier)| {
             *path == file
                 && earlier.line == finding.line
@@ -103,9 +147,29 @@ pub fn build(
             found.push((file, finding));
         }
     }
-    Ok(swift_files(crate::report::group(
-        project, build_root, found,
-    )))
+    found
+}
+
+/// The findings in this build's own Swift files, by their real paths: not in a package
+/// inside it, which is checked from its own `Package.swift`, nor in dependencies checked out
+/// under `.build` or the build's directory. The compiler may print a path through a link
+/// (`/tmp` for `/private/tmp`), so each is resolved first.
+fn own_files(project: &Project, build_root: &Path, found: Vec<Located>) -> Vec<FileFindings> {
+    let root = build_root
+        .canonicalize()
+        .unwrap_or_else(|_| build_root.to_path_buf());
+    let owned: Vec<Located> = found
+        .into_iter()
+        .filter_map(|(file, finding)| {
+            let path = build_root.join(&file);
+            let real = path.canonicalize().unwrap_or(path);
+            let belongs = real
+                .parent()
+                .is_some_and(|parent| project.build_root(parent) == root);
+            belongs.then(|| (real.display().to_string(), finding))
+        })
+        .collect();
+    swift_files(crate::report::group(project, build_root, owned))
 }
 
 /// What Clang says when its module cache was built at another path.
@@ -139,16 +203,16 @@ fn run_build(
 /// still holds what it found. One older than its source is stale, and left out, and so is one
 /// about a file outside the project: a build directory copied with the project names the
 /// original's files.
-fn serialized(scratch: &Path, build_root: &Path, settings: &TypeSettings) -> Vec<Located> {
+fn serialized(dia: &[PathBuf], build_root: &Path, settings: &TypeSettings) -> Vec<Located> {
     let root = build_root
         .canonicalize()
         .unwrap_or_else(|_| build_root.to_path_buf());
     let mut found = Vec::new();
-    for path in dia_files(scratch) {
-        let Ok(bytes) = std::fs::read(&path) else {
+    for path in dia {
+        let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        let written = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
+        let written = std::fs::metadata(path).and_then(|metadata| metadata.modified());
         for diagnostic in super::dia::read(&bytes) {
             let changed =
                 std::fs::metadata(&diagnostic.file).and_then(|metadata| metadata.modified());
@@ -330,16 +394,21 @@ pub fn parse_format(output: &str, lints: &LintSettings) -> Vec<Located> {
         .collect()
 }
 
-/// The test runs: the debug build, and the release build that ships. None when the package
-/// has no test target, as `swift test` then fails with nothing to run.
-pub fn test_commands(build_root: &Path) -> Option<[Vec<&'static str>; 2]> {
-    let manifest = std::fs::read_to_string(build_root.join("Package.swift")).ok()?;
-    manifest.contains(".testTarget(").then(|| {
-        [
-            vec!["swift", "test"],
-            vec!["swift", "test", "-c", "release"],
-        ]
-    })
+/// The test runs: the debug build, and the release build that ships. An error says why
+/// there are none: a package with no test target, as `swift test` then fails with nothing
+/// to run, or an Xcode project with none or nowhere to run them.
+pub fn test_commands(build_root: &Path) -> Result<[Vec<String>; 2], String> {
+    let Ok(manifest) = std::fs::read_to_string(build_root.join("Package.swift")) else {
+        return super::xcode::Xcode::find(build_root)?.test_commands();
+    };
+    if !manifest.contains(".testTarget(") {
+        return Err("Package.swift has no test target".to_owned());
+    }
+    let owned = |parts: &[&str]| parts.iter().map(|&part| part.to_owned()).collect();
+    Ok([
+        owned(&["swift", "test"]),
+        owned(&["swift", "test", "-c", "release"]),
+    ])
 }
 
 /// The fuzz run for a package whose sources are `sources`: its tests named `fuzz…` (Swift
@@ -349,7 +418,9 @@ pub fn fuzz_commands(build_root: &Path, sources: &[String]) -> Vec<crate::langua
     let has_fuzz_test = sources
         .iter()
         .any(|text| text.contains("func fuzz") || text.contains("func testFuzz"));
-    if !has_fuzz_test || test_commands(build_root).is_none() {
+    // `xcodebuild` runs tests by exact name only, so fuzzing needs a package.
+    let is_package = build_root.join("Package.swift").is_file();
+    if !has_fuzz_test || !is_package || test_commands(build_root).is_err() {
         return Vec::new();
     }
     // A test's full name is `Module.Suite/name()` or `Module.name()`.
@@ -471,11 +542,11 @@ mod tests {
             "Package.swift",
             "let package = Package(name: \"A\", targets: [])",
         );
-        assert!(test_commands(dir.path()).is_none());
+        assert!(test_commands(dir.path()).is_err());
         dir.write(
             "Package.swift",
             "let package = Package(name: \"A\", targets: [.testTarget(name: \"ATests\")])",
         );
-        assert!(test_commands(dir.path()).is_some());
+        assert!(test_commands(dir.path()).is_ok());
     }
 }

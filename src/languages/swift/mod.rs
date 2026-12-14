@@ -12,6 +12,7 @@ mod mutants;
 pub use mutants::mutants;
 mod syntax;
 pub mod tools;
+pub mod xcode;
 
 use crate::finding::Finding;
 use crate::languages::Comment;

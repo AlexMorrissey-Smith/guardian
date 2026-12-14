@@ -90,6 +90,12 @@ pub const BUILD_FILES: [&str; 7] = [
     "Package.swift",
 ];
 
+/// Whether `dir` is the root of a build: it has a build file, or an Xcode project.
+pub fn is_build_root(dir: &std::path::Path) -> bool {
+    BUILD_FILES.iter().any(|file| dir.join(file).is_file())
+        || swift::xcode::container(dir).is_some()
+}
+
 /// The language a build root builds, from its build file.
 pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
     if root.join("build.zig").is_file() {
@@ -101,7 +107,7 @@ pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
         .any(|file| root.join(file).is_file())
     {
         Some(Language::Python)
-    } else if root.join("Package.swift").is_file() {
+    } else if root.join("Package.swift").is_file() || swift::xcode::container(root).is_some() {
         Some(Language::Swift)
     } else if root.join("package.json").is_file() {
         Some(Language::TypeScript)
@@ -141,7 +147,8 @@ pub enum Step {
 pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
     let language = language_of_build(build_root).ok_or_else(|| {
         format!(
-            "no build file (build.zig, Cargo.toml, pyproject.toml, package.json, Package.swift) \
+            "no build file (build.zig, Cargo.toml, pyproject.toml, package.json, Package.swift, \
+             .xcodeproj) \
              in {}",
             build_root.display()
         )
@@ -287,8 +294,10 @@ pub fn is_failure_line(line: &str) -> bool {
     let node = line.starts_with("not ok ") || line.starts_with("✖ ");
     let zig =
         line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"));
+    // `xcodebuild` marks Swift Testing's failures with an SF Symbols glyph, not `✘`.
     let swift = (line.starts_with("Test Case '") && line.contains("' failed"))
-        || line.starts_with("✘ Test ");
+        || line.starts_with("✘ Test ")
+        || line.starts_with("\u{100884} Test ");
     rust || python || node || zig || swift
 }
 
@@ -327,7 +336,7 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
         }
         // The debug build's tests: mutation testing builds each mutant once, in debug.
         Language::Swift => swift::tools::test_commands(build_root)
-            .map(|[debug, _]| debug.iter().map(|&part| part.to_owned()).collect())
+            .map(|[debug, _]| debug)
             .into_iter()
             .collect(),
     }
@@ -443,9 +452,23 @@ pub fn build_sources(
     } else {
         format!("{relative}/")
     };
+    // A build inside this one (a package in an app's folder) owns its own files.
+    let mut owner: std::collections::HashMap<std::path::PathBuf, bool> =
+        std::collections::HashMap::new();
+    let mut is_own = |path: &str| -> bool {
+        let parent = project
+            .root
+            .join(path)
+            .parent()
+            .map_or_else(std::path::PathBuf::new, std::path::Path::to_path_buf);
+        *owner
+            .entry(parent)
+            .or_insert_with_key(|parent| project.build_root(parent) == build_root)
+    };
     Ok(found
         .into_iter()
         .filter(|path| crate::languages::detect(path) == Some(language))
+        .filter(|path| is_own(path))
         .filter_map(|path| path.strip_prefix(&prefix).map(str::to_owned))
         .collect())
 }
@@ -1147,6 +1170,7 @@ mod tests {
             "error: 'root.test.even' failed: expected true",
             "Test Case '-[DemoTests testDouble]' failed (0.002 seconds).",
             "✘ Test doubles() recorded an issue",
+            "\u{100884} Test clampsBelow() recorded an issue at LibTests.swift:5:2",
         ];
         for line in failures {
             assert!(is_failure_line(line), "{line}");

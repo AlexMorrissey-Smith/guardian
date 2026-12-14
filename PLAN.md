@@ -102,7 +102,7 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
 - **Exceptions:** `// <ID> exception: <reason>` comments, and `// swift-format-ignore: <Rule> -- <ID> exception: <reason>` for swift-format. A bare `swift-format-ignore` is R10.
 - **Compiler checks** run in `check`: `swift build` with `-swift-version 6 -strict-memory-safety -warnings-as-errors` on the command line, over the project's own settings. Diagnostics map onto IDs through a registry table, as Clippy's do: concurrency to R25, unsafe to R9 and R21, unused results to R7.
 - **Formatting and lint: `swift format`,** from the toolchain, so nothing is installed. guardian writes its config to `.guardian/` (tabs, 100 columns, its rule set from the registry) unless the project has a `.swift-format`, and passes the files by name.
-- **Build roots:** the nearest `Package.swift`. Xcode projects (`.xcodeproj` with no package) are a later phase; Euca and Review keep their logic in a `…Kit` package, which is a Swift package.
+- **Build roots:** the nearest `Package.swift`, or a folder with an Xcode project and no package (phase 7); Euca and Review keep their logic in a `…Kit` package, which is a Swift package.
 - **Tests:** `swift test` (Swift Testing and XCTest), in debug and with `-c release`.
 - **Call graph from the source,** as for Python and TypeScript: across files in a module, through types, extensions, `self.`, initialisers and protocol requirements with one conformance. A closure's calls belong to the function it is written in. The LLVM IR route Zig and Rust use stays an option if source resolution falls short.
 - **Mutation testing:** the same mutants as the other languages, core files only. Worker copies clone `.build` copy-on-write, as Rust's `target` is, so each mutant is an incremental build. Compare with Muter, if its download is agreed then.
@@ -141,7 +141,12 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
 6. **Integration:** `guardian init swift` and fish `init --swift`. The template is a package with a core library target, a SwiftUI app target that depends on it, a heap test on the core, `.swift-format`, and the shared files. **Done.**
     - The package is named from the directory (`my-app` is `MyApp`), with `MyAppKit` as the core, `MyApp` as the app and `MyAppKitTests`. The heap test reads `mstats()`, which needs no unsafe code. `.swift-format` is the registry's style with guardian's rules on, so `swift format` and editors agree with `check`.
     - A new package passes its own `check` (strict build, format, tests in debug and release, call graph) in about 9 s cold, and a CLI test keeps it so. The pre-commit hook runs `swift format lint --strict` on the staged files and `guardian lint --changed`.
-7. **Xcode projects:** build roots and `check` through `xcodebuild` for apps with no package.
+7. **Xcode projects:** build roots and `check` through `xcodebuild` for apps with no package. **Done, with gaps parked.**
+    - A folder with a `.xcodeproj` or `.xcworkspace` and no `Package.swift` is a build root. A package inside it still builds alone, and each build's steps take only its own files.
+    - The strict build runs through `xcodebuild` with the registry's flags in `OTHER_SWIFT_FLAGS`, into `.guardian/swift/xcode`, and reads the printed output and the `.dia` files. The Mac is preferred when the app supports it.
+    - Tests run through a shared scheme with a test action, in Debug and in Release with testability on, and mutation testing uses them.
+    - On a copy of Euca's app the warm check takes 5.2 s. A hand-written macOS project with a test target passes, catches a planted bug, and gives real mutation survivors.
+    - The gaps (iOS tests unverified, multi-platform apps checked for the Mac only, strict flags reaching local packages, no fuzzing, cold mutation workers, automatic schemes, `.xcconfig` settings, no overrides) are in [docs/xcode-gaps.md](docs/xcode-gaps.md).
 
 ## Now: `guardian report`
 
@@ -186,7 +191,7 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
 
 ## Next
 
-- **Swift phase 7** (Xcode projects), above.
+- **Xcode gaps**, parked in [docs/xcode-gaps.md](docs/xcode-gaps.md).
 - **C:** per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's are, and the IR call graph from clang. `/Volumes/Code/c-guardrails` is retired at the end.
 
 ## Known gaps and possible follow-ups
