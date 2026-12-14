@@ -7,6 +7,9 @@
 
 pub mod calls;
 mod checks;
+mod dia;
+mod mutants;
+pub use mutants::mutants;
 mod syntax;
 pub mod tools;
 

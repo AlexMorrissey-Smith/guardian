@@ -165,16 +165,14 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
 pub fn capabilities(language: Language) -> Capabilities {
     match language {
         // Every language guardian has so far runs every step; C may start with fewer.
-        Language::Zig | Language::Rust | Language::Python | Language::TypeScript => Capabilities {
+        Language::Zig
+        | Language::Rust
+        | Language::Python
+        | Language::TypeScript
+        | Language::Swift => Capabilities {
             call_graph: true,
             mutation: true,
             fuzzing: true,
-        },
-        // Swift's mutation testing and fuzzing are its phase 5.
-        Language::Swift => Capabilities {
-            call_graph: true,
-            mutation: false,
-            fuzzing: false,
         },
     }
 }
@@ -200,19 +198,22 @@ pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate:
         Language::Rust => rust::mutants(path, text),
         Language::Python => python::mutants(path, text),
         Language::TypeScript => typescript::mutants(path, text),
-        Language::Swift => Vec::new(),
+        Language::Swift => swift::mutants(path, text),
     }
 }
 
 /// Asserts that `mutant` points at the text it replaces: the token itself, or for a
-/// replaced body (labelled `fn <name> { … }` or `def <name>: …`), a braced block or a
-/// Python block. For fuzzing; `context` goes
+/// replaced body (labelled `fn <name> { … }`, `func <name> { … }` or `def <name>: …`), a
+/// braced block or a Python block. For fuzzing; `context` goes
 /// in the failure message, to replay it.
 pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
     assert!(mutant.start < mutant.end, "{context}: {mutant:?}");
     assert!(mutant.line >= 1, "{context}: {mutant:?}");
     let replaced = text.get(mutant.start..mutant.end);
-    if mutant.original.starts_with("fn ") || mutant.original.starts_with("function ") {
+    let is_braced_body = ["fn ", "function ", "func "]
+        .iter()
+        .any(|keyword| mutant.original.starts_with(keyword));
+    if is_braced_body {
         assert!(
             replaced.is_some_and(|body| body.starts_with('{') && body.ends_with('}')),
             "{context}: {mutant:?}"
@@ -324,7 +325,11 @@ pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Ve
             let environment = typescript::tools::Environment::find(&project, build_root);
             environment.test_command(build_root).into_iter().collect()
         }
-        Language::Swift => Vec::new(),
+        // The debug build's tests: mutation testing builds each mutant once, in debug.
+        Language::Swift => swift::tools::test_commands(build_root)
+            .map(|[debug, _]| debug.iter().map(|&part| part.to_owned()).collect())
+            .into_iter()
+            .collect(),
     }
 }
 
@@ -368,8 +373,17 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
                 || output.contains("ERR_INVALID_TYPESCRIPT_SYNTAX")
                 || output.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")
         }
-        // Swift's mutation testing is its phase 5.
-        Language::Swift => false,
+        // Swift Build says `SwiftCompile … failed` and `Build failed`; the native build
+        // system says `compile command failed` or `emit-module command failed`. A failing test
+        // says none of these.
+        Language::Swift => [
+            "error: Build failed",
+            "error: SwiftCompile ",
+            "error: compile command failed",
+            "error: emit-module command failed",
+        ]
+        .iter()
+        .any(|marker| output.contains(marker)),
     }
 }
 
@@ -401,7 +415,7 @@ pub fn fuzz_commands(
         Language::Rust => rust::fuzz_commands(root, files, runs),
         Language::Python => python::tools::fuzz_commands(root, sources),
         Language::TypeScript => typescript::tools::fuzz_commands(root, sources),
-        Language::Swift => Vec::new(),
+        Language::Swift => swift::tools::fuzz_commands(root, sources),
     }
 }
 

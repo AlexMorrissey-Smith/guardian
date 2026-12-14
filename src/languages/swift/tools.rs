@@ -64,10 +64,63 @@ pub fn build(
     build_root: &Path,
 ) -> Result<Vec<FileFindings>, String> {
     let settings = type_settings(registry)?;
+    let scratch = build_directory(project, build_root);
+    let mut built = run_build(&scratch, build_root, settings)?;
+    // A project moved since its last check: Clang's module cache records the old path, and
+    // every compile fails. The cache is guardian's own, so it goes and the build runs again.
+    if built.1.contains(MOVED_CACHE) {
+        for triple in std::fs::read_dir(&scratch).into_iter().flatten().flatten() {
+            for configuration in ["debug", "release"] {
+                let cache = triple.path().join(configuration).join("ModuleCache");
+                // A cache that is already gone needs nothing more; one that stays fails the
+                // build again, which reports it.
+                if let Err(error) = std::fs::remove_dir_all(&cache) {
+                    debug_assert!(error.kind() != std::io::ErrorKind::InvalidInput, "{error}");
+                }
+            }
+        }
+        built = run_build(&scratch, build_root, settings)?;
+    }
+    let (succeeded, text) = built;
+    let printed = parse_build(&text, settings);
+    if printed.is_empty() && !succeeded {
+        let shown: Vec<&str> = text.lines().rev().take(20).collect();
+        let tail: Vec<&str> = shown.into_iter().rev().collect();
+        return Err(format!(
+            "swift build failed:\n{}",
+            strip_color(&tail.join("\n"))
+        ));
+    }
+    let mut found = printed;
+    for (file, finding) in serialized(&scratch, build_root, settings) {
+        let seen = found.iter().any(|(path, earlier)| {
+            *path == file
+                && earlier.line == finding.line
+                && earlier.column == finding.column
+                && earlier.message == finding.message
+        });
+        if !seen {
+            found.push((file, finding));
+        }
+    }
+    Ok(swift_files(crate::report::group(
+        project, build_root, found,
+    )))
+}
+
+/// What Clang says when its module cache was built at another path.
+const MOVED_CACHE: &str = "was compiled with module cache path";
+
+/// Runs the strict build: whether it succeeded, and its output.
+fn run_build(
+    scratch: &Path,
+    build_root: &Path,
+    settings: &TypeSettings,
+) -> Result<(bool, String), String> {
     let output = Command::new("swift")
         .arg("build")
         .arg("--scratch-path")
-        .arg(build_directory(project, build_root))
+        .arg(scratch)
         .args(OUTPUT_FLAGS)
         .args(&settings.flags)
         .current_dir(build_root)
@@ -78,18 +131,81 @@ pub fn build(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let found = parse_build(&text, settings);
-    if found.is_empty() && !output.status.success() {
-        let shown: Vec<&str> = text.lines().rev().take(20).collect();
-        let tail: Vec<&str> = shown.into_iter().rev().collect();
-        return Err(format!(
-            "swift build failed:\n{}",
-            strip_color(&tail.join("\n"))
-        ));
+    Ok((output.status.success(), text))
+}
+
+/// The diagnostics in every `.dia` file the build keeps, in the form the build prints them:
+/// a file the build didn't compile again (it was cached) printed nothing, but its `.dia`
+/// still holds what it found. One older than its source is stale, and left out, and so is one
+/// about a file outside the project: a build directory copied with the project names the
+/// original's files.
+fn serialized(scratch: &Path, build_root: &Path, settings: &TypeSettings) -> Vec<Located> {
+    let root = build_root
+        .canonicalize()
+        .unwrap_or_else(|_| build_root.to_path_buf());
+    let mut found = Vec::new();
+    for path in dia_files(scratch) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let written = std::fs::metadata(&path).and_then(|metadata| metadata.modified());
+        for diagnostic in super::dia::read(&bytes) {
+            let changed =
+                std::fs::metadata(&diagnostic.file).and_then(|metadata| metadata.modified());
+            let is_stale = match (&written, changed) {
+                (Ok(written), Ok(changed)) => changed > *written,
+                // A source that is gone has nothing to report.
+                (_, Err(_)) => true,
+                (Err(_), Ok(_)) => false,
+            };
+            let is_inside = Path::new(&diagnostic.file)
+                .canonicalize()
+                .is_ok_and(|file| file.starts_with(&root));
+            if is_stale || !is_inside {
+                continue;
+            }
+            let id = diagnostic
+                .group
+                .as_ref()
+                .and_then(|group| settings.ids.get(group))
+                .map_or(settings.default.as_str(), String::as_str);
+            let id = crate::registry::interned(id).unwrap_or("R10");
+            let message = match &diagnostic.group {
+                Some(group) => format!("{} [#{group}]", diagnostic.message),
+                None => diagnostic.message.clone(),
+            };
+            let finding = Finding::at(id, diagnostic.line, diagnostic.column, message);
+            found.push((diagnostic.file, finding));
+        }
     }
-    Ok(swift_files(crate::report::group(
-        project, build_root, found,
-    )))
+    found
+}
+
+/// The `.dia` files under the build directory: `<triple>/<configuration>/<Module>.build/`.
+fn dia_files(scratch: &Path) -> Vec<PathBuf> {
+    let children = |directory: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(directory).map_or_else(
+            |_| Vec::new(),
+            |entries| entries.flatten().map(|entry| entry.path()).collect(),
+        )
+    };
+    let mut files = Vec::new();
+    for triple in children(scratch) {
+        for module in children(&triple.join("debug")) {
+            let is_module = module
+                .extension()
+                .is_some_and(|extension| extension == "build");
+            if !is_module {
+                continue;
+            }
+            files.extend(
+                children(&module)
+                    .into_iter()
+                    .filter(|file| file.extension().is_some_and(|extension| extension == "dia")),
+            );
+        }
+    }
+    files
 }
 
 /// Reads the compiler's `path:line:column: error: message [#Group]` lines, once each: the
@@ -225,6 +341,26 @@ pub fn test_commands(build_root: &Path) -> Option<[Vec<&'static str>; 2]> {
         ]
     })
 }
+
+/// The fuzz run for a package whose sources are `sources`: its tests named `fuzz…` (Swift
+/// Testing) or `testFuzz…` (`XCTest`), through `swift test --filter`. `fuzz::run` passes
+/// `FUZZ_RUNS`. None when there are no such tests, or no test target to hold them.
+pub fn fuzz_commands(build_root: &Path, sources: &[String]) -> Vec<crate::languages::FuzzCommand> {
+    let has_fuzz_test = sources
+        .iter()
+        .any(|text| text.contains("func fuzz") || text.contains("func testFuzz"));
+    if !has_fuzz_test || test_commands(build_root).is_none() {
+        return Vec::new();
+    }
+    // A test's full name is `Module.Suite/name()` or `Module.name()`.
+    let argv = ["swift", "test", "--filter", FUZZ_FILTER];
+    vec![crate::languages::FuzzCommand {
+        name: String::new(),
+        argv: argv.iter().map(|&part| part.to_owned()).collect(),
+    }]
+}
+
+const FUZZ_FILTER: &str = "[./](fuzz|testFuzz)";
 
 /// Keeps the findings in the project's own Swift files: not in dependencies checked out
 /// under `.build` or the strict build's directory.
