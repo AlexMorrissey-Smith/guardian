@@ -217,23 +217,9 @@ fn type_settings(registry: &Registry) -> Result<&TypeSettings, String> {
         .ok_or_else(|| "the registry has no tsc settings for TypeScript".to_owned())
 }
 
-/// The build's TypeScript and JavaScript files, relative to its root: the files guardian
-/// lints, so git's ignores and build outputs are left out.
+/// The build's TypeScript and JavaScript files, relative to its root.
 pub fn sources(project: &Project, build_root: &Path) -> Result<Vec<String>, String> {
-    let relative = project
-        .relative(build_root)
-        .ok_or("the build root is outside the project")?;
-    let found = project.sources(std::slice::from_ref(&relative))?;
-    let prefix = if relative == "." {
-        String::new()
-    } else {
-        format!("{relative}/")
-    };
-    Ok(found
-        .into_iter()
-        .filter(|path| crate::languages::detect(path) == Some(Language::TypeScript))
-        .filter_map(|path| path.strip_prefix(&prefix).map(str::to_owned))
-        .collect())
+    crate::languages::build_sources(project, build_root, Language::TypeScript)
 }
 
 /// oxlint's configuration, from the registry: the categories and rules that fail the check

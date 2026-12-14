@@ -276,6 +276,60 @@ advice = "guardian lint --advice"
 baseline = "guardian baseline"
 unit = "swift test"
 
+# `swift format lint`, as `guardian check` runs it, from a configuration guardian writes to
+# `.guardian/`: the project's own `.swift-format` gives the style (`config` stands in when
+# it has none), and guardian turns the `warn` rules on and the `allow` rules off whatever
+# it says. The formatter's own findings (`Indentation`, `AddLines`) are R11's; a rule
+# missing from `ids` counts as R10.
+[languages.swift.lints]
+warn = [
+	"NeverForceUnwrap",
+	"NeverUseForceTry",
+	"NeverUseImplicitlyUnwrappedOptionals",
+	"AlwaysUseLowerCamelCase",
+	"TypeNamesShouldBeCapitalized",
+	"IdentifiersMustBeASCII",
+	"NoAssignmentInExpressions",
+	"NoCasesWithOnlyFallthrough",
+	"NoLabelsInCasePatterns",
+	"AmbiguousTrailingClosureOverload",
+	"UseLetInEveryBoundCaseVariable",
+	"DoNotUseSemicolons",
+	"OneVariableDeclarationPerLine",
+]
+deny = []
+allow = []
+advice = []
+ids = { "NeverForceUnwrap" = "R7", "NeverUseForceTry" = "R7", "NeverUseImplicitlyUnwrappedOptionals" = "R7", "AlwaysUseLowerCamelCase" = "R17", "TypeNamesShouldBeCapitalized" = "R17", "IdentifiersMustBeASCII" = "R17", "NoAssignmentInExpressions" = "R13", "NoCasesWithOnlyFallthrough" = "R13", "AddLines" = "R11", "RemoveLine" = "R11", "Indentation" = "R11", "LineLength" = "R11", "Spacing" = "R11", "TrailingWhitespace" = "R11", "TrailingComma" = "R11", "EndOfLineComment" = "R11" }
+
+[languages.swift.lints.config]
+version = 1
+lineLength = 100
+tabWidth = 4
+indentation = { tabs = 1 }
+respectsExistingLineBreaks = true
+lineBreakBeforeEachArgument = false
+indentSwitchCaseLabels = false
+maximumBlankLines = 1
+
+# The strict build, `swift build` in `.guardian/swift/` so the project's `.build` is left
+# alone. The flags are what the rules ask of every Swift build; diagnostics map by the
+# group Swift prints after them (`[#StrictMemorySafety]`), and one with no group, or a
+# group missing from `ids`, counts as R10.
+[languages.swift.types]
+flags = [
+	"-Xswiftc",
+	"-swift-version",
+	"-Xswiftc",
+	"6",
+	"-Xswiftc",
+	"-strict-memory-safety",
+	"-Xswiftc",
+	"-warnings-as-errors",
+]
+default = "R10"
+ids = { "StrictMemorySafety" = "R21", "ActorIsolatedCall" = "R25", "ConformanceIsolation" = "R25", "IsolatedConformances" = "R25", "MutableGlobalVariable" = "R25", "PreconcurrencyImport" = "R25", "SendableClosureCaptures" = "R25", "SendableMetatypes" = "R25", "SendingRisksDataRace" = "R25" }
+
 # Power of Ten.
 
 [[entries]]

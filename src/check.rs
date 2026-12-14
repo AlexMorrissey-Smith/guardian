@@ -61,10 +61,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
             rust_lints(registry, &project, &build_root, &mut steps),
         ),
         Some(Language::TypeScript) => typescript_steps(registry, &project, &build_root, &mut steps),
-        // Swift's build, swift format and tests come in its phase 3.
-        Some(Language::Zig | Language::Swift) | None => {
-            (run_tests(language, &build_root, &mut steps), true)
-        }
+        Some(Language::Swift) => swift_steps(registry, &project, &build_root, &mut steps),
+        Some(Language::Zig) | None => (run_tests(language, &build_root, &mut steps), true),
     };
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
@@ -100,14 +98,10 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
             );
             true
         }
-        // Python's and TypeScript's tests run with their other tools.
-        Some(Language::Python | Language::TypeScript) => true,
+        // Python's, TypeScript's and Swift's tests run with their other tools.
+        Some(Language::Python | Language::TypeScript | Language::Swift) => true,
         Some(Language::Zig) => run_zig_tests(root, steps),
         Some(Language::Rust) => run_rust_tests(root, steps),
-        Some(Language::Swift) => {
-            steps.push_str("test: skipped: guardian doesn't run Swift's tests yet\n");
-            true
-        }
     }
 }
 
@@ -344,6 +338,42 @@ fn typescript_steps(
         true
     };
     (tested, formatted && oxlint_clean && typed)
+}
+
+/// Swift's steps: the strict build, `swift format lint`, and the tests in debug and release.
+/// Returns whether the tests passed, and whether the build and the formatter are clean.
+fn swift_steps(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    steps: &mut String,
+) -> (bool, bool) {
+    use crate::languages::swift::tools;
+    eprintln!("guardian: swift build (strict)");
+    let built = tool_findings(
+        registry,
+        steps,
+        "build",
+        tools::build(registry, project, build_root),
+    );
+    eprintln!("guardian: swift format lint");
+    let formatted = match crate::languages::build_sources(project, build_root, Language::Swift) {
+        Ok(files) => tool_findings(
+            registry,
+            steps,
+            "format",
+            tools::format_lint(registry, project, build_root, &files),
+        ),
+        Err(reason) => failed_step(steps, "format", &reason),
+    };
+    let tested = if let Some([debug, release]) = tools::test_commands(build_root) {
+        let passed = run_step(build_root, "test-debug", &debug, steps);
+        passed & run_step(build_root, "test-release", &release, steps)
+    } else {
+        steps.push_str("test: skipped: Package.swift has no test target\n");
+        true
+    };
+    (tested, built && formatted)
 }
 
 /// Whether a file is TypeScript, as opposed to JavaScript. Declaration files (`.d.ts`) don't

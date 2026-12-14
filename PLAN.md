@@ -124,7 +124,12 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
     - A file with top-level statements is a script, like `main.swift`: its `var`s are locals, and it may print.
     - The corpus (copies of Cycle, Lines, Rift and Euca, 382 files) lints in 0.02 to 0.03 s per app. After the false positives the run found were fixed (callbacks as recursion, `Binding { } set: { }` and `RealityView { } update: { }` as describing, script locals as globals, subscripts as calls), what remains is real: tree walks by recursion, `AnyView`, unprivate `@State`, `.shared` in views, force unwraps. R9's stored closures in model types are the most frequent finding after R11 and R5 (24 in Cycle, 59 in Rift), as the rules intend.
     - The 1 s wall time seen in phase 1 was macOS checking a newly built binary on its first launch; later runs take 0.02 s.
-3. **Check-time tools:** `swift build` with the strict flags and the diagnostic-to-ID map, `swift format lint`, and `swift test` in debug and release.
+3. **Check-time tools:** `swift build` with the strict flags and the diagnostic-to-ID map, `swift format lint`, and `swift test` in debug and release. **Done.**
+    - The strict build runs in `.guardian/swift/`, so the project's `.build` keeps its own flags. It uses SwiftPM's native build system with `-continue-building-after-errors`: Swift Build stops a module at its first failing file, so most diagnostics never print. With `-warnings-as-errors`, a file with a warning never counts as built, so a warm build repeats every diagnostic and a clean file has none to hide.
+    - Diagnostics map by the group Swift prints with `-print-diagnostic-groups`: `StrictMemorySafety` is R21, the concurrency groups R25, the rest R10. Some concurrency errors carry no group and count as R10.
+    - `swift format lint` runs with a configuration in `.guardian/`: the project's `.swift-format` for the style, or the registry's (tabs, 100 columns), with guardian's rules forced on. The formatter's own findings are R11.
+    - `swift test` runs in place, debug and `-c release`, when `Package.swift` has a test target.
+    - On a copy of Cycle the check takes 8.7 s cold and 2.4 s warm: 83 build findings, 148 format findings. A copy of EucaKit passes its tests in both builds.
 4. **Call graph** from the source.
 5. **Mutation testing and fuzzing.**
 6. **Integration:** `guardian init swift` and fish `init --swift`. The template is a package with a core library target, a SwiftUI app target that depends on it, a heap test on the core, `.swift-format`, and the shared files.

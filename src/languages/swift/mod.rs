@@ -7,6 +7,7 @@
 
 mod checks;
 mod syntax;
+pub mod tools;
 
 use crate::finding::Finding;
 use crate::languages::Comment;

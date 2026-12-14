@@ -413,6 +413,29 @@ pub struct Comment<'a> {
     pub text: &'a str,
 }
 
+/// The build's files in `language`, relative to its root: the files guardian lints, so
+/// git's ignores and build outputs are left out.
+pub fn build_sources(
+    project: &crate::project::Project,
+    build_root: &std::path::Path,
+    language: Language,
+) -> Result<Vec<String>, String> {
+    let relative = project
+        .relative(build_root)
+        .ok_or("the build root is outside the project")?;
+    let found = project.sources(std::slice::from_ref(&relative))?;
+    let prefix = if relative == "." {
+        String::new()
+    } else {
+        format!("{relative}/")
+    };
+    Ok(found
+        .into_iter()
+        .filter(|path| crate::languages::detect(path) == Some(language))
+        .filter_map(|path| path.strip_prefix(&prefix).map(str::to_owned))
+        .collect())
+}
+
 /// Every finding in one file's source, after exceptions, sorted by place. `path` is the
 /// file's project-relative path, which some languages read (Rust's test files).
 pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> Vec<Finding> {
