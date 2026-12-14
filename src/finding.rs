@@ -147,6 +147,12 @@ impl<'a> Exceptions<'a> {
     /// True when `<id> exception:` is on the 1-based `line`, in the comments and attributes
     /// directly above it, or in a file-wide `//!` comment.
     pub fn waives(&self, id: &str, line: usize) -> bool {
+        self.waiver(id, line).is_some()
+    }
+
+    /// The 1-based line of the `<id> exception:` comment that waives `id` on `line`, if one
+    /// does: on the line itself, in the block directly above it, or file-wide.
+    pub fn waiver(&self, id: &str, line: usize) -> Option<usize> {
         assert!(line >= 1);
         let marker = format!("{id} exception:");
         let index = line - 1;
@@ -155,23 +161,30 @@ impl<'a> Exceptions<'a> {
             .get(index)
             .is_some_and(|text| contains_marker(text, &marker))
         {
-            return true;
+            return Some(line);
         }
-        let above = self.lines[..index.min(self.lines.len())].iter().rev();
+        let end = index.min(self.lines.len());
         // The block above runs through attributes (`#[test]`) and decorators as well as
         // comments, but only comments carry markers: an `#[expect]` reason is Clippy's.
         let is_comment = |text: &str| self.comments.iter().any(|start| text.starts_with(start));
-        let block = above
-            .map(|text| text.trim_start())
-            .take_while(|text| is_comment(text) || text.starts_with(self.annotation));
-        for text in block {
+        for at in (0..end).rev() {
+            let text = self.lines[at].trim_start();
+            if !(is_comment(text) || text.starts_with(self.annotation)) {
+                break;
+            }
             if is_comment(text) && contains_marker(text, &marker) {
-                return true;
+                return Some(at + 1);
             }
         }
-        self.file_wide
+        let wide = self
+            .file_wide
             .iter()
-            .any(|text| contains_marker(text, &marker))
+            .find(|text| contains_marker(text, &marker))?;
+        let at = self
+            .lines
+            .iter()
+            .position(|text| text.trim() == wide.trim());
+        Some(at.map_or(1, |at| at + 1))
     }
 }
 

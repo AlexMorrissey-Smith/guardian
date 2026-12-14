@@ -494,6 +494,11 @@ fn mutate_changed(
     };
     let (summary, files) = crate::mutate::summarize(project, build_root, &tallies);
     let rendered = report::render(registry, &files, Show::Suggestions, None);
+    // Survivors are suggestions: they inform, and the step passes.
+    append(
+        steps,
+        format_args!("mutate: pass ({} survivor(s))\n", rendered.suggestions),
+    );
     steps.push_str(&summary);
     steps.push_str(&rendered.text);
     eprint!("{summary}{}", rendered.text);

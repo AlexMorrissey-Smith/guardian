@@ -3,6 +3,7 @@
 //! targets in `fuzz/` call it directly.
 
 pub mod agents;
+pub mod audit;
 pub mod baseline;
 pub mod callgraph;
 pub mod check;

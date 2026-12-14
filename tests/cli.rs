@@ -180,6 +180,25 @@ fn report_ranks_findings_and_never_fails() {
         plan.contains("style · mechanical · 3 in 2 file(s), from `lint`."),
         "{plan}"
     );
+    // With a baseline, the report says how much of it is fixed; a stale exception is named.
+    assert!(repo.guardian(&["baseline"]).status.success());
+    repo.write(
+        "src/b.zig",
+        "const a: u32 = 0;\n// R6 exception: nothing here\nconst fixed: u32 = 1;\n",
+    );
+    let reported = repo.guardian(&["report"]);
+    let summary_after = stdout(&reported);
+    let fixed = "the baseline records 4, 1 of them fixed: lower it with `guardian baseline`";
+    assert!(summary_after.contains(fixed), "{summary_after}");
+    assert!(
+        summary_after.contains("exceptions: 1, 1 with a weak reason, 1 stale"),
+        "{summary_after}"
+    );
+    let plan_after = std::fs::read_to_string(repo.file(".guardian/report.md")).expect("written");
+    assert!(
+        plan_after.contains("- `src/b.zig:2` R6 (weak and stale): nothing here"),
+        "{plan_after}"
+    );
 }
 
 #[test]

@@ -453,6 +453,28 @@ pub fn build_sources(
 /// Every finding in one file's source, after exceptions, sorted by place. `path` is the
 /// file's project-relative path, which some languages read (Rust's test files).
 pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> Vec<Finding> {
+    lint_waived(registry, language, path, text).findings
+}
+
+/// A finding an exception comment waived, and the 1-based line of that comment.
+pub type Waived = (Finding, usize);
+
+/// A file's findings, those exception comments waived, and its comments.
+#[derive(Debug)]
+pub struct Linted<'a> {
+    pub findings: Vec<Finding>,
+    /// Each with the 1-based line of the comment that waived it.
+    pub waived: Vec<Waived>,
+    pub comments: Vec<Comment<'a>>,
+}
+
+/// The findings, and those exception comments waived, with the comment that waived each.
+pub fn lint_waived<'a>(
+    registry: &Registry,
+    language: Language,
+    path: &str,
+    text: &'a str,
+) -> Linted<'a> {
     let (comments, mut findings) = match language {
         Language::Zig => {
             let comments = zig::comments(text);
@@ -474,9 +496,22 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
         Language::Swift => Exceptions::swift(text),
         Language::Zig | Language::Rust => Exceptions::new(text),
     };
-    findings.retain(|finding| !exceptions.waives(finding.id, finding.line));
+    let mut waived = Vec::new();
+    findings.retain(
+        |finding| match exceptions.waiver(finding.id, finding.line) {
+            Some(comment) => {
+                waived.push((finding.clone(), comment));
+                false
+            }
+            None => true,
+        },
+    );
     findings.sort_by_key(|finding| (finding.line, finding.column));
-    findings
+    Linted {
+        findings,
+        waived,
+        comments,
+    }
 }
 
 /// R11: lines over the column limit, counted in characters, with tabs expanded.

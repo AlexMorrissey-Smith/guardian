@@ -212,17 +212,19 @@ pub fn with_baseline(
 
 /// Lints each root-relative path, spread over the machine's cores.
 pub fn lint_files(registry: &Registry, root: &Path, paths: &[String]) -> Vec<FileFindings> {
+    map_files(paths, |path| lint_file(registry, root, path))
+}
+
+/// `each` of the paths, in their order, spread over the machine's cores.
+pub fn map_files<T: Send>(paths: &[String], each: impl Fn(&str) -> T + Sync) -> Vec<T> {
     if paths.len() <= 1 {
-        return paths
-            .iter()
-            .map(|path| lint_file(registry, root, path))
-            .collect();
+        return paths.iter().map(|path| each(path)).collect();
     }
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(paths.len());
     let next = AtomicUsize::new(0);
-    let mut results: Vec<(usize, FileFindings)> = std::thread::scope(|scope| {
+    let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 scope.spawn(|| {
@@ -230,7 +232,7 @@ pub fn lint_files(registry: &Registry, root: &Path, paths: &[String]) -> Vec<Fil
                     for _ in 0..paths.len() {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(path) = paths.get(index) else { break };
-                        done.push((index, lint_file(registry, root, path)));
+                        done.push((index, each(path)));
                     }
                     done
                 })
@@ -243,7 +245,7 @@ pub fn lint_files(registry: &Registry, root: &Path, paths: &[String]) -> Vec<Fil
     });
     assert_eq!(results.len(), paths.len());
     results.sort_by_key(|&(index, _)| index);
-    results.into_iter().map(|(_, file)| file).collect()
+    results.into_iter().map(|(_, done)| done).collect()
 }
 
 /// Lints one file. A file guardian can't read becomes a note, which fails the lint.
@@ -263,7 +265,8 @@ pub fn lint_file(registry: &Registry, root: &Path, path: &str) -> FileFindings {
     file
 }
 
-fn read(path: &Path) -> Result<String, String> {
+/// A source file's text; too large or not UTF-8 is an error.
+pub fn read(path: &Path) -> Result<String, String> {
     let size = std::fs::metadata(path)
         .map_err(|error| error.to_string())?
         .len();

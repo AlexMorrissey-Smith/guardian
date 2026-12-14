@@ -9,6 +9,7 @@
 //!
 //! It informs and never fails: `check` is the gate.
 
+use crate::audit;
 use crate::check;
 use crate::finding::Finding;
 use crate::git;
@@ -16,6 +17,7 @@ use crate::languages;
 use crate::lint;
 use crate::project::Project;
 use crate::registry::{Effort, Kind, Registry, Tier};
+use crate::report::FileFindings;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::ExitCode;
 
@@ -33,6 +35,15 @@ const LINT_CHANGED_STEP: &str = "lint-changed";
 const LINT_SOURCE: &str = "lint";
 /// The steps that run the language's formatter (`fmt` is Rust's).
 const FORMAT_STEPS: [&str; 2] = ["format", "fmt"];
+/// A mutant no test noticed.
+const SURVIVOR: &str = "S15";
+/// Hotspots the report lists, and the summary.
+const HOTSPOTS_MAX: usize = 10;
+const HOTSPOTS_SHOWN: usize = 3;
+/// Weak or stale exceptions the report lists.
+const EXCEPTIONS_SHOWN_MAX: usize = 50;
+/// The start of a survivor's cause, before its function's name.
+const SURVIVED_IN: &str = "changes no test notices, in";
 /// The cause of every finding the formatter fixes itself.
 const FORMATTER_LAYOUT: &str = "layout the formatter fixes";
 /// The words a step's line starts its result with.
@@ -92,13 +103,22 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
-    let whole = project
-        .relative(&project.root)
-        .unwrap_or_else(|| ".".to_owned());
-    let linted = lint::lint_files(registry, &project.root, &project.sources(&[whole])?);
-    let raw: usize = linted.iter().map(|file| file.findings.len()).sum();
-    let (over_baseline, _improved) = lint::with_baseline(&project, linted.clone())?;
-    let shown: usize = over_baseline.iter().map(|file| file.findings.len()).sum();
+    let report = gather_report(registry, &project)?;
+    let path = project.root.join(REPORT);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    let full = render_markdown(registry, &report);
+    std::fs::write(&path, full).map_err(|error| format!("{}: {error}", path.display()))?;
+    print!("{}", render_summary(&report));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Lints the whole project, reads the last check, and ranks what they found.
+fn gather_report(registry: &Registry, project: &Project) -> Result<Report, String> {
+    let (linted, exceptions) = lint_project(registry, project)?;
+    let lint = lint_counts(project, &linted)?;
     let text = std::fs::read_to_string(project.root.join(check::REPORT)).ok();
     let checked = text.as_deref().map(parse_check);
     let fresh: Vec<(&'static str, Site)> = linted
@@ -109,41 +129,116 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
                 .map(|finding| (finding.id, site(&file.path, finding)))
         })
         .collect();
-    let items = triage(registry, &fresh, checked.as_ref());
-    let status = check_status(&project, checked.as_ref());
-    let has_baseline = project.root.join(crate::baseline::FILE_NAME).is_file();
-    let baseline = Baseline {
-        found: raw,
-        over: has_baseline.then_some(shown),
-    };
-    let full = render_markdown(registry, &items, checked.as_ref(), &status, &baseline);
-    let path = project.root.join(REPORT);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("{}: {error}", parent.display()))?;
-    }
-    std::fs::write(&path, full).map_err(|error| format!("{}: {error}", path.display()))?;
-    print!(
-        "{}",
-        render_summary(&items, checked.as_ref(), &status, &baseline)
-    );
-    Ok(ExitCode::SUCCESS)
+    let functions = audit::functions_at(&project.root, &survivor_places(checked.as_ref()));
+    let items = triage(registry, &fresh, checked.as_ref(), &functions);
+    let weighed: Vec<(String, Tier)> = items
+        .iter()
+        .filter(|item| item.effort != Effort::Auto)
+        .flat_map(|item| item.sites.iter().map(|at| (at.path.clone(), item.tier)))
+        .collect();
+    Ok(Report {
+        status: check_status(project, checked.as_ref()),
+        checked,
+        items,
+        lint,
+        hotspots: audit::hotspots(&weighed, &audit::churn(&project.root), HOTSPOTS_MAX),
+        exceptions,
+    })
 }
 
-/// Lint findings in all, and how many are over the project's baseline, if it has one.
+/// Every source file's findings, and its exception comments, in one read of each file.
+fn lint_project(
+    registry: &Registry,
+    project: &Project,
+) -> Result<(Vec<FileFindings>, Vec<audit::Exception>), String> {
+    let whole = project
+        .relative(&project.root)
+        .unwrap_or_else(|| ".".to_owned());
+    let paths = project.sources(&[whole])?;
+    let audited = lint::map_files(&paths, |path| {
+        audit::audit_file(registry, &project.root, path)
+    });
+    let mut linted = Vec::with_capacity(audited.len());
+    let mut exceptions = Vec::new();
+    for file in audited {
+        linted.push(file.file);
+        exceptions.extend(file.exceptions);
+    }
+    Ok((linted, exceptions))
+}
+
+/// The lint's counts against the project's baseline, if it has one.
+fn lint_counts(project: &Project, linted: &[FileFindings]) -> Result<Lint, String> {
+    let found: usize = linted.iter().map(|file| file.findings.len()).sum();
+    if !project.root.join(crate::baseline::FILE_NAME).is_file() {
+        return Ok(Lint {
+            found,
+            over: None,
+            progress: None,
+        });
+    }
+    let recorded = crate::baseline::read(&project.root)?;
+    let (over_baseline, _improved) = lint::with_baseline(project, linted.to_vec())?;
+    Ok(Lint {
+        found,
+        over: Some(over_baseline.iter().map(|file| file.findings.len()).sum()),
+        progress: Some(audit::baseline_progress(&recorded, linted)),
+    })
+}
+
+/// Everything the report shows.
+#[derive(Debug)]
+struct Report {
+    checked: Option<Checked>,
+    /// How current the check is, as one phrase.
+    status: String,
+    items: Vec<Item>,
+    lint: Lint,
+    hotspots: Vec<audit::Hotspot>,
+    exceptions: Vec<audit::Exception>,
+}
+
+/// Lint findings in all; how many are over the project's baseline, if it has one; and how
+/// far the baseline has come down.
 #[derive(Debug, Clone, Copy)]
-struct Baseline {
+struct Lint {
     found: usize,
     over: Option<usize>,
+    progress: Option<audit::BaselineProgress>,
 }
 
-impl Baseline {
+impl Lint {
     fn describe(self) -> String {
-        match self.over {
-            Some(over) => format!("{} finding(s), {over} over the baseline", self.found),
-            None => format!("{} finding(s), no baseline", self.found),
+        let Some(over) = self.over else {
+            return format!("{} finding(s), no baseline", self.found);
+        };
+        let progress = self.progress.unwrap_or_default();
+        let mut text = format!(
+            "{} finding(s), {over} over the baseline; the baseline records {}",
+            self.found, progress.recorded
+        );
+        if progress.fixed > 0 {
+            crate::report::append(
+                &mut text,
+                format_args!(
+                    ", {} of them fixed: lower it with `guardian baseline`",
+                    progress.fixed
+                ),
+            );
         }
+        text
     }
+}
+
+/// Where each surviving mutant of the last check is, to name its function.
+fn survivor_places(checked: Option<&Checked>) -> Vec<(String, usize, usize)> {
+    let steps = checked.map_or(&[][..], |checked| checked.steps.as_slice());
+    steps
+        .iter()
+        .flat_map(|step| &step.findings)
+        .filter(|(id, _)| *id == SURVIVOR)
+        .map(|(_, found)| (found.path.clone(), found.line, found.column))
+        .collect()
 }
 
 fn site(path: &str, finding: &Finding) -> Site {
@@ -322,20 +417,28 @@ fn gather<'a>(
     (all, failed_steps)
 }
 
+/// The functions surviving mutants are in, by `(path, line, column)`.
+type Functions = HashMap<(String, usize, usize), String>;
+
 fn triage(
     registry: &Registry,
     fresh: &[(&'static str, Site)],
     checked: Option<&Checked>,
+    functions: &Functions,
 ) -> Vec<Item> {
     let (all, failed_steps) = gather(fresh, checked);
     let mut groups: HashMap<(&'static str, String, String, Effort), Vec<Site>> = HashMap::new();
     for (id, source, found) in all {
         let effort = effort_of(registry, id, &source, &found.path);
         // One command fixes every layout finding, so they are one item.
-        let cause = if effort == Effort::Auto {
-            FORMATTER_LAYOUT.to_owned()
-        } else {
-            pattern(&found.message)
+        let function = (id == SURVIVOR)
+            .then(|| functions.get(&(found.path.clone(), found.line, found.column)))
+            .flatten();
+        let cause = match function {
+            // Survivors in one function share a cause: no test pins it down.
+            Some(name) => format!("{SURVIVED_IN} `{name}`"),
+            None if effort == Effort::Auto => FORMATTER_LAYOUT.to_owned(),
+            None => pattern(&found.message),
         };
         let key = (id, source, cause, effort);
         groups.entry(key).or_default().push(found);
@@ -414,6 +517,10 @@ fn merge_one_word_apart(
     // Each cause with one word blanked, and the causes that blank to it.
     let mut blanked: HashMap<(&'static str, String, String, Effort), Vec<usize>> = HashMap::new();
     for (index, (id, source, cause, effort)) in keys.iter().enumerate() {
+        // Survivors are grouped by function on purpose.
+        if cause.starts_with(SURVIVED_IN) {
+            continue;
+        }
         let words: Vec<&str> = cause.split(' ').collect();
         for position in 0..words.len() {
             let mut shown = words.clone();
@@ -535,12 +642,8 @@ fn steps_line(checked: &Checked) -> String {
     parts.join(" · ")
 }
 
-fn render_summary(
-    items: &[Item],
-    checked: Option<&Checked>,
-    status: &str,
-    baseline: &Baseline,
-) -> String {
+fn render_summary(report: &Report) -> String {
+    let (items, checked, status) = (&report.items, report.checked.as_ref(), &report.status);
     let mut text = String::new();
     let found: usize = items.iter().map(|item| item.sites.len()).sum();
     line(
@@ -554,7 +657,8 @@ fn render_summary(
     if let Some(checked) = checked {
         line(&mut text, format_args!("  {}", steps_line(checked)));
     }
-    line(&mut text, format_args!("lint: {}", baseline.describe()));
+    line(&mut text, format_args!("lint: {}", report.lint.describe()));
+    summarize_audits(&mut text, report);
     for (tier, groups, count) in tiers(items) {
         line(
             &mut text,
@@ -585,6 +689,26 @@ fn render_summary(
     text
 }
 
+/// The summary's lines on hotspots and exceptions.
+fn summarize_audits(text: &mut String, report: &Report) {
+    let hot: Vec<String> = report
+        .hotspots
+        .iter()
+        .take(HOTSPOTS_SHOWN)
+        .map(|hotspot| format!("{} ({})", hotspot.path, hotspot.commits))
+        .collect();
+    if !hot.is_empty() {
+        line(
+            text,
+            format_args!("hotspots (commits in 90 days): {}", hot.join(", ")),
+        );
+    }
+    line(
+        text,
+        format_args!("exceptions: {}", exception_counts(&report.exceptions)),
+    );
+}
+
 /// A pattern cut to fit a terminal line.
 fn shorten(pattern: &str) -> String {
     const SHOWN_CHARACTERS_MAX: usize = 90;
@@ -610,13 +734,8 @@ fn fix(registry: &Registry, item: &Item) -> String {
     entry.map_or_else(String::new, |entry| entry.hint.clone())
 }
 
-fn render_markdown(
-    registry: &Registry,
-    items: &[Item],
-    checked: Option<&Checked>,
-    status: &str,
-    baseline: &Baseline,
-) -> String {
+fn render_markdown(registry: &Registry, report: &Report) -> String {
+    let (items, checked, status) = (&report.items, report.checked.as_ref(), &report.status);
     let mut text = String::from(
         "# guardian report\n\nWhat guardian found, as a plan of work. Regenerate with \
          `guardian report`.\n\n",
@@ -630,7 +749,10 @@ fn render_markdown(
     }
     line(
         &mut text,
-        format_args!("- **Lint:** {}, across the project.", baseline.describe()),
+        format_args!(
+            "- **Lint:** {}, across the project.",
+            report.lint.describe()
+        ),
     );
     for (tier, groups, count) in tiers(items) {
         line(
@@ -646,10 +768,92 @@ fn render_markdown(
          before suggestions; within each, the cheapest fixes first (auto, mechanical, design), \
          then the largest.\n",
     );
+    render_hotspots(&mut text, &report.hotspots);
     for (index, item) in items.iter().enumerate() {
         render_item(registry, &mut text, index + 1, item);
     }
+    render_exceptions(&mut text, &report.exceptions);
     text
+}
+
+/// `12, 3 weak, 1 stale`.
+fn exception_counts(exceptions: &[audit::Exception]) -> String {
+    let weak = exceptions.iter().filter(|found| found.is_weak()).count();
+    let stale = exceptions.iter().filter(|found| found.is_stale()).count();
+    format!(
+        "{}, {weak} with a weak reason, {stale} stale",
+        exceptions.len()
+    )
+}
+
+fn render_hotspots(text: &mut String, hotspots: &[audit::Hotspot]) {
+    if hotspots.is_empty() {
+        return;
+    }
+    text.push_str(
+        "\n## Hotspots\n\nFiles where findings and recent change meet: findings weighted by \
+         tier (breaks 3, structure 2, style 1), times commits in the last 90 days. A fix here \
+         pays back on every later change.\n\n",
+    );
+    for hotspot in hotspots {
+        line(
+            text,
+            format_args!(
+                "- `{}`: {} finding(s), {} commit(s)",
+                hotspot.path, hotspot.findings, hotspot.commits
+            ),
+        );
+    }
+}
+
+/// The exceptions by ID, then each weak or stale one.
+fn render_exceptions(text: &mut String, exceptions: &[audit::Exception]) {
+    if exceptions.is_empty() {
+        return;
+    }
+    let mut by_id: BTreeMap<&str, usize> = BTreeMap::new();
+    for found in exceptions {
+        *by_id.entry(found.id).or_default() += 1;
+    }
+    let mut counts: Vec<(&str, usize)> = by_id.into_iter().collect();
+    counts.sort_by_key(|&(id, count)| (std::cmp::Reverse(count), id));
+    let listed: Vec<String> = counts
+        .iter()
+        .map(|(id, count)| format!("{id} ({count})"))
+        .collect();
+    line(
+        text,
+        format_args!(
+            "\n## Exceptions\n\n{}: {}.",
+            exception_counts(exceptions),
+            listed.join(", ")
+        ),
+    );
+    let flagged = exceptions
+        .iter()
+        .filter(|found| found.is_weak() || found.is_stale());
+    let mut any = false;
+    for found in flagged.take(EXCEPTIONS_SHOWN_MAX) {
+        if !any {
+            text.push_str(
+                "\nA reason says why the rule can't hold here, in a sentence. A stale exception \
+                 waives nothing the rules find now: delete it.\n\n",
+            );
+            any = true;
+        }
+        let what = match (found.is_weak(), found.is_stale()) {
+            (true, true) => "weak and stale",
+            (false, true) => "stale",
+            _ => "weak",
+        };
+        line(
+            text,
+            format_args!(
+                "- `{}:{}` {} ({what}): {}",
+                found.path, found.line, found.id, found.reason
+            ),
+        );
+    }
 }
 
 /// One item of the work plan: its cause, size and fix, its files, and its first sites.
@@ -851,7 +1055,7 @@ fuzz 100000 runs: pass
                 },
             ),
         ];
-        let items = triage(&registry, &fresh, Some(&checked));
+        let items = triage(&registry, &fresh, Some(&checked), &Functions::new());
         let order: Vec<(&str, &str, Effort, usize)> = items
             .iter()
             .map(|item| (item.id, item.source.as_str(), item.effort, item.sites.len()))
