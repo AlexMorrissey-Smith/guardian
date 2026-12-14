@@ -41,6 +41,12 @@ const TYPESCRIPT_MAIN: &str = include_str!("../templates/typescript/src/main.ts"
 const TYPESCRIPT_NO_ALLOC: &str = include_str!("../templates/typescript/tests/no_alloc.test.ts");
 const TYPESCRIPT_GITIGNORE: &str = include_str!("../templates/typescript/gitignore");
 const TYPESCRIPT_PRE_COMMIT: &str = include_str!("../templates/typescript/githooks/pre-commit");
+const SWIFT_PACKAGE: &str = include_str!("../templates/swift/Package.swift");
+const SWIFT_KIT: &str = include_str!("../templates/swift/Sources/Kit/Kit.swift");
+const SWIFT_APP: &str = include_str!("../templates/swift/Sources/App/App.swift");
+const SWIFT_NO_ALLOC: &str = include_str!("../templates/swift/Tests/KitTests/NoAllocTests.swift");
+const SWIFT_GITIGNORE: &str = include_str!("../templates/swift/gitignore");
+const SWIFT_PRE_COMMIT: &str = include_str!("../templates/swift/githooks/pre-commit");
 /// The oldest Python a new project accepts when guardian can't ask the machine's: 3.12 has
 /// the `type` statement and the generic syntax the rules use.
 const PYTHON_VERSION_FALLBACK: &str = "3.12";
@@ -54,7 +60,8 @@ struct Options {
 }
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
-    let usage = "usage: guardian init <zig|rust|python|typescript> [<dir>] [--no-check] [--no-git]";
+    let usage =
+        "usage: guardian init <zig|rust|python|typescript|swift> [<dir>] [--no-check] [--no-git]";
     let Some((language_name, rest)) = arguments.split_first() else {
         return Err(usage.to_owned());
     };
@@ -70,7 +77,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         Language::Rust => scaffold_rust(registry, directory)?,
         Language::Python => scaffold_python(registry, directory)?,
         Language::TypeScript => scaffold_typescript(registry, directory)?,
-        Language::Swift => return Err("guardian has no Swift template yet".to_owned()),
+        Language::Swift => scaffold_swift(registry, directory)?,
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -352,6 +359,64 @@ fn scaffold_typescript(registry: &Registry, directory: &Path) -> Result<String, 
     install_packages(directory)?;
     format_generated(directory, &generated);
     Ok(name)
+}
+
+/// Writes the Swift template into `directory`, keeping every file already there: a package
+/// with a core library (`<Name>Kit`), a `SwiftUI` app on it, and a heap test of the core. A
+/// directory that already has a `Package.swift` keeps it and its sources, and gets the
+/// configuration and shared files. Returns the package's name.
+fn scaffold_swift(registry: &Registry, directory: &Path) -> Result<String, String> {
+    let manifest_path = directory.join("Package.swift");
+    let name = if manifest_path.exists() {
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("Package.swift: {error}"))?;
+        eprintln!("guardian: kept your Package.swift and its sources");
+        swift_package_name(&manifest).ok_or("couldn't read name from Package.swift")?
+    } else {
+        let name = swift_name(&crate_name(directory)?);
+        let fill = |template: &str| template.replace("PROJECT_NAME", &name);
+        write(directory, "Package.swift", &fill(SWIFT_PACKAGE), false)?;
+        let kit = format!("Sources/{name}Kit/{name}Kit.swift");
+        write(directory, &kit, &fill(SWIFT_KIT), false)?;
+        let app = format!("Sources/{name}/{name}App.swift");
+        write(directory, &app, &fill(SWIFT_APP), false)?;
+        let test = format!("Tests/{name}KitTests/NoAllocTests.swift");
+        write(directory, &test, &fill(SWIFT_NO_ALLOC), false)?;
+        name
+    };
+    let style = crate::languages::swift::tools::format_config(registry, directory)?;
+    let style = serde_json::to_string_pretty(&style).map_err(|error| error.to_string())?;
+    write(directory, ".swift-format", &format!("{style}\n"), false)?;
+    write_shared(
+        registry,
+        Language::Swift,
+        directory,
+        SWIFT_GITIGNORE,
+        SWIFT_PRE_COMMIT,
+    )?;
+    Ok(name)
+}
+
+/// A Swift module name from a package directory's name: `my-app` is `MyApp`.
+fn swift_name(name: &str) -> String {
+    let words = name.split(|character: char| !character.is_ascii_alphanumeric());
+    words
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut characters = word.chars();
+            characters.next().map_or_else(String::new, |first| {
+                first.to_ascii_uppercase().to_string() + characters.as_str()
+            })
+        })
+        .collect()
+}
+
+/// The `name:` of `Package(name: "…", …)` in a `Package.swift`.
+fn swift_package_name(manifest: &str) -> Option<String> {
+    let after = manifest.split_once("Package(")?.1;
+    let after = after.split_once("name:")?.1.trim_start();
+    let name = after.strip_prefix('"')?.split_once('"')?.0;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// The project's dev tools, installed by its package manager: the one its lockfile names,
@@ -723,6 +788,16 @@ mod tests {
             "advice stays out"
         );
         assert_eq!(table["tool"]["mypy"]["strict"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn swift_names_are_made_and_read() {
+        assert_eq!(swift_name("my-app"), "MyApp");
+        assert_eq!(swift_name("app-2048_game"), "App2048Game");
+        assert_eq!(swift_name("cycle"), "Cycle");
+        let manifest = "// swift-tools-version: 6.2\nlet package = Package(\n\tname: \"Cycle\",\n)";
+        assert_eq!(swift_package_name(manifest).as_deref(), Some("Cycle"));
+        assert_eq!(swift_package_name("let package = Package()"), None);
     }
 
     #[test]

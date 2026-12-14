@@ -138,7 +138,9 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
     - Each worker's copy clones `.build`, so each mutant is an incremental build; the tests run with `swift test` in debug. A mutant that fails to compile (`SwiftCompile … failed`, `Build failed`, or the native build system's `compile command failed`) is left out of the score.
     - On a copy of EucaKit, two files gave 30 mutants in 62 s with 8 workers; the 10 that survived are real gaps (no test with a zero-weight plate, or a target under the bar's weight).
     - Fuzz tests are Swift Testing tests named `fuzz…` or `XCTest`'s `testFuzz…`, run with `swift test --filter` and `FUZZ_RUNS`. Muter wasn't compared: it needs a download.
-6. **Integration:** `guardian init swift` and fish `init --swift`. The template is a package with a core library target, a SwiftUI app target that depends on it, a heap test on the core, `.swift-format`, and the shared files.
+6. **Integration:** `guardian init swift` and fish `init --swift`. The template is a package with a core library target, a SwiftUI app target that depends on it, a heap test on the core, `.swift-format`, and the shared files. **Done.**
+    - The package is named from the directory (`my-app` is `MyApp`), with `MyAppKit` as the core, `MyApp` as the app and `MyAppKitTests`. The heap test reads `mstats()`, which needs no unsafe code. `.swift-format` is the registry's style with guardian's rules on, so `swift format` and editors agree with `check`.
+    - A new package passes its own `check` (strict build, format, tests in debug and release, call graph) in about 9 s cold, and a CLI test keeps it so. The pre-commit hook runs `swift format lint --strict` on the staged files and `guardian lint --changed`.
 7. **Xcode projects:** build roots and `check` through `xcodebuild` for apps with no package.
 
 ## Next

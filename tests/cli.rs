@@ -688,6 +688,59 @@ fn init_typescript_passes_its_own_check() {
     }
 }
 
+/// `init swift` writes a package (a core library, a `SwiftUI` app on it, a heap test) that
+/// passes `check`: the strict build, `swift format lint`, and the tests in debug and release.
+#[test]
+fn init_swift_passes_its_own_check() {
+    if Command::new("swift").arg("--version").output().is_err() {
+        eprintln!("swift isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("init-swift");
+    let init = repo.guardian(&["init", "swift", ".", "--no-check", "--no-git"]);
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    for file in [
+        "Package.swift",
+        ".swift-format",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".gitignore",
+        ".githooks/pre-commit",
+    ] {
+        assert!(repo.file(file).exists(), "{file}");
+    }
+    let manifest = std::fs::read_to_string(repo.file("Package.swift")).expect("written");
+    let name = manifest
+        .split_once("name: \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(name, _)| name.to_owned())
+        .expect("the package has a name");
+    for file in [
+        format!("Sources/{name}Kit/{name}Kit.swift"),
+        format!("Sources/{name}/{name}App.swift"),
+        format!("Tests/{name}KitTests/NoAllocTests.swift"),
+    ] {
+        assert!(repo.file(&file).exists(), "{file}");
+    }
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(0), "{report}");
+    for step in [
+        "build: pass",
+        "format: pass",
+        "test-debug: pass",
+        "test-release: pass",
+    ] {
+        assert!(report.contains(step), "{report}");
+    }
+}
+
 #[test]
 fn init_rust_passes_its_own_check() {
     if Command::new("cargo").arg("--version").output().is_err() {

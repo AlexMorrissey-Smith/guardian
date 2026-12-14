@@ -2,3 +2,5 @@
 zig-out/
 .guardian/
 target/
+.build/
+.swiftpm/
