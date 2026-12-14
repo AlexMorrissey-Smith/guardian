@@ -4,13 +4,13 @@
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
 
 use guardian::registry::{self, Language};
-use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate};
+use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, triage};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
 usage: guardian <command> [options]
 
-  init <zig|rust|python|typescript> [<dir>] [--no-check] [--no-git]
+  init <zig|rust|python|typescript|swift> [<dir>] [--no-check] [--no-git]
            A project with guardian's rules: AGENTS.md, the build files, starter code
            and the git pre-commit hook. Existing files are kept, never overwritten.
   hooks [--install]
@@ -25,6 +25,10 @@ usage: guardian <command> [options]
            Everything before calling work done: the tests in debug and safe builds, and
            every rule on lines changed since the last passing check. Writes
            .guardian/check-report.txt.
+  report [--refresh]
+           Everything guardian knows, ranked as a plan of work: the rules over the whole
+           project, fresh, and the last check's steps, findings grouped by cause. Writes
+           .guardian/report.md. --refresh runs check first.
   callgraph
            Recursion across files, stack arrays and the deepest call chain: from the
            compiler's LLVM IR for Zig and Rust, from the source for the others.
@@ -39,7 +43,7 @@ usage: guardian <command> [options]
   agents <zig|rust|python|typescript|swift> [--verify <path>]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.
 
-languages: zig, rust (rules only, for now)";
+languages: zig, rust, python, typescript (and javascript), swift";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -58,6 +62,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "lint" => lint::command(&registry, rest),
         Some((command, rest)) if command == "baseline" => lint::baseline_command(&registry, rest),
         Some((command, rest)) if command == "check" => check::command(&registry, rest),
+        Some((command, rest)) if command == "report" => triage::command(&registry, rest),
         Some((command, rest)) if command == "callgraph" => callgraph::command(&registry, rest),
         Some((command, rest)) if command == "mutate" => mutate::command(&registry, rest),
         Some((command, rest)) if command == "fuzz" => fuzz::command(rest),

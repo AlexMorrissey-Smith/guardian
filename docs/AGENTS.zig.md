@@ -396,6 +396,7 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | `guardian callgraph`      | Recursion across files, stack arrays and the deepest call chain              |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project; `--changed` keeps only changed functions |
 | `guardian fuzz [--runs n]` | The fuzz tests, for `n` inputs each (default 100,000) |
+| `guardian report`          | The findings ranked as a plan of work, in `.guardian/report.md` |
 | `guardian baseline`       | Records today's counts in `guardian-baseline.txt`                            |
 | `zig build test`          | The project's own tests: the fast loop while you work                        |
 

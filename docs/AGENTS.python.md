@@ -395,6 +395,7 @@ Each behavior change gets the tests that apply:
 | `guardian callgraph`                    | Recursion across modules, from the source                                                          |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project                                                |
 | `guardian fuzz [--runs n]`              | The fuzz tests                                                                                     |
+| `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
 | `python -m pytest`                              | The project's tests: the fast loop while you work                                                  |
 

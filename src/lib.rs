@@ -21,3 +21,4 @@ pub mod registry;
 pub mod report;
 #[cfg(test)]
 mod testing;
+pub mod triage;

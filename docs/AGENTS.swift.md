@@ -398,6 +398,7 @@ Each behavior change gets the tests that apply:
 | `guardian callgraph`                    | Recursion across files, from the source                                                            |
 | `guardian mutate [--changed] [file...]` | Mutation testing of core files, in parallel copies of the package                                  |
 | `guardian fuzz [--runs n]`              | The fuzz tests                                                                                     |
+| `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
 | `swift test`                            | The project's tests: the fast loop while you work                                                  |
 

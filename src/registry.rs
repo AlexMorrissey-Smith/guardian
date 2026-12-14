@@ -15,6 +15,32 @@ pub enum Kind {
     Suggestion,
 }
 
+/// What a finding costs if it stays, most first.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    /// The program can misbehave: unhandled errors, undefined behaviour, races, failing
+    /// checks, changes no test notices.
+    Breaks,
+    /// The code is harder to bound, test or change: length, recursion, globals.
+    Structure,
+    /// The code is harder to read: line length, names, conditions.
+    Style,
+}
+
+/// What fixing a finding takes, least first.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// A tool fixes it: the language's formatter.
+    Auto,
+    /// The same small edit at every site.
+    Mechanical,
+    /// It needs a decision.
+    #[default]
+    Design,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -25,6 +51,11 @@ pub struct Entry {
     pub title: String,
     /// What to do instead, as one line. The analyser prints it with each finding.
     pub hint: String,
+    /// What breaking it costs: `guardian report` ranks by this first.
+    pub tier: Tier,
+    /// What fixing it takes, unless the language says otherwise.
+    #[serde(default)]
+    pub effort: Effort,
     /// Suggestions only: the rules this one protects.
     #[serde(default)]
     pub protects: Vec<String>,
@@ -82,6 +113,8 @@ pub struct Commands {
     pub baseline: String,
     /// The project's own tests: guardian runs them, but the project owns them.
     pub unit: String,
+    /// Fixes what the formatting step reports.
+    pub format: String,
 }
 
 /// A compiler linter's settings, such as Clippy's: the lint levels guardian passes, its
@@ -113,6 +146,9 @@ pub struct LanguageInfo {
     /// Function-name prefixes that mark setup code, which may allocate (R3).
     pub setup_prefixes: Vec<String>,
     pub commands: Commands,
+    /// The effort a fix takes in this language, where it differs from the entry's.
+    #[serde(default)]
+    pub effort: std::collections::BTreeMap<String, Effort>,
     /// The compiler linter `guardian check` runs, for languages that have one.
     #[serde(default)]
     pub lints: Option<LintSettings>,
@@ -282,8 +318,17 @@ pub fn load() -> Result<Registry, RegistryError> {
     validate(&registry.entries)?;
     validate_limits(&registry.limits)?;
     for language in Language::ALL {
-        if let Some(lints) = &registry.language(language).lints {
+        let info = registry.language(language);
+        if let Some(lints) = &info.lints {
             validate_lints(&registry.entries, lints)?;
+        }
+        for id in info.effort.keys() {
+            if registry.find(id).is_none() {
+                return Err(RegistryError::UnknownLintId {
+                    lint: format!("{} effort", info.name),
+                    id: id.clone(),
+                });
+            }
         }
     }
     Ok(registry)
@@ -405,6 +450,8 @@ mod tests {
             kind,
             title: "title".to_owned(),
             hint: "hint".to_owned(),
+            tier: Tier::Structure,
+            effort: Effort::Design,
             protects: protects
                 .iter()
                 .map(|&protected| protected.to_owned())

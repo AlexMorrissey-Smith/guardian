@@ -143,8 +143,42 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
     - A new package passes its own `check` (strict build, format, tests in debug and release, call graph) in about 9 s cold, and a CLI test keeps it so. The pre-commit hook runs `swift format lint --strict` on the staged files and `guardian lint --changed`.
 7. **Xcode projects:** build roots and `check` through `xcodebuild` for apps with no package.
 
+## Now: `guardian report`
+
+`check` lists everything it found, in the order the steps ran: on Cycle, 83 build lines that come from about three causes. `report` reads what guardian already records and turns it into a ranked plan of work.
+
+### Decisions
+
+- **No slow step runs again.** Lint and the call graph run fresh (well under a second); the build, tests, mutation testing and fuzzing come from the last `check`, each labelled with its commit and how far behind HEAD it is. `--refresh` runs `check` first.
+- **It informs; it never fails.** `check` is the gate, so `report` exits 0 whatever it finds, unless it can't run.
+- **Counts per tier, no single score.** A score invites gaming the number instead of fixing the cause.
+- **Deterministic.** Suggestions come from rules in guardian, never a model; an agent reads `report.md` and works through it.
+- **A snapshot per run**, in `.guardian/history/`, so the trend compares this run with the last.
+
+### What it does
+
+- **Group by root cause:** findings with the same rule, compiler group or lint, and message pattern (names and numbers taken out) are one item, with its count, its files, and its first sites.
+- **Tier by consequence**, from the registry: _breaks_ (failing tests, R7 unchecked errors, R21 undefined behaviour, R25 data races, surviving mutants), _structure_ (R1, R4, R5, R6, R9 and the like), _style_ (R11, naming).
+- **Tag by effort**, from the registry per language: _auto_ (a tool fixes it: `swift format`, `cargo fmt`, `ruff format`), _mechanical_ (the same small edit at every site), _design_ (needs a decision).
+- **Order:** breaks first, then by effort (auto, mechanical, design), then by count. The order is the work plan.
+- **Hotspots:** files by finding density times git churn (commits in the last 90 days).
+- **Suggestions:** survivors grouped by function, parsers with no `fuzz…` test, a missing or empty heap test, one pattern across many files told once with its hint, exceptions with weak or stale reasons, baseline progress.
+- **Output:** a terminal summary of about 20 lines, `.guardian/report.md` in full, and `--json`.
+
+### Phases
+
+1. **Triage:** gather (fresh lint, the last `check`'s steps), group by root cause, the registry's tiers and effort tags, the terminal summary and `report.md`. Also: `guardian --help` lists Swift. **Done.**
+    - The call graph isn't run again after all: for Zig and Rust it needs a build. It comes from the last check, with the other slow steps; how current that check is comes from its fingerprint, so `current` means the source is exactly what was checked.
+    - Each entry has a `tier`; `effort` defaults to `design`, an entry can say `mechanical`, and a language can override per ID (Swift's R21: its compiler offers a fix-it). The formatter's layout findings (R11 from the format step) are `auto`, one item with the language's new `format` command as its fix; its other lints are mechanical, and those guardian maps to no rule are style.
+    - A cause is the ID, the step, and the message with quoted text and numbers taken out. Messages that name things without quotes differ in one word, and a second pass merges those (`fn … takes an Allocator`).
+    - On a copy of Cycle: 814 findings in 32 items, in 0.16 s. The first items are the build's 70 unmarked unsafe expressions (mechanical) and its concurrency errors; the formatter's 111 layout findings are one item, fixed by its command in 0.45 s. On guardian's own repo, the fixtures' deliberate findings make 163 items.
+2. **Hotspots and audits:** git churn, mutation survivors by function, the exception audit and baseline progress.
+3. **Trend:** snapshots in `.guardian/history/`, new and fixed since the last report, and `--json`.
+4. **Suggestions:** fuzz tests for parsers, heap tests, repeated patterns.
+
 ## Next
 
+- **Swift phase 7** (Xcode projects), above.
 - **C:** per-file checks on a parser (tree-sitter-c or clang), compiler warnings and sanitizers mapped onto IDs as Clippy's are, and the IR call graph from clang. `/Volumes/Code/c-guardrails` is retired at the end.
 
 ## Known gaps and possible follow-ups

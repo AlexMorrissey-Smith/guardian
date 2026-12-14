@@ -202,6 +202,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | `guardian callgraph`                    | Recursion across files and through traits, stack arrays, the deepest call chain                    |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project                                                |
 | `guardian fuzz [--runs n]`              | The fuzz tests                                                                                     |
+| `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                  |
 | `cargo test`                            | The project's tests in `dev`: the fast loop while you work                                         |
 | `cargo +nightly miri test`              | Checks `unsafe` code for undefined behavior. Required with an R9 exception                         |

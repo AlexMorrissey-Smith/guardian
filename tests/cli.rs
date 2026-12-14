@@ -150,6 +150,38 @@ fn lint_reports_findings_and_honours_the_baseline() {
 }
 
 /// `lint --changed` holds changed lines to every rule and leaves old lines alone.
+/// `report` informs and never fails: it lints the whole project, groups what it finds, and
+/// writes the plan, with or without a check to read.
+#[test]
+fn report_ranks_findings_and_never_fails() {
+    let repo = Repo::new("report");
+    repo.write(
+        "src/a.zig",
+        "// TODO: finish\nvar counter: u32 = 0;\n// TODO: and this\n",
+    );
+    repo.write("src/b.zig", "// TODO: here too\n");
+    let output = repo.guardian(&["report"]);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let summary = stdout(&output);
+    assert!(summary.contains("check: none yet"), "{summary}");
+    assert!(
+        summary.contains("lint: 4 finding(s), no baseline"),
+        "{summary}"
+    );
+    let plan = std::fs::read_to_string(repo.file(".guardian/report.md")).expect("written");
+    let first_r6 = plan
+        .find("### 1. R6 ")
+        .expect("structure comes before style");
+    let todos = plan
+        .find("R20 No new dependencies, no new TODOs: TODO comment")
+        .expect("grouped");
+    assert!(first_r6 < todos, "{plan}");
+    assert!(
+        plan.contains("style · mechanical · 3 in 2 file(s), from `lint`."),
+        "{plan}"
+    );
+}
+
 #[test]
 fn lint_changed_checks_only_changed_lines() {
     let repo = Repo::new("changed");

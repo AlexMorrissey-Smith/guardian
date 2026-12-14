@@ -9,7 +9,7 @@ use std::fmt::{self, Write};
 use std::path::Path;
 
 /// A file's findings, as they will be shown.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FileFindings {
     pub path: String,
     pub findings: Vec<Finding>,
