@@ -5,6 +5,7 @@
 //! added. Every other file is core, under every rule. The layer is per file, so the edit
 //! hook needs no project model, and it is the same in a package and an Xcode project.
 
+pub mod calls;
 mod checks;
 mod syntax;
 pub mod tools;

@@ -110,10 +110,7 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
         crate::registry::Language::TypeScript => {
             return typescript(registry, project, build_root);
         }
-        // Swift's call graph is its phase 4: `language_for` refuses it until then.
-        crate::registry::Language::Swift => {
-            return Err("guardian has no Swift call graph yet".to_owned());
-        }
+        crate::registry::Language::Swift => return swift(registry, project, build_root),
         crate::registry::Language::Zig | crate::registry::Language::Rust => {}
     }
     let paths = crate::languages::emit_ir(language, build_root, &directory)?;
@@ -182,6 +179,17 @@ fn typescript(
 ) -> Result<Outcome, String> {
     use crate::languages::typescript::{calls, tools};
     let paths = tools::sources(project, build_root)?;
+    let files = read_sources(build_root, paths)?;
+    let graph = calls::build(&files);
+    let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);
+    Ok(analyze(&program, &registry.limits, project))
+}
+
+/// Swift's graph, from the package's source. Each function is one frame.
+fn swift(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
+    use crate::languages::swift::calls;
+    let paths =
+        crate::languages::build_sources(project, build_root, crate::registry::Language::Swift)?;
     let files = read_sources(build_root, paths)?;
     let graph = calls::build(&files);
     let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);

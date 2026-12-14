@@ -4,7 +4,7 @@ Power of Ten rules for Zig, Rust and C, with one analyser that runs on any sourc
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig, Rust, Python and TypeScript: the rules, the per-file checks, the compiler-side linters (Clippy; Ruff and mypy), the call graph, mutation testing, fuzzing, `guardian init` and the hooks. Zig and Rust match the old zig-guardrails and rust-guardrails they replace. TypeScript is done too, with tsc, oxlint and oxfmt as its compiler-side tools. Swift is under way, with SwiftUI apps in mind (see PLAN.md): its per-file checks and its strict build, `swift format lint` and tests in `guardian check` are done. C comes after.
+**Status:** done for Zig, Rust, Python and TypeScript: the rules, the per-file checks, the compiler-side linters (Clippy; Ruff and mypy), the call graph, mutation testing, fuzzing, `guardian init` and the hooks. Zig and Rust match the old zig-guardrails and rust-guardrails they replace. TypeScript is done too, with tsc, oxlint and oxfmt as its compiler-side tools. Swift is under way, with SwiftUI apps in mind (see PLAN.md): its per-file checks, its strict build, `swift format lint` and tests in `guardian check`, and its call graph are done. C comes after.
 
 ## Layout
 

@@ -130,7 +130,9 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
     - `swift format lint` runs with a configuration in `.guardian/`: the project's `.swift-format` for the style, or the registry's (tabs, 100 columns), with guardian's rules forced on. The formatter's own findings are R11.
     - `swift test` runs in place, debug and `-c release`, when `Package.swift` has a test target.
     - On a copy of Cycle the check takes 8.7 s cold and 2.4 s warm: 83 build findings, 148 format findings. A copy of EucaKit passes its tests in both builds.
-4. **Call graph** from the source.
+4. **Call graph** from the source. **Done.**
+    - Every file of a package sees every other's declarations, so names resolve across the build with no imports to follow: a nested function, then a member of the enclosing type or its bases (extensions in any file included), then a free function; `self.`, `Self.`, `Type.`, `super.` and `Type(…)` as its initializer. Argument labels pick the overload, as in the per-file R1. The call-matching and callback rules live in `swift::syntax`, shared by both.
+    - On copies of Cycle, Lines, Rift and EucaKit the graph takes 0.1 to 0.2 s. Its cycles are the per-file R1 findings, the tree walks; it finds no cross-file cycle, and reports the deepest chain (5 functions in EucaKit).
 5. **Mutation testing and fuzzing.**
 6. **Integration:** `guardian init swift` and fish `init --swift`. The template is a package with a core library target, a SwiftUI app target that depends on it, a heap test on the core, `.swift-format`, and the shared files.
 7. **Xcode projects:** build roots and `check` through `xcodebuild` for apps with no package.

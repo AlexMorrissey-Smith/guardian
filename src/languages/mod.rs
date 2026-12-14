@@ -170,9 +170,9 @@ pub fn capabilities(language: Language) -> Capabilities {
             mutation: true,
             fuzzing: true,
         },
-        // Swift's call graph is its phase 4, its mutation testing and fuzzing phase 5.
+        // Swift's mutation testing and fuzzing are its phase 5.
         Language::Swift => Capabilities {
-            call_graph: false,
+            call_graph: true,
             mutation: false,
             fuzzing: false,
         },

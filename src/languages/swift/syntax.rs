@@ -138,6 +138,126 @@ pub fn callee<'a>(call: Node<'_>, source: &Source<'a>) -> Option<&'a str> {
     }
 }
 
+/// The arguments a call writes: the labels in its parentheses, `""` for an unlabeled one,
+/// and its trailing closures, whose labels it doesn't always write.
+#[derive(Debug, Default)]
+pub struct Arguments<'a> {
+    pub labels: Vec<&'a str>,
+    pub trailing: usize,
+}
+
+/// A call's arguments, from its `call_suffix`. None for a subscript, `name[key]`.
+pub fn arguments<'a>(suffix: Node<'_>, source: &Source<'a>) -> Option<Arguments<'a>> {
+    if suffix.kind() != "call_suffix" {
+        return None;
+    }
+    let mut found = Arguments::default();
+    let mut cursor = suffix.walk();
+    for part in suffix.named_children(&mut cursor) {
+        match part.kind() {
+            "value_arguments" if source.text_of(part).starts_with('[') => return None,
+            "value_arguments" => {
+                let mut arguments = part.walk();
+                found.labels = part
+                    .named_children(&mut arguments)
+                    .filter(|argument| argument.kind() == "value_argument")
+                    .map(|argument| {
+                        argument
+                            .child_by_field_name("name")
+                            .map_or("", |label| source.text_of(label))
+                    })
+                    .collect();
+            }
+            "lambda_literal" => found.trailing += 1,
+            _ => {}
+        }
+    }
+    Some(found)
+}
+
+/// What a function takes: the label a call writes for each parameter, `""` for none, and
+/// whether a call may leave some out (a default value, or a variadic parameter).
+#[derive(Debug, Default)]
+pub struct Signature<'a> {
+    pub labels: Vec<&'a str>,
+    pub is_flexible: bool,
+}
+
+impl Signature<'_> {
+    /// Whether a call's arguments fit: its labels in order, and as many arguments as
+    /// parameters unless some can be left out.
+    pub fn accepts(&self, arguments: &Arguments<'_>) -> bool {
+        let count = arguments.labels.len() + arguments.trailing;
+        let mut parameters = self.labels.iter();
+        let in_order = arguments
+            .labels
+            .iter()
+            .all(|label| parameters.any(|parameter| parameter == label));
+        let fits = if self.is_flexible {
+            count <= self.labels.len()
+        } else {
+            count == self.labels.len()
+        };
+        in_order && fits
+    }
+}
+
+/// A function's, initializer's or subscript's signature.
+pub fn signature<'a>(declaration: Node<'_>, source: &Source<'a>) -> Signature<'a> {
+    let mut cursor = declaration.walk();
+    let parameters: Vec<Node<'_>> = declaration
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "parameter")
+        .collect();
+    let labels = parameters
+        .iter()
+        .map(|parameter| {
+            let label = parameter
+                .child_by_field_name("external_name")
+                .or_else(|| parameter.child_by_field_name("name"))
+                .map_or("", |label| source.text_of(label));
+            if label == "_" { "" } else { label }
+        })
+        .collect();
+    let is_variadic = parameters
+        .iter()
+        .any(|parameter| source.text_of(*parameter).ends_with("..."));
+    Signature {
+        labels,
+        is_flexible: is_variadic || declaration.child_by_field_name("default_value").is_some(),
+    }
+}
+
+/// Whether a node is in a closure that runs later, not during the call that made it: one
+/// that captures (`[weak self] in`), or one given to `Task` or a dispatch queue. A call from
+/// there back to its function is a callback, not recursion.
+pub fn in_callback(node: Node<'_>, function_start: usize, source: &Source<'_>) -> bool {
+    let mut current = node;
+    for _ in 0..NESTING_MAX {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        if parent.start_byte() < function_start {
+            return false;
+        }
+        if parent.kind() == "lambda_literal" {
+            if parent.child_by_field_name("captures").is_some() {
+                return true;
+            }
+            let deferred = parent
+                .parent()
+                .and_then(|suffix| suffix.parent())
+                .and_then(|call| callee(call, source))
+                .is_some_and(|name| name.starts_with("Task") || name.contains("async"));
+            if deferred {
+                return true;
+            }
+        }
+        current = parent;
+    }
+    false
+}
+
 /// The last part of a dotted name: `asyncAfter` in `DispatchQueue.main.asyncAfter`.
 pub fn last_part(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)

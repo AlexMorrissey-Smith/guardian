@@ -271,13 +271,27 @@ fn has_test_attribute(attrs: &[Attribute]) -> bool {
 
 /// The identifier words in a type, path or expression: `Box<dyn Error>` gives Box, dyn, Error.
 fn words(tokens: &impl ToTokens) -> Vec<String> {
-    let text = tokens.to_token_stream().to_string();
-    let parts = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
-    parts
-        .filter(|word| !word.is_empty())
-        .map(str::to_owned)
-        .collect()
+    // Identifiers only: a doc comment is a `#[doc = "…"]` string, and the words in it, or in
+    // any string, aren't code.
+    let mut found = Vec::new();
+    let mut pending = vec![tokens.to_token_stream()];
+    for _ in 0..TOKEN_GROUPS_MAX {
+        let Some(stream) = pending.pop() else {
+            return found;
+        };
+        for tree in stream {
+            match tree {
+                proc_macro2::TokenTree::Ident(ident) => found.push(ident.to_string()),
+                proc_macro2::TokenTree::Group(group) => pending.push(group.stream()),
+                proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+            }
+        }
+    }
+    found
 }
+
+/// More nested groups of tokens than any real item has.
+const TOKEN_GROUPS_MAX: usize = 1_000_000;
 
 /// A function being visited. Functions nest, so the visitor keeps a stack of these.
 #[derive(Debug, Default)]

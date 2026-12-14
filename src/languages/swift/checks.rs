@@ -107,10 +107,8 @@ struct Function<'a> {
     /// A view's `body`, or a `ViewModifier`'s `body(content:)`, in the UI layer.
     is_view_body: bool,
     assertion_count: usize,
-    /// The argument labels it takes, `""` for an unlabeled one.
-    labels: Vec<&'a str>,
-    /// Whether a call may leave arguments out: a default value, or a variadic parameter.
-    is_flexible: bool,
+    /// The argument labels it takes, and whether a call may leave some out.
+    signature: syntax::Signature<'a>,
     /// The calls it makes to a bare name, or through `self`.
     calls: Vec<Call<'a>>,
     /// Whether a statement before this point changed a property of `self`, for S18.
@@ -122,10 +120,7 @@ struct Function<'a> {
 struct Call<'a> {
     name: &'a str,
     through_self: bool,
-    /// The labels of the arguments in parentheses, `""` for an unlabeled one.
-    labels: Vec<&'a str>,
-    /// Trailing closures, whose labels the call doesn't always write.
-    trailing: usize,
+    arguments: syntax::Arguments<'a>,
 }
 
 /// Where a function stands for S18: a `throw` after a change to `self` is reported once.
@@ -444,8 +439,7 @@ impl<'a, 'r> Checker<'a, 'r> {
             is_test,
             is_view_body,
             assertion_count: 0,
-            labels: self.parameter_labels(node),
-            is_flexible: self.is_flexible(node),
+            signature: syntax::signature(node, self.source),
             calls: Vec::new(),
             self_state: SelfState::Unchanged,
         });
@@ -459,32 +453,6 @@ impl<'a, 'r> Checker<'a, 'r> {
         if !is_test {
             self.check_parameters(node);
         }
-    }
-
-    /// The labels a call writes for each of a function's parameters, `""` for none.
-    fn parameter_labels(&self, node: Node<'_>) -> Vec<&'a str> {
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .filter(|child| child.kind() == "parameter")
-            .map(|parameter| {
-                let label = parameter
-                    .child_by_field_name("external_name")
-                    .or_else(|| parameter.child_by_field_name("name"))
-                    .map_or("", |label| self.text(label));
-                if label == "_" { "" } else { label }
-            })
-            .collect()
-    }
-
-    /// Whether a call may leave out some of a function's arguments: one has a default
-    /// value, or is variadic.
-    fn is_flexible(&self, node: Node<'_>) -> bool {
-        let has_default = node.child_by_field_name("default_value").is_some();
-        let mut cursor = node.walk();
-        has_default
-            || node
-                .named_children(&mut cursor)
-                .any(|child| child.kind() == "parameter" && self.text(child).ends_with("..."))
     }
 
     /// R15, S7, S11 and S9 on a function's parameters.
@@ -661,35 +629,15 @@ impl<'a, 'r> Checker<'a, 'r> {
         let Some(index) = self.current_function() else {
             return;
         };
-        if self.in_callback(function, self.functions[index].start) {
+        if syntax::in_callback(function, self.functions[index].start, self.source) {
             return;
         }
-        let Some(suffix) = function.next_named_sibling() else {
+        let Some(arguments) = function
+            .next_named_sibling()
+            .and_then(|suffix| syntax::arguments(suffix, self.source))
+        else {
             return;
         };
-        let mut labels = Vec::new();
-        let mut trailing = 0;
-        let mut cursor = suffix.walk();
-        for part in suffix.named_children(&mut cursor) {
-            match part.kind() {
-                // `name[key]` is a subscript, not a call.
-                "value_arguments" if self.text(part).starts_with('[') => return,
-                "value_arguments" => {
-                    let mut arguments = part.walk();
-                    labels = part
-                        .named_children(&mut arguments)
-                        .filter(|argument| argument.kind() == "value_argument")
-                        .map(|argument| {
-                            argument
-                                .child_by_field_name("name")
-                                .map_or("", |label| self.text(label))
-                        })
-                        .collect();
-                }
-                "lambda_literal" => trailing += 1,
-                _ => {}
-            }
-        }
         let call = match function.kind() {
             "simple_identifier" => Some((self.text(function), false)),
             "navigation_expression" => {
@@ -710,40 +658,9 @@ impl<'a, 'r> Checker<'a, 'r> {
             self.functions[index].calls.push(Call {
                 name,
                 through_self,
-                labels,
-                trailing,
+                arguments,
             });
         }
-    }
-
-    /// Whether a node is in a closure that runs later, not during the call that made it: one
-    /// that captures (`[weak self] in`), or one given to `Task` or a dispatch queue. A call
-    /// from there back to its function is a callback, not recursion.
-    fn in_callback(&self, node: Node<'_>, function_start: usize) -> bool {
-        let mut current = node;
-        for _ in 0..NESTING_MAX {
-            let Some(parent) = current.parent() else {
-                return false;
-            };
-            if parent.start_byte() < function_start {
-                return false;
-            }
-            if parent.kind() == "lambda_literal" {
-                if parent.child_by_field_name("captures").is_some() {
-                    return true;
-                }
-                let deferred = parent
-                    .parent()
-                    .and_then(|suffix| suffix.parent())
-                    .and_then(|call| syntax::callee(call, self.source))
-                    .is_some_and(|name| name.starts_with("Task") || name.contains("async"));
-                if deferred {
-                    return true;
-                }
-            }
-            current = parent;
-        }
-        false
     }
 
     /// R5, R12 and R20: assertions, assertions that can't fail, and stubs.
@@ -1373,25 +1290,10 @@ impl<'a, 'r> Checker<'a, 'r> {
     }
 }
 
-/// Whether a call's arguments fit a function's parameters: its labels in order, and as
-/// many arguments as parameters unless some can be left out. `self.init(…)` delegates to
+/// Whether a call's arguments fit a function's parameters. `self.init(…)` delegates to
 /// another initializer, which Swift checks for cycles itself.
 fn accepts(function: &Function<'_>, call: &Call<'_>) -> bool {
-    if call.name == "init" {
-        return false;
-    }
-    let count = call.labels.len() + call.trailing;
-    let mut parameters = function.labels.iter();
-    let in_order = call
-        .labels
-        .iter()
-        .all(|label| parameters.any(|parameter| parameter == label));
-    let fits = if function.is_flexible {
-        count <= function.labels.len()
-    } else {
-        count == function.labels.len()
-    };
-    in_order && fits
+    call.name != "init" && function.signature.accepts(&call.arguments)
 }
 
 /// A limit from the registry, as a count.
