@@ -774,7 +774,7 @@ zig = "`lint`: `else` in an error switch"
 rust = "`lint`: `Err(_) =>`"
 python = "`lint`: `except Exception`"
 typescript = "`lint`: a `catch` that never rethrows"
-swift = "`lint`: a `catch` that never rethrows, `default:` over an enum"
+swift = "`lint`: `default:` over an enum"
 c = "`tidy`: `default:`"
 
 [[entries]]
@@ -850,7 +850,7 @@ kind = "suggestion"
 title = "A delay that waits for something it doesn't name"
 hint = "Await the event itself; where a delay must stay, say what it waits for."
 protects = ["R25"]
-swift = "`lint`: `DispatchQueue.main.asyncAfter`, `Task.sleep` before UI work"
+swift = "`lint`: `DispatchQueue.main.asyncAfter`"
 
 [[entries]]
 id = "S25"

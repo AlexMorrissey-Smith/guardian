@@ -26,7 +26,7 @@
 
 ### R1
 
-- That includes recursion through closures and protocol methods, which the call graph can't always follow. It follows plain calls, `self.`, initializers and extensions across files. A closure's calls count as the calls of the function it is written in.
+- That includes recursion through closures and protocol methods, which the call graph can't always follow. It follows plain calls, `self.`, initializers and extensions across files. A closure's calls count as the calls of the function it is written in, unless the closure runs later: one that captures (`[weak self] in`), or one given to `Task` or a dispatch queue. A call back from there is a callback, not recursion.
 - An `indirect enum` is fine: Swift frees it without your code recursing. Walking it recursively is not: walk it with an explicit stack.
 
 ```swift

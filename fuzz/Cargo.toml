@@ -65,3 +65,10 @@ path = "fuzz_targets/typescript_lint.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "swift_lint"
+path = "fuzz_targets/swift_lint.rs"
+test = false
+doc = false
+bench = false

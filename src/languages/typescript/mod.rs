@@ -98,7 +98,7 @@ fn check_directives(text: &str, comments: &[Comment<'_>], findings: &mut Vec<Fin
 }
 
 /// Whether the text has `R<n> exception:` or `S<n> exception:`.
-fn has_exception_marker(text: &str) -> bool {
+pub(crate) fn has_exception_marker(text: &str) -> bool {
     text.match_indices(" exception:").any(|(at, _)| {
         let id = text[..at]
             .rsplit(|c: char| !c.is_ascii_alphanumeric())

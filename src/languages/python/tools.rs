@@ -276,7 +276,10 @@ pub fn format_command(
     if !has_own_ruff_config(build_root) {
         argv.push("--isolated".to_owned());
         // The settings the formatter reads: line length, indentation and `format.*`.
-        let formatting = lints.config.iter().filter(|(key, _)| !key.starts_with("lint."));
+        let formatting = lints
+            .config
+            .iter()
+            .filter(|(key, _)| !key.starts_with("lint."));
         for (key, value) in formatting {
             argv.extend(["--config".to_owned(), format!("{key} = {value}")]);
         }

@@ -597,13 +597,21 @@ mod tests {
         assert!(!text.contains(FIRST_MARKER));
         let r3 = &text[text.find("### R3:").expect("R3")..text.find("### R4:").expect("R4")];
         assert!(r3.contains("holds in core code"), "{r3}");
-        assert!(!r3.contains("**Why:**"), "the core R3 text is replaced: {r3}");
+        assert!(
+            !r3.contains("**Why:**"),
+            "the core R3 text is replaced: {r3}"
+        );
         assert!(text.contains("### R26: Describing a view changes nothing"));
         assert!(text.contains("### R21: No undefined behavior"));
         assert!(text.contains("### SwiftUI"));
         assert!(!text.contains("```ts"));
         assert!(!text.contains("```rust"));
-        for other in [Language::Zig, Language::Rust, Language::Python, Language::TypeScript] {
+        for other in [
+            Language::Zig,
+            Language::Rust,
+            Language::Python,
+            Language::TypeScript,
+        ] {
             let rendered = render(&registry, other).expect("renders");
             assert!(!rendered.contains("### R26"), "{other:?}");
             assert!(!rendered.contains("### R21"), "{other:?}");

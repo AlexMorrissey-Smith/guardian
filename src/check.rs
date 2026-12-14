@@ -183,7 +183,10 @@ fn run_in<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
 ) -> bool {
     let shown: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
     eprintln!("guardian: {}", shown.join(" "));
-    let log = Project::containing(root).root.join(STEP_LOGS).join(format!("{name}.log"));
+    let log = Project::containing(root)
+        .root
+        .join(STEP_LOGS)
+        .join(format!("{name}.log"));
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -484,7 +487,10 @@ pub fn failure_detail(log: &Path, silent: Option<std::time::Duration>) -> String
         );
     }
     text.push_str(&failure_text(&output));
-    append(&mut text, format_args!("    full output: {}\n", log.display()));
+    append(
+        &mut text,
+        format_args!("    full output: {}\n", log.display()),
+    );
     text
 }
 
@@ -496,14 +502,20 @@ pub fn failure_text(output: &str) -> String {
         .filter(|line| crate::languages::is_failure_line(line))
         .collect();
     if !failed.is_empty() {
-        append(&mut text, format_args!("    failed tests ({}):\n", failed.len()));
+        append(
+            &mut text,
+            format_args!("    failed tests ({}):\n", failed.len()),
+        );
         for line in failed.iter().take(FAILED_TESTS_SHOWN_MAX) {
             append(&mut text, format_args!("      {}\n", line.trim()));
         }
         if failed.len() > FAILED_TESTS_SHOWN_MAX {
             append(
                 &mut text,
-                format_args!("      ... and {} more\n", failed.len() - FAILED_TESTS_SHOWN_MAX),
+                format_args!(
+                    "      ... and {} more\n",
+                    failed.len() - FAILED_TESTS_SHOWN_MAX
+                ),
             );
         }
     }

@@ -620,7 +620,10 @@ pub fn summarize(
             .unwrap_or_else(|| tally.path.clone());
         if let Some(reason) = &tally.skipped {
             let first = reason.lines().next().unwrap_or_default();
-            append(&mut summary, format_args!("mutate {path}: skipped: {first}\n"));
+            append(
+                &mut summary,
+                format_args!("mutate {path}: skipped: {first}\n"),
+            );
             files.push(FileFindings {
                 path,
                 findings: Vec::new(),

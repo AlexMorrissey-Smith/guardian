@@ -117,7 +117,13 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
     - `swift::layer` reads a file's imports: SwiftUI, AppKit, UIKit or WatchKit, however the import is written, puts it in the UI layer.
     - The nearest `Package.swift` is the build root; a package inside another builds alone. `Package.swift` itself isn't linted, as `build.zig` isn't.
     - `lint` checks only line length until phase 2, and every whole-project step is off until its phase. On a copy of Cycle, `check` passes with each step marked skipped.
-2. **Per-file checks** on tree-sitter-swift, both layers, with exceptions, fixtures, the corpus run and fuzz targets.
+2. **Per-file checks** on tree-sitter-swift, both layers, with exceptions, fixtures, the corpus run and fuzz targets. **Done.**
+    - One walk of the tree per file, as for TypeScript, with what needs the whole file (lengths, assertion density, recursion, error cases nothing throws, timers nothing stops) judged at the end. Exceptions are `// <ID> exception:` comments; `swift-format-ignore` must name its rules and an exception (R10).
+    - A view's `body` and a `ViewModifier`'s `body(content:)` are exempt from R5 and are R26's subject. A view builder can't hold a bare assignment, `Task { }` or `print()`, so inside a closure only `let _ = …` counts as describing the view, and a closure with statements is an event handler.
+    - R1 within a file matches calls by name and argument labels, prefers a nested function, then a member of the same type (extensions included), then a free function. A closure that runs later (it captures, or is given to `Task` or a dispatch queue) is a callback, not recursion. Overloads that differ only by type aren't told apart: the call goes to the others.
+    - A file with top-level statements is a script, like `main.swift`: its `var`s are locals, and it may print.
+    - The corpus (copies of Cycle, Lines, Rift and Euca, 382 files) lints in 0.02 to 0.03 s per app. After the false positives the run found were fixed (callbacks as recursion, `Binding { } set: { }` and `RealityView { } update: { }` as describing, script locals as globals, subscripts as calls), what remains is real: tree walks by recursion, `AnyView`, unprivate `@State`, `.shared` in views, force unwraps. R9's stored closures in model types are the most frequent finding after R11 and R5 (24 in Cycle, 59 in Rift), as the rules intend.
+    - The 1 s wall time seen in phase 1 was macOS checking a newly built binary on its first launch; later runs take 0.02 s.
 3. **Check-time tools:** `swift build` with the strict flags and the diagnostic-to-ID map, `swift format lint`, and `swift test` in debug and release.
 4. **Call graph** from the source.
 5. **Mutation testing and fuzzing.**

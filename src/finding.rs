@@ -69,6 +69,12 @@ impl<'a> Exceptions<'a> {
         }
     }
 
+    /// The exceptions in a Swift file: comments and attributes as in TypeScript, and
+    /// file-wide ones are the comments before the first declaration.
+    pub fn swift(text: &'a str) -> Exceptions<'a> {
+        Exceptions::typescript(text)
+    }
+
     /// The exceptions in a TypeScript or JavaScript file. File-wide ones are the comments
     /// before the first statement, after any `#!` line and `"use strict"`.
     pub fn typescript(text: &'a str) -> Exceptions<'a> {

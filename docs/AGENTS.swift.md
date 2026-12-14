@@ -102,7 +102,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 - No recursion, direct or indirect. Use a loop over an explicit stack of fixed size.
 
-- That includes recursion through closures and protocol methods, which the call graph can't always follow. It follows plain calls, `self.`, initializers and extensions across files. A closure's calls count as the calls of the function it is written in.
+- That includes recursion through closures and protocol methods, which the call graph can't always follow. It follows plain calls, `self.`, initializers and extensions across files. A closure's calls count as the calls of the function it is written in, unless the closure runs later: one that captures (`[weak self] in`), or one given to `Task` or a dispatch queue. A call back from there is a callback, not recursion.
 - An `indirect enum` is fine: Swift frees it without your code recursing. Walking it recursively is not: walk it with an explicit stack.
 
 ```swift
@@ -378,11 +378,11 @@ Each behavior change gets the tests that apply:
 | S11 | R8, R9   | A parameter whose type accepts anything                       | `lint`: a parameter typed `Any` or `AnyObject`                                   |
 | S13 | R20      | Printing outside a test                                       | `lint`: `print`, `debugPrint` and `dump` outside tests                           |
 | S15 | R5, R10  | A code change that no test or assertion notices               | `mutate`                                                                         |
-| S16 | R7       | A catch-all over errors or enum values                        | `lint`: a `catch` that never rethrows, `default:` over an enum                   |
+| S16 | R7       | A catch-all over errors or enum values                        | `lint`: `default:` over an enum                                                  |
 | S17 | R7       | A declared error nothing produces                             | `lint`: an `Error` case nothing throws                                           |
 | S18 | R7, R24  | A failure path that leaves state half-changed                 | `lint`: a `throw` after a change to `self`                                       |
 | S23 | R7       | Indexing or slicing that can panic                            | Review: `array[index]` traps; `indices.contains` first where the index is input  |
-| S24 | R25      | A delay that waits for something it doesn't name              | `lint`: `DispatchQueue.main.asyncAfter`, `Task.sleep` before UI work             |
+| S24 | R25      | A delay that waits for something it doesn't name              | `lint`: `DispatchQueue.main.asyncAfter`                                          |
 | S25 | R3, R5   | Logic in a file that imports a UI framework                   | `lint`: a type that isn't a view, with a function longer than the trivial length |
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.

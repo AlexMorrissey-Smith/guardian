@@ -1,10 +1,102 @@
-//! Swift: which layer a file is in. The per-file checks, on tree-sitter-swift, come in
-//! Swift's phase 2.
+//! Swift's per-file checks, on tree-sitter-swift, and which layer a file is in.
 //!
 //! A file that imports a UI framework is in the UI layer, where the rules a declarative UI
 //! can't keep are relaxed (R3, R5 in a view's `body`, S8, S19) and `SwiftUI`'s own (R26) are
 //! added. Every other file is core, under every rule. The layer is per file, so the edit
 //! hook needs no project model, and it is the same in a package and an Xcode project.
+
+mod checks;
+mod syntax;
+
+use crate::finding::Finding;
+use crate::languages::Comment;
+use crate::registry::Registry;
+
+/// Every comment and finding in one Swift file. Findings in regions the parser couldn't read
+/// are dropped: guardian doesn't guess at code it can't see.
+pub fn check<'a>(
+    registry: &Registry,
+    path: &str,
+    text: &'a str,
+) -> (Vec<Comment<'a>>, Vec<Finding>) {
+    let Some(tree) = syntax::parse(text) else {
+        return (Vec::new(), Vec::new());
+    };
+    let root = tree.root_node();
+    let source = syntax::Source::new(text);
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut checker = checks::Checker::new(
+        &source,
+        &registry.limits,
+        layer(text),
+        is_test_file(path),
+        name == "main.swift" || is_script(root),
+    );
+    checker.walk(root);
+    checker.finish();
+    let unparsed = syntax::unparsed_lines(root);
+    let mut findings = checker.findings;
+    check_directives(&checker.comments, &mut findings);
+    findings.retain(|finding| {
+        finding.whole_file || !unparsed.get(finding.line).copied().unwrap_or(false)
+    });
+    (checker.comments, findings)
+}
+
+/// Whether a file runs code at its top level, as a script does: its top-level `var`s are
+/// the script's locals, and it may print.
+fn is_script(root: tree_sitter::Node<'_>) -> bool {
+    let mut cursor = root.walk();
+    root.named_children(&mut cursor).any(|child| {
+        let kind = child.kind();
+        !kind.ends_with("_declaration")
+            && !["comment", "multiline_comment", "ERROR"].contains(&kind)
+            && !kind.starts_with("directive")
+    })
+}
+
+/// Test code: a file under a `Tests` folder, or named `…Tests.swift` or `…Test.swift`.
+pub fn is_test_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.split('/')
+        .any(|part| part.ends_with("Tests") && !part.contains('.'))
+        || name.ends_with("Tests.swift")
+        || name.ends_with("Test.swift")
+}
+
+/// R10: a `swift-format-ignore` must name the swift-format rules it silences, and say which
+/// guardian rule it is an exception to. `swift-format-ignore-file` silences the formatter for
+/// the whole file, and needs the same.
+fn check_directives(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
+    for comment in comments {
+        let body = comment
+            .text
+            .trim_start_matches('/')
+            .trim_start_matches('*')
+            .trim_start();
+        let Some(rest) = body.strip_prefix("swift-format-ignore") else {
+            continue;
+        };
+        let rest = rest.strip_prefix("-file").unwrap_or(rest);
+        let names_rules = rest.strip_prefix(':').is_some_and(|rules| {
+            rules
+                .split("--")
+                .next()
+                .is_some_and(|rules| !rules.trim().is_empty())
+        });
+        let has_exception = crate::languages::typescript::has_exception_marker(rest);
+        if !names_rules || !has_exception {
+            let message =
+                "`swift-format-ignore` must name its rules and an `<ID> exception: <reason>`";
+            findings.push(Finding::at(
+                "R10",
+                comment.line,
+                comment.column,
+                message.to_owned(),
+            ));
+        }
+    }
+}
 
 /// The frameworks whose import puts a file in the UI layer.
 const UI_FRAMEWORKS: [&str; 4] = ["SwiftUI", "AppKit", "UIKit", "WatchKit"];

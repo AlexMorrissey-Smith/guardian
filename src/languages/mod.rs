@@ -426,9 +426,7 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
         // One parse gives Python's comments and its findings.
         Language::Python => python::check(registry, path, text),
         Language::TypeScript => typescript::check(registry, path, text),
-        // Swift's checks, comments included, come in its phase 2: until then, the shared
-        // line-length check only.
-        Language::Swift => (Vec::new(), Vec::new()),
+        Language::Swift => swift::check(registry, path, text),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
@@ -436,7 +434,8 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
     let exceptions = match language {
         Language::Python => Exceptions::python(text),
         Language::TypeScript => Exceptions::typescript(text),
-        Language::Zig | Language::Rust | Language::Swift => Exceptions::new(text),
+        Language::Swift => Exceptions::swift(text),
+        Language::Zig | Language::Rust => Exceptions::new(text),
     };
     findings.retain(|finding| !exceptions.waives(finding.id, finding.line));
     findings.sort_by_key(|finding| (finding.line, finding.column));
@@ -669,6 +668,21 @@ mod tests {
 
     /// Every Rust fixture, taken from rust-guardrails' tests, gets exactly the legacy
     /// `cargo xtask tidy`'s findings, by line and ID.
+    /// Every Swift check against fixtures marked by hand: each `// ← ID` in a `.swift` file
+    /// is one finding its line must give, listed in its `.expected` file, and no others.
+    #[test]
+    fn swift_fixtures_match_their_expectations() {
+        let (checked, failures) =
+            fixture_failures(Language::Swift, "swift", "Sources/Fixture/Fixture.swift");
+        assert!(checked >= 20, "only {checked} fixtures found");
+        assert!(
+            failures.is_empty(),
+            "{} fixture(s) differ:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     /// Every Python check against fixtures marked by hand: each `.expected` file lists the
     /// line and ID of every finding its `.py` file must give, and no others.
     #[test]
@@ -937,6 +951,69 @@ mod tests {
             let text = random.mutate(&fixtures[fixture], &PIECES);
             let lines = text.lines().count() + 1;
             for finding in lint(&registry, Language::TypeScript, path, &text) {
+                assert!(
+                    (1..=lines).contains(&finding.line),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+                assert!(finding.column >= 1, "GUARDIAN_SEED={seed}: {finding:?}");
+                assert!(
+                    registry.find(finding.id).is_some(),
+                    "GUARDIAN_SEED={seed}: {finding:?}"
+                );
+            }
+        }
+    }
+
+    /// Seeded random edits of every Swift fixture, through tree-sitter-swift and the checks,
+    /// in both layers: nothing panics, every finding points inside the file at a registered
+    /// ID.
+    #[test]
+    fn fuzz_swift_lint() {
+        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        const PIECES: [&str; 18] = [
+            "func ",
+            "struct V: View ",
+            "{",
+            "}",
+            "(",
+            ")",
+            "\"",
+            "\\(",
+            "//",
+            "/*",
+            "\n",
+            "import SwiftUI\n",
+            "try! ",
+            "!",
+            "var body: some View ",
+            "while true ",
+            "precondition(",
+            "catch ",
+        ];
+        const PATHS: [&str; 3] = ["Sources/a.swift", "Tests/a.swift", "main.swift"];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/swift");
+        let fixtures: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|found| found == "swift")
+            })
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect();
+        let base = fuzz_seed();
+        for run in 0..fuzz_runs() {
+            let seed = base.wrapping_add(run);
+            let mut random = Random::new(seed);
+            let fixture = random.below(fixtures.len());
+            let path = PATHS[random.below(PATHS.len())];
+            let text = random.mutate(&fixtures[fixture], &PIECES);
+            let lines = text.lines().count() + 1;
+            for finding in lint(&registry, Language::Swift, path, &text) {
                 assert!(
                     (1..=lines).contains(&finding.line),
                     "GUARDIAN_SEED={seed}: {finding:?}"

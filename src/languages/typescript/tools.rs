@@ -569,7 +569,8 @@ mod tests {
     #[test]
     fn tsconfig_takes_the_registry_flags() {
         let registry = crate::registry::load().expect("the shipped registry is valid");
-        let template = "{\"compilerOptions\": {\"noEmit\": true, \"FLAGS\": true}, \"include\": [\"src\"]}";
+        let template =
+            "{\"compilerOptions\": {\"noEmit\": true, \"FLAGS\": true}, \"include\": [\"src\"]}";
         let text = tsconfig(&registry, template).expect("renders");
         let config: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         let options = &config["compilerOptions"];
