@@ -28,7 +28,12 @@ pub fn fuzz_commands(root: &Path, files: &[(PathBuf, String)], runs: u64) -> Vec
         .filter(|(_, text)| has_fuzz_test(text))
         .map(|(path, _)| path)
         .collect();
-    if !fuzzed.is_empty() {
+    let packages = if fuzzed.is_empty() {
+        Vec::new()
+    } else {
+        package_arguments(root, &fuzzed)
+    };
+    if !packages.is_empty() {
         let profile = if has_release_safe(root) {
             "release-safe"
         } else {
@@ -37,7 +42,7 @@ pub fn fuzz_commands(root: &Path, files: &[(PathBuf, String)], runs: u64) -> Vec
         let mut argv: Vec<String> = ["cargo", "test", "--no-fail-fast"]
             .map(str::to_owned)
             .to_vec();
-        argv.extend(package_arguments(root, &fuzzed));
+        argv.extend(packages);
         argv.extend(["--profile", profile, "fuzz_"].map(str::to_owned));
         commands.push(FuzzCommand {
             name: "tests".to_owned(),
@@ -115,24 +120,47 @@ mod tests {
         assert_eq!(argv[argv.len() - 1], "-runs=7");
     }
 
-    /// The fuzz run builds only the packages that have fuzz tests, not the whole workspace;
-    /// a fuzz test outside every package runs the workspace.
+    /// The fuzz run builds only the workspace packages that have fuzz tests: not the whole
+    /// workspace, and not a vendored crate the workspace leaves out. A fuzz test outside
+    /// every package runs the workspace.
     #[test]
     fn fuzz_tests_run_in_their_own_packages() {
         let dir = crate::testing::TempDir::new("fuzz-packages");
-        dir.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
-        dir.write("a/Cargo.toml", "[package]\nname = \"a\"\n");
-        dir.write("b/Cargo.toml", "[package]\nname = \"b\"\n");
+        dir.write(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"a\", \"b\"]\nexclude = [\"vendor/c\"]\n\
+             resolver = \"3\"\n",
+        );
+        for name in ["a", "b", "vendor/c"] {
+            let package = name.rsplit('/').next().expect("a name");
+            dir.write(
+                &format!("{name}/Cargo.toml"),
+                &format!(
+                    "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+                ),
+            );
+        }
         let fuzzed = "#[test]\nfn fuzz_parse() {}\n".to_owned();
         let files = [
             (dir.path().join("a/src/lib.rs"), fuzzed.clone()),
-            (dir.path().join("b/src/lib.rs"), "pub fn f() {}\n".to_owned()),
+            (
+                dir.path().join("b/src/lib.rs"),
+                "pub fn f() {}\n".to_owned(),
+            ),
+            (dir.path().join("vendor/c/src/lib.rs"), fuzzed.clone()),
         ];
+        for (path, text) in &files {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("writable");
+            std::fs::write(path, text).expect("writable");
+        }
         let commands = fuzz_commands(dir.path(), &files, 7);
         let argv = &commands.first().expect("a fuzz test is run").argv;
         assert!(argv.windows(2).any(|pair| pair == ["-p", "a"]), "{argv:?}");
         assert!(!argv.contains(&"b".to_owned()), "{argv:?}");
+        assert!(!argv.contains(&"c".to_owned()), "{argv:?}");
         assert!(!argv.contains(&"--workspace".to_owned()), "{argv:?}");
+        let vendored = [files[2].clone()];
+        assert_eq!(fuzz_commands(dir.path(), &vendored, 7), []);
         let loose = [(dir.path().join("tools/x.rs"), fuzzed)];
         let workspace = fuzz_commands(dir.path(), &loose, 7);
         let whole = &workspace.first().expect("a fuzz test is run").argv;

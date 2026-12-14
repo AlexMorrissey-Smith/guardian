@@ -10,7 +10,7 @@ mod lexer;
 mod mutants;
 
 pub use fuzz::{fuzz_commands, has_release_safe};
-pub use ir::{emit_ir, target_directory};
+pub use ir::{emit_ir, target_directory, workspace_members};
 pub use lexer::comments;
 pub use mutants::mutants;
 
@@ -46,14 +46,20 @@ pub fn package_of(root: &Path, file: &Path) -> Option<String> {
 }
 
 /// Cargo's arguments that select the packages `files` belong to: `-p <name>` for each, or
-/// `--workspace` when a file belongs to none.
+/// `--workspace` when a file belongs to none. A file in a package the workspace leaves out
+/// (a vendored crate) is left out too: its tests aren't the workspace's, and Cargo refuses
+/// `-p` for it. Nothing at all when every file is in such a package.
 pub fn package_arguments(root: &Path, files: &[&PathBuf]) -> Vec<String> {
+    let members = workspace_members(root);
     let mut packages: Vec<String> = Vec::with_capacity(files.len());
     for file in files {
         let Some(package) = package_of(root, file) else {
             return vec!["--workspace".to_owned()];
         };
-        if !packages.contains(&package) {
+        let outside = members
+            .as_ref()
+            .is_some_and(|members| !members.contains(&package));
+        if !outside && !packages.contains(&package) {
             packages.push(package);
         }
     }

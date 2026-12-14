@@ -81,6 +81,19 @@ pub fn target_directory(root: &Path) -> PathBuf {
     )
 }
 
+/// The workspace's own packages, by name: `cargo metadata --no-deps` lists only those, not
+/// a vendored crate the workspace leaves out. None when Cargo can't say.
+pub fn workspace_members(root: &Path) -> Option<Vec<String>> {
+    let json = metadata(root).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+    let members: Vec<String> = value["packages"]
+        .as_array()?
+        .iter()
+        .filter_map(|package| package["name"].as_str().map(str::to_owned))
+        .collect();
+    Some(members)
+}
+
 /// `cargo metadata --no-deps` for the build at `root`.
 fn metadata(root: &Path) -> Result<String, String> {
     let metadata = Command::new("cargo")
