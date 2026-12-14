@@ -178,7 +178,10 @@ A file that imports SwiftUI, AppKit or UIKit is in the **UI layer**; every other
     - The exception audit reads the comments the lint already extracts, so markers in strings and in backtick-quoted docs don't count. An exception is weak under 4 words or with a reason like "needed"; stale when it waives nothing the per-file rules find, unless it feeds a tool's ignore comment or sits in the comments before the first line of code, where it is policy for the whole file. `Exceptions::waiver` says which comment waived each finding. On guardian itself, 64 exceptions, of which the 9 stale ones are all in fixtures that test exceptions.
     - Baseline progress: what the baseline records, and how many of those are gone, with `guardian baseline` to lock them in.
     - The report lints and audits each file in one read, over all cores (`lint::map_files`), and still takes 0.16 to 0.18 s.
-3. **Trend:** snapshots in `.guardian/history/`, new and fixed since the last report, and `--json`.
+3. **Trend:** snapshots in `.guardian/history/`, new and fixed since the last report, and `--json`. **Done.**
+    - Each run keeps a snapshot of causes and counts, not sites, so a finding that moves a line isn't new: about 4 KB for Cycle's 814 findings. A run that finds the same as the last writes nothing, so running twice still shows the last change. 200 are kept.
+    - The report and summary show the tier totals then and now, and each cause that is fixed, better, new or worse, with the trend of totals over the last 8 reports. A cause the one-word merge rewords when a variant joins (`a static …` to `a … …`) is matched as one cause, so it shows as worse rather than as one fixed and one new.
+    - `--json` prints the whole report (check steps, items with sites, lint and baseline, hotspots, exceptions, changes) for agents and CI.
 4. **Suggestions:** fuzz tests for parsers, heap tests, repeated patterns.
 
 ## Next

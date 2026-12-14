@@ -2,13 +2,13 @@
 //! startup. It is the one source both the generated AGENTS.md and the analyser read, so an
 //! ID, a limit or a hint is written once.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const SOURCE: &str = include_str!("../rules/registry.toml");
 
 /// A rule (R) is a requirement: a finding fails the check. A suggestion (S) is advice.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Rule,
@@ -16,7 +16,7 @@ pub enum Kind {
 }
 
 /// What a finding costs if it stays, most first.
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     /// The program can misbehave: unhandled errors, undefined behaviour, races, failing
@@ -29,7 +29,9 @@ pub enum Tier {
 }
 
 /// What fixing a finding takes, least first.
-#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     /// A tool fixes it: the language's formatter.

@@ -199,6 +199,17 @@ fn report_ranks_findings_and_never_fails() {
         plan_after.contains("- `src/b.zig:2` R6 (weak and stale): nothing here"),
         "{plan_after}"
     );
+
+    // The second report compares with the first; --json carries the same.
+    assert!(
+        summary_after.contains("since the last report ("),
+        "{summary_after}"
+    );
+    assert!(plan_after.contains("### Better"), "{plan_after}");
+    let json = repo.guardian(&["report", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&json)).expect("json");
+    assert_eq!(parsed["lint"]["found"], 3, "{parsed}");
+    assert!(parsed["since"]["changes"].is_array(), "{parsed}");
 }
 
 #[test]

@@ -25,10 +25,11 @@ usage: guardian <command> [options]
            Everything before calling work done: the tests in debug and safe builds, and
            every rule on lines changed since the last passing check. Writes
            .guardian/check-report.txt.
-  report [--refresh]
+  report [--refresh] [--json]
            Everything guardian knows, ranked as a plan of work: the rules over the whole
-           project, fresh, and the last check's steps, findings grouped by cause. Writes
-           .guardian/report.md. --refresh runs check first.
+           project, fresh, and the last check's steps, findings grouped by cause, and what
+           changed since the last report. Writes .guardian/report.md and a snapshot in
+           .guardian/history/. --refresh runs check first; --json prints it all as JSON.
   callgraph
            Recursion across files, stack arrays and the deepest call chain: from the
            compiler's LLVM IR for Zig and Rust, from the source for the others.

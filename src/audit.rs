@@ -34,7 +34,7 @@ const EMPTY_REASONS: [&str; 10] = [
 const TOOL_IGNORES: [&str; 4] = ["ignore", "noqa", "eslint-disable", "allow("];
 
 /// An `<ID> exception: <reason>` comment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Exception {
     pub path: String,
     pub line: usize,
@@ -169,7 +169,7 @@ fn exception_comments(
 }
 
 /// How far the baseline has come down.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct BaselineProgress {
     /// The violations it records.
     pub recorded: usize,
@@ -203,7 +203,7 @@ pub fn baseline_progress(
 }
 
 /// A file where findings and recent change meet.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Hotspot {
     pub path: String,
     /// Findings weighted by tier: breaks 3, structure 2, style 1.

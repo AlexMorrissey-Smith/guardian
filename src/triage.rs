@@ -13,11 +13,13 @@ use crate::audit;
 use crate::check;
 use crate::finding::Finding;
 use crate::git;
+use crate::history;
 use crate::languages;
 use crate::lint;
 use crate::project::Project;
 use crate::registry::{Effort, Kind, Registry, Tier};
 use crate::report::FileFindings;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::ExitCode;
 
@@ -40,6 +42,8 @@ const SURVIVOR: &str = "S15";
 /// Hotspots the report lists, and the summary.
 const HOTSPOTS_MAX: usize = 10;
 const HOTSPOTS_SHOWN: usize = 3;
+/// Causes each list of changes shows.
+const CHANGES_SHOWN_MAX: usize = 20;
 /// Weak or stale exceptions the report lists.
 const EXCEPTIONS_SHOWN_MAX: usize = 50;
 /// The start of a survivor's cause, before its function's name.
@@ -50,7 +54,7 @@ const FORMATTER_LAYOUT: &str = "layout the formatter fixes";
 const STATUSES: [&str; 5] = ["pass", "fail", "skipped", "none", "nothing"];
 
 /// One place a finding was made.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Site {
     path: String,
     line: usize,
@@ -59,7 +63,7 @@ struct Site {
 }
 
 /// Findings with one cause.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct Item {
     id: &'static str,
     tier: Tier,
@@ -73,7 +77,7 @@ struct Item {
 }
 
 /// One step of the last check: its name, its result word, and its line as written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct Step {
     name: String,
     status: String,
@@ -82,7 +86,7 @@ struct Step {
 }
 
 /// What the last `check` recorded.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
 struct Checked {
     commit: String,
     fingerprint: String,
@@ -91,11 +95,15 @@ struct Checked {
 }
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
-    let refresh = match arguments {
-        [] => false,
-        [flag] if flag == "--refresh" => true,
-        _ => return Err("usage: guardian report [--refresh]".to_owned()),
-    };
+    let mut refresh = false;
+    let mut json = false;
+    for argument in arguments {
+        match argument.as_str() {
+            "--refresh" => refresh = true,
+            "--json" => json = true,
+            _ => return Err("usage: guardian report [--refresh] [--json]".to_owned()),
+        }
+    }
     if refresh {
         // Its result is in its report, read below; a failing check is what report is for.
         let _checked: ExitCode = check::command(registry, &[])?;
@@ -103,7 +111,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
-    let report = gather_report(registry, &project)?;
+    let mut report = gather_report(registry, &project)?;
+    report.since = history::record(&project.root, &snapshot(&project, &report.items))?;
     let path = project.root.join(REPORT);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
@@ -111,7 +120,12 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     }
     let full = render_markdown(registry, &report);
     std::fs::write(&path, full).map_err(|error| format!("{}: {error}", path.display()))?;
-    print!("{}", render_summary(&report));
+    if json {
+        let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+        println!("{text}");
+    } else {
+        print!("{}", render_summary(&report));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -143,6 +157,7 @@ fn gather_report(registry: &Registry, project: &Project) -> Result<Report, Strin
         lint,
         hotspots: audit::hotspots(&weighed, &audit::churn(&project.root), HOTSPOTS_MAX),
         exceptions,
+        since: None,
     })
 }
 
@@ -187,7 +202,7 @@ fn lint_counts(project: &Project, linted: &[FileFindings]) -> Result<Lint, Strin
 }
 
 /// Everything the report shows.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct Report {
     checked: Option<Checked>,
     /// How current the check is, as one phrase.
@@ -196,11 +211,29 @@ struct Report {
     lint: Lint,
     hotspots: Vec<audit::Hotspot>,
     exceptions: Vec<audit::Exception>,
+    /// What changed since the last report that found something different.
+    since: Option<history::Since>,
+}
+
+/// The items' causes and counts, to keep and compare with the next report.
+fn snapshot(project: &Project, items: &[Item]) -> history::Snapshot {
+    let entries = items
+        .iter()
+        .map(|item| history::Entry {
+            id: item.id.to_owned(),
+            source: item.source.clone(),
+            pattern: item.pattern.clone(),
+            tier: item.tier,
+            effort: item.effort,
+            count: item.sites.len().max(1),
+        })
+        .collect();
+    history::Snapshot::new(history::now(), git::head(&project.root), entries)
 }
 
 /// Lint findings in all; how many are over the project's baseline, if it has one; and how
 /// far the baseline has come down.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize)]
 struct Lint {
     found: usize,
     over: Option<usize>,
@@ -659,6 +692,9 @@ fn render_summary(report: &Report) -> String {
     }
     line(&mut text, format_args!("lint: {}", report.lint.describe()));
     summarize_audits(&mut text, report);
+    if let Some(since) = &report.since {
+        summarize_since(&mut text, since);
+    }
     for (tier, groups, count) in tiers(items) {
         line(
             &mut text,
@@ -773,7 +809,129 @@ fn render_markdown(registry: &Registry, report: &Report) -> String {
         render_item(registry, &mut text, index + 1, item);
     }
     render_exceptions(&mut text, &report.exceptions);
+    if let Some(since) = &report.since {
+        render_since(&mut text, since);
+    }
     text
+}
+
+/// `2 hours ago, at 1a2b3c4`.
+fn when(since: &history::Since) -> String {
+    let ago = history::ago(since.time, history::now());
+    match &since.commit {
+        Some(commit) => format!("{ago}, at {}", commit.chars().take(7).collect::<String>()),
+        None => ago,
+    }
+}
+
+/// `breaks 6 → 4 · structure 55 · style 185 → 190`.
+fn tier_moves(since: &history::Since) -> String {
+    let parts: Vec<String> = since
+        .tiers
+        .iter()
+        .map(|&(tier, before, after)| {
+            if before == after {
+                format!("{} {after}", tier_name(tier))
+            } else {
+                format!("{} {before} → {after}", tier_name(tier))
+            }
+        })
+        .collect();
+    parts.join(" · ")
+}
+
+fn summarize_since(text: &mut String, since: &history::Since) {
+    line(
+        text,
+        format_args!(
+            "since the last report ({}): {}; {} new cause(s), {} fixed",
+            when(since),
+            tier_moves(since),
+            since.new_causes().count(),
+            since.fixed_causes().count()
+        ),
+    );
+    if since.trend.len() > 2 {
+        let totals: Vec<String> = since.trend.iter().map(usize::to_string).collect();
+        line(
+            text,
+            format_args!(
+                "trend (findings, last {} reports): {}",
+                totals.len(),
+                totals.join(" ")
+            ),
+        );
+    }
+}
+
+/// What changed since the last report: the tiers, then each cause that is fixed, new,
+/// better or worse.
+fn render_since(text: &mut String, since: &history::Since) {
+    line(
+        text,
+        format_args!(
+            "\n## Since the last report\n\nThe last report that found something different ran \
+             {}. {}.",
+            when(since),
+            tier_moves(since)
+        ),
+    );
+    if since.trend.len() > 2 {
+        let totals: Vec<String> = since.trend.iter().map(usize::to_string).collect();
+        line(
+            text,
+            format_args!(
+                "\nFindings over the last {} reports: {}.",
+                totals.len(),
+                totals.join(", ")
+            ),
+        );
+    }
+    let better: Vec<&history::Change> = since
+        .moved_causes()
+        .filter(|change| change.after < change.before)
+        .collect();
+    let worse: Vec<&history::Change> = since
+        .moved_causes()
+        .filter(|change| change.after > change.before)
+        .collect();
+    let groups: [(&str, Vec<&history::Change>); 4] = [
+        ("Fixed", since.fixed_causes().collect()),
+        ("Better", better),
+        ("New", since.new_causes().collect()),
+        ("Worse", worse),
+    ];
+    for (heading, changes) in groups {
+        render_changes(text, heading, &changes);
+    }
+}
+
+fn render_changes(text: &mut String, heading: &str, changes: &[&history::Change]) {
+    if changes.is_empty() {
+        return;
+    }
+    line(text, format_args!("\n### {heading}\n"));
+    for change in changes.iter().take(CHANGES_SHOWN_MAX) {
+        let entry = &change.entry;
+        line(
+            text,
+            format_args!(
+                "- {} {}: {} ({} → {}, {})",
+                entry.id,
+                entry.source,
+                entry.pattern,
+                change.before,
+                change.after,
+                tier_name(entry.tier)
+            ),
+        );
+    }
+    if changes.len() > CHANGES_SHOWN_MAX {
+        line(
+            text,
+            format_args!("- and {} more", changes.len() - CHANGES_SHOWN_MAX),
+        );
+    }
 }
 
 /// `12, 3 weak, 1 stale`.
