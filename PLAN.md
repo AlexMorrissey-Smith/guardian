@@ -6,6 +6,8 @@
 - **Written in Rust.** It parallelises across files with threads.
 - **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit, and each language's linter settings (Clippy, Ruff, mypy). The generated AGENTS.md, the analyser and `guardian init` all read it.
 - **guardian runs the project's own tests.** It doesn't own them.
+- **Every run ends with results.** A hung test is stopped after a silence (`GUARDIAN_IDLE_MINUTES`, 15 by default), one failing test or package hides no other's results, and each step's whole output is kept in `.guardian/steps/`. Mutants and fuzz runs build and test only their own package where the build has packages (Cargo workspaces today).
+- **guardian never changes the project's own build.** A step that compiles for its own ends does it in `.guardian/` or in a copy, started as a copy-on-write clone of the project's cache wherever the project keeps it (Cargo's `CARGO_TARGET_DIR` or `build.target-dir`, Zig's `ZIG_LOCAL_CACHE_DIR`), so the project's next build has nothing to redo. Rust's call graph builds in `.guardian/ir/target`; each mutation copy builds in its own cache; Zig's cache is content-addressed, so the call graph only adds to it. Swift and C follow the same rule.
 - **One language at a time.** Zig, Rust, Python and TypeScript are done. Swift is under way, then C.
 - **New dependencies are agreed first.**
 
@@ -43,7 +45,6 @@ The details are in the git history.
     - Mutation testing from tree-sitter, with no dependencies copied; its survivors match StrykerJS's, in a third of the time. Fuzz tests are tests named `fuzz…` with `FUZZ_RUNS`.
     - `guardian init typescript`, a Node project (`node:test`, type stripping) whose tool configs come from the registry. Fish has `init --ts`.
     - Every template indents with tabs, a tab counting as 4 columns (`limits.tab_columns`), and tells its formatter the same.
-
 
 ## Now: Swift
 

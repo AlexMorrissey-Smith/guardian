@@ -21,6 +21,10 @@ use std::process::{Command, ExitCode};
 pub const REPORT: &str = ".guardian/check-report.txt";
 /// The last lines of a failing step's output that go in the report and on screen.
 const FAILURE_LINES_MAX: usize = 40;
+/// Failed tests named in the report; the step's log has them all.
+const FAILED_TESTS_SHOWN_MAX: usize = 100;
+/// Where each step's whole output is kept, inside the project.
+pub const STEP_LOGS: &str = ".guardian/steps";
 
 /// What a report says, as far as the Stop hook and the next check need it.
 #[derive(Debug, PartialEq, Eq)]
@@ -123,17 +127,20 @@ fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
 }
 
 /// `cargo test` in `dev`, and in `release-safe` (what ships) when the project defines it.
+/// `--no-fail-fast` runs every crate's tests, so one failing crate hides no other's results.
 fn run_rust_tests(root: &Path, steps: &mut String) -> bool {
-    let mut passed = run_step(root, "test-dev", &["cargo", "test", "--all-targets"], steps);
+    let argv = ["cargo", "test", "--all-targets", "--no-fail-fast"];
+    let mut passed = run_step(root, "test-dev", &argv, steps);
     if languages::rust::has_release_safe(root) {
-        let argv = [
+        let safe = [
             "cargo",
             "test",
             "--all-targets",
+            "--no-fail-fast",
             "--profile",
             "release-safe",
         ];
-        passed &= run_step(root, "test-release-safe", &argv, steps);
+        passed &= run_step(root, "test-release-safe", &safe, steps);
     } else {
         steps.push_str("test-release-safe: skipped: Cargo.toml defines no release-safe profile\n");
     }
@@ -176,20 +183,19 @@ fn run_in<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
 ) -> bool {
     let shown: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
     eprintln!("guardian: {}", shown.join(" "));
-    let output = Command::new(&argv[0])
+    let log = Project::containing(root).root.join(STEP_LOGS).join(format!("{name}.log"));
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .env_remove("PYTHONOPTIMIZE")
         .envs(environment.iter().map(|(key, value)| (key, value)))
-        .current_dir(root)
-        .output();
-    let (ok, detail) = match output {
-        Ok(output) if passes(output.status.code()) => (true, String::new()),
-        Ok(output) => {
-            // `cargo fmt --check` writes its diff to stdout; compilers write to stderr.
-            let text = [output.stdout, output.stderr].concat();
-            (false, tail(&String::from_utf8_lossy(&text)))
-        }
-        Err(error) => (false, format!("{}: {error}\n", shown[0])),
+        .current_dir(root);
+    let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
+    let (ok, detail) = match ended {
+        crate::process::Ended::Exited(status) if passes(status.code()) => (true, String::new()),
+        crate::process::Ended::Exited(_) => (false, failure_detail(&log, None)),
+        crate::process::Ended::Silent(idle) => (false, failure_detail(&log, Some(idle))),
+        crate::process::Ended::NotRun(error) => (false, format!("    {}: {error}\n", shown[0])),
     };
     append(
         steps,
@@ -462,6 +468,49 @@ fn mutate_changed(
 }
 
 /// The last lines of a step's output.
+/// Why a step failed: the tests it names as failed, the end of its output, and where the
+/// whole output is. A step stopped for silence says so, and names the tests still running.
+pub fn failure_detail(log: &Path, silent: Option<std::time::Duration>) -> String {
+    let output = std::fs::read_to_string(log).unwrap_or_default();
+    let mut text = String::new();
+    if let Some(idle) = silent {
+        append(
+            &mut text,
+            format_args!(
+                "    stopped: no output for {} minute(s); a test is probably hung \
+                 (GUARDIAN_IDLE_MINUTES sets the limit)\n",
+                idle.as_secs() / 60
+            ),
+        );
+    }
+    text.push_str(&failure_text(&output));
+    append(&mut text, format_args!("    full output: {}\n", log.display()));
+    text
+}
+
+/// The tests a run's output names as failed or hung, then the end of the output.
+pub fn failure_text(output: &str) -> String {
+    let mut text = String::new();
+    let failed: Vec<&str> = output
+        .lines()
+        .filter(|line| crate::languages::is_failure_line(line))
+        .collect();
+    if !failed.is_empty() {
+        append(&mut text, format_args!("    failed tests ({}):\n", failed.len()));
+        for line in failed.iter().take(FAILED_TESTS_SHOWN_MAX) {
+            append(&mut text, format_args!("      {}\n", line.trim()));
+        }
+        if failed.len() > FAILED_TESTS_SHOWN_MAX {
+            append(
+                &mut text,
+                format_args!("      ... and {} more\n", failed.len() - FAILED_TESTS_SHOWN_MAX),
+            );
+        }
+    }
+    text.push_str(&tail(output));
+    text
+}
+
 fn tail(output: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
     let start = lines.len().saturating_sub(FAILURE_LINES_MAX);

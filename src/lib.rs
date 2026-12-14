@@ -15,6 +15,7 @@ pub mod init;
 pub mod languages;
 pub mod lint;
 pub mod mutate;
+pub mod process;
 pub mod project;
 pub mod registry;
 pub mod report;

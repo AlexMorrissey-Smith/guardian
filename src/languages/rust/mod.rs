@@ -10,12 +10,58 @@ mod lexer;
 mod mutants;
 
 pub use fuzz::{fuzz_commands, has_release_safe};
-pub use ir::emit_ir;
+pub use ir::{emit_ir, target_directory};
 pub use lexer::comments;
 pub use mutants::mutants;
 
 use crate::finding::Finding;
 use crate::registry::{Language, Registry};
+use std::path::{Path, PathBuf};
+
+/// How many folders above a file are searched for its package's `Cargo.toml`.
+const PACKAGE_DEPTH_MAX: usize = 64;
+
+/// The package a file belongs to: the nearest `Cargo.toml` above it, up to `root`, that
+/// names a `[package]`. None for a file outside every package.
+pub fn package_of(root: &Path, file: &Path) -> Option<String> {
+    let mut directory = file.parent();
+    for _ in 0..PACKAGE_DEPTH_MAX {
+        let current = directory?;
+        let manifest = std::fs::read_to_string(current.join("Cargo.toml")).unwrap_or_default();
+        let table: Option<toml::Table> = toml::from_str(&manifest).ok();
+        let name = table
+            .as_ref()
+            .and_then(|table| table.get("package"))
+            .and_then(|package| package.get("name"))
+            .and_then(toml::Value::as_str);
+        if let Some(name) = name {
+            return Some(name.to_owned());
+        }
+        if current == root {
+            return None;
+        }
+        directory = current.parent();
+    }
+    None
+}
+
+/// Cargo's arguments that select the packages `files` belong to: `-p <name>` for each, or
+/// `--workspace` when a file belongs to none.
+pub fn package_arguments(root: &Path, files: &[&PathBuf]) -> Vec<String> {
+    let mut packages: Vec<String> = Vec::with_capacity(files.len());
+    for file in files {
+        let Some(package) = package_of(root, file) else {
+            return vec!["--workspace".to_owned()];
+        };
+        if !packages.contains(&package) {
+            packages.push(package);
+        }
+    }
+    packages
+        .into_iter()
+        .flat_map(|package| ["-p".to_owned(), package])
+        .collect()
+}
 
 /// Test code by its file: under `tests/`, or named `tests.rs` or `*_tests.rs`, which by
 /// convention hold a `#[cfg(test)]` module's tests.

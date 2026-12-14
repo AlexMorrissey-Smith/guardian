@@ -29,7 +29,7 @@ const CHAIN_NAMES_SHOWN_MAX: usize = 8;
 /// A depth that recursion makes unbounded.
 const UNBOUNDED: u64 = u64::MAX;
 /// Where guardian writes the IR, inside the project: one `.ll` file per compiled crate or
-/// root file.
+/// root file, and for Rust the target directory that builds it, apart from the project's.
 pub const IR_DIRECTORY: &str = ".guardian/ir";
 
 /// One function defined in the IR.

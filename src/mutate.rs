@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 /// Where the workers' copies of the project go, under the build root.
 const WORK_ROOT: &str = ".guardian/mutate";
+/// The unchanged project's test run, kept for when it fails.
+const BASELINE_LOG: &str = ".guardian/steps/mutate-baseline.log";
 /// A test run this many times slower than the baseline is taken to be a hang the mutant
 /// caused, and counts as caught.
 const TIMEOUT_FACTOR: u32 = 20;
@@ -78,6 +80,8 @@ pub struct Tally {
     pub caught: usize,
     pub no_compile: usize,
     pub survivors: Vec<Mutant>,
+    /// Why the file's mutants didn't run: its tests fail before any change.
+    pub skipped: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -225,11 +229,6 @@ pub fn run(
     targets: &[Target],
     workers: usize,
 ) -> Result<Vec<Tally>, String> {
-    let jobs: Vec<(usize, usize)> = targets
-        .iter()
-        .enumerate()
-        .flat_map(|(file, target)| (0..target.mutants.len()).map(move |mutant| (file, mutant)))
-        .collect();
     let mut tallies: Vec<Tally> = targets
         .iter()
         .map(|target| Tally {
@@ -237,17 +236,22 @@ pub fn run(
             ..Tally::default()
         })
         .collect();
+    if targets.iter().all(|target| target.mutants.is_empty()) {
+        return Ok(tallies);
+    }
+    let commands = scoped_commands(language, build_root, targets, &mut tallies)?;
+    let jobs: Vec<(usize, usize)> = targets
+        .iter()
+        .enumerate()
+        .filter(|(file, _)| commands[*file].is_some())
+        .flat_map(|(file, target)| (0..target.mutants.len()).map(move |mutant| (file, mutant)))
+        .collect();
     if jobs.is_empty() {
         return Ok(tallies);
     }
-    let (command, timeout) = choose_command(language, build_root)?;
     let workers = workers.clamp(1, jobs.len());
     let copies = make_copies(language, build_root, workers)?;
-    eprintln!(
-        "guardian: {} mutant(s), {workers} worker(s), with `{}`",
-        jobs.len(),
-        command.join(" ")
-    );
+    eprintln!("guardian: {} mutant(s), {workers} worker(s)", jobs.len());
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let outcomes: Vec<(usize, Outcome)> = std::thread::scope(|scope| {
@@ -262,13 +266,16 @@ pub fn run(
                             break;
                         };
                         let target = &targets[file];
+                        let Some((command, timeout)) = &commands[file] else {
+                            continue;
+                        };
                         let outcome = run_mutant(
                             language,
                             copy,
                             target,
                             &target.mutants[mutant],
-                            &command,
-                            timeout,
+                            command,
+                            *timeout,
                         );
                         let count = done.fetch_add(1, Ordering::Relaxed) + 1;
                         let mutant = &target.mutants[mutant];
@@ -309,6 +316,52 @@ pub fn run(
     Ok(tallies)
 }
 
+/// A test command, and how long one run of it may take.
+type Chosen = (Vec<String>, Duration);
+
+/// The test command for each target's mutants, run once on the unchanged project per scope:
+/// for Rust, the target's own package, so a mutant runs only the tests that can see it and a
+/// package whose tests already fail holds up no other. A target whose scope fails gets None,
+/// and its tally says why. When every scope fails, that is the error.
+fn scoped_commands(
+    language: Language,
+    build_root: &Path,
+    targets: &[Target],
+    tallies: &mut [Tally],
+) -> Result<Vec<Option<Chosen>>, String> {
+    assert_eq!(targets.len(), tallies.len());
+    let scopes: Vec<Vec<String>> = targets
+        .iter()
+        .map(|target| languages::test_scope(language, build_root, &target.path))
+        .collect();
+    let mut chosen: Vec<(&Vec<String>, Result<Chosen, String>)> = Vec::new();
+    for (scope, target) in scopes.iter().zip(targets) {
+        if target.mutants.is_empty() || chosen.iter().any(|(known, _)| *known == scope) {
+            continue;
+        }
+        chosen.push((scope, choose_command(language, build_root, scope)));
+    }
+    if let Some((_, Err(error))) = chosen.first()
+        && chosen.iter().all(|(_, result)| result.is_err())
+    {
+        return Err(error.clone());
+    }
+    let mut commands = Vec::with_capacity(targets.len());
+    for (scope, tally) in scopes.iter().zip(tallies.iter_mut()) {
+        let result = chosen.iter().find(|(known, _)| *known == scope);
+        match result {
+            Some((_, Ok(command))) => commands.push(Some(command.clone())),
+            Some((_, Err(error))) => {
+                tally.skipped = Some(error.clone());
+                commands.push(None);
+            }
+            None => commands.push(None),
+        }
+    }
+    assert_eq!(commands.len(), targets.len());
+    Ok(commands)
+}
+
 fn label(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Caught => "caught",
@@ -324,31 +377,48 @@ fn label(outcome: Outcome) -> &'static str {
 fn choose_command(
     language: Language,
     build_root: &Path,
+    scope: &[String],
 ) -> Result<(Vec<String>, Duration), String> {
     let mut last_error = String::new();
-    for command in languages::test_commands(language, build_root) {
+    let log = build_root.join(BASELINE_LOG);
+    for mut command in languages::test_commands(language, build_root) {
+        command.extend_from_slice(scope);
         let started = Instant::now();
-        let output = Command::new(&command[0])
+        let mut process = Command::new(&command[0]);
+        process
             .args(&command[1..])
             .envs(languages::test_environment(language, build_root))
-            .current_dir(build_root)
-            .output()
-            .map_err(|error| format!("{}: {error}", command[0]))?;
+            .current_dir(build_root);
+        let ended = crate::process::run_logged(&mut process, &log, crate::process::idle_limit());
         let elapsed = started.elapsed();
-        if output.status.success() {
-            return Ok((command, (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN)));
+        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        match ended {
+            crate::process::Ended::Exited(status) if status.success() => {
+                return Ok((command, (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN)));
+            }
+            crate::process::Ended::Exited(_) => {}
+            crate::process::Ended::Silent(_) => {
+                return Err(format!(
+                    "the tests hang before any change (`{}`); fix them first.\n{}",
+                    command.join(" "),
+                    crate::check::failure_text(&output)
+                ));
+            }
+            crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", command[0])),
         }
-        last_error = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !languages::is_compile_error(language, &last_error) {
+        if !languages::is_compile_error(language, &output) {
             return Err(format!(
-                "the tests fail before any change (`{}`); fix them first.\n{last_error}",
-                command.join(" ")
+                "the tests fail before any change (`{}`); fix them first.\n{}",
+                command.join(" "),
+                crate::check::failure_text(&output)
             ));
         }
+        last_error = output;
     }
     Err(format!(
-        "no test command compiles in {}:\n{last_error}",
-        build_root.display()
+        "no test command compiles in {}:\n{}",
+        build_root.display(),
+        crate::check::failure_text(&last_error)
     ))
 }
 
@@ -389,17 +459,18 @@ fn run_tests(language: Language, copy: &Path, command: &[String], timeout: Durat
     process
         .args(&command[1..])
         .envs(languages::test_environment(language, copy))
+        .envs(languages::copy_environment(language, copy))
         .current_dir(copy)
         .stdout(Stdio::null())
         .stderr(stderr_file);
-    new_process_group(&mut process);
+    crate::process::new_process_group(&mut process);
     let Ok(mut child) = process.spawn() else {
         return Outcome::NoCompile;
     };
     let started = Instant::now();
     let status = loop_until_exit(&mut child, started, timeout);
     let Some(status) = status else {
-        kill_group(&mut child);
+        crate::process::kill_group(&mut child);
         return Outcome::TimedOut;
     };
     if status.success() {
@@ -430,40 +501,6 @@ fn loop_until_exit(
     None
 }
 
-#[cfg(unix)]
-fn new_process_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-fn new_process_group(_command: &mut Command) {}
-
-/// Kills the test command and everything it started: `zig build` runs the tests in a child
-/// process, which outlives a kill of `zig` alone.
-fn kill_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        let killed = Command::new("kill").args(["-9", "--", &group]).status();
-        if killed.is_ok_and(|status| status.success()) {
-            reap(child);
-            return;
-        }
-    }
-    if let Err(error) = child.kill() {
-        eprintln!("guardian: couldn't stop a hung test run: {error}");
-    }
-    reap(child);
-}
-
-/// Waits for a killed child, so it doesn't linger as a zombie.
-fn reap(child: &mut std::process::Child) {
-    if let Err(error) = child.wait() {
-        eprintln!("guardian: couldn't collect a stopped test run: {error}");
-    }
-}
-
 /// One copy of the build root per worker, without build outputs, caches or `.git`.
 fn make_copies(
     language: Language,
@@ -471,7 +508,15 @@ fn make_copies(
     workers: usize,
 ) -> Result<Vec<PathBuf>, String> {
     remove_copies(build_root);
-    let files = source_files(build_root)?;
+    let caches = languages::cache_directories(language, build_root);
+    // A cache the project keeps inside the build root under a name of its own is cloned
+    // below, never copied file by file.
+    // Canonical, as `build_root` is, so a cache named through a symlink still matches.
+    let skipped: Vec<PathBuf> = caches
+        .iter()
+        .map(|(cache, _)| cache.canonicalize().unwrap_or_else(|_| cache.clone()))
+        .collect();
+    let files = source_files(build_root, &skipped)?;
     let mut copies = Vec::with_capacity(workers);
     for worker in 0..workers {
         let copy = build_root.join(WORK_ROOT).join(worker.to_string());
@@ -483,8 +528,8 @@ fn make_copies(
             std::fs::copy(build_root.join(relative), &target)
                 .map_err(|error| format!("{}: {error}", target.display()))?;
         }
-        for cache in languages::cache_directories(language) {
-            clone_cache(&build_root.join(cache), &copy.join(cache));
+        for (cache, name) in &caches {
+            clone_cache(cache, &copy.join(name));
         }
         copies.push(copy);
     }
@@ -494,7 +539,8 @@ fn make_copies(
 /// Gives a worker's copy the warm build cache, so its first test run compiles only what the
 /// mutant changed. A copy-on-write clone (APFS, Btrfs, XFS) is near instant and takes no
 /// space. Where cloning fails, the worker builds cold, which is slower but no less correct.
-fn clone_cache(source: &Path, target: &Path) {
+/// The call graph starts its own Rust build the same way.
+pub fn clone_cache(source: &Path, target: &Path) {
     if !source.is_dir() {
         return;
     }
@@ -513,7 +559,8 @@ fn clone_cache(source: &Path, target: &Path) {
     }
 }
 
-fn source_files(build_root: &Path) -> Result<Vec<PathBuf>, String> {
+/// The files to copy under `build_root`: everything but generated folders and `skipped`.
+fn source_files(build_root: &Path, skipped: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut pending = vec![PathBuf::new()];
     let mut files = Vec::new();
     for _ in 0..COPY_FILES_MAX {
@@ -533,6 +580,9 @@ fn source_files(build_root: &Path) -> Result<Vec<PathBuf>, String> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            if kind.is_dir() && skipped.iter().any(|cache| *cache == entry.path()) {
+                continue;
+            }
             if kind.is_dir() {
                 pending.push(relative.join(&name));
             } else if kind.is_file() {
@@ -568,6 +618,16 @@ pub fn summarize(
         let path = project
             .relative(&build_root.join(&tally.path))
             .unwrap_or_else(|| tally.path.clone());
+        if let Some(reason) = &tally.skipped {
+            let first = reason.lines().next().unwrap_or_default();
+            append(&mut summary, format_args!("mutate {path}: skipped: {first}\n"));
+            files.push(FileFindings {
+                path,
+                findings: Vec::new(),
+                notes: Vec::new(),
+            });
+            continue;
+        }
         let compiled = tally.caught + tally.survivors.len();
         append(
             &mut summary,
@@ -649,5 +709,38 @@ mod tests {
         assert_eq!(options.paths, ["src/a.zig"]);
         assert!(parse(&arguments(&["--workers", "0"])).is_err());
         assert!(parse(&arguments(&["--workers"])).is_err());
+    }
+
+    /// A cache the project keeps under a name of its own is left out of the copied sources:
+    /// it is cloned whole instead.
+    #[test]
+    fn copies_leave_out_the_build_cache() {
+        let dir = crate::testing::TempDir::new("copy-sources");
+        dir.write("src/lib.rs", "pub fn f() {}\n");
+        dir.write("out/debug/libf.rlib", "built");
+        dir.write("target/debug/libf.rlib", "built");
+        let skipped = [dir.path().join("out")];
+        let mut files = source_files(dir.path(), &skipped).expect("the directory reads");
+        files.sort();
+        assert_eq!(files, [PathBuf::from("src/lib.rs")]);
+        let everything = source_files(dir.path(), &[]).expect("the directory reads");
+        assert_eq!(everything.len(), 2, "{everything:?}");
+    }
+
+    /// A clone holds what the cache held, so a copy starts warm; a missing cache clones
+    /// nothing.
+    #[test]
+    fn clone_cache_copies_the_build() {
+        let dir = crate::testing::TempDir::new("clone-cache");
+        dir.write("out/debug/libf.rlib", "built");
+        let clone = dir.path().join("copy/target");
+        std::fs::create_dir_all(clone.parent().expect("the clone has a parent"))
+            .expect("the directory is writable");
+        clone_cache(&dir.path().join("out"), &clone);
+        let built = std::fs::read_to_string(clone.join("debug/libf.rlib"));
+        assert_eq!(built.expect("the clone holds the build"), "built");
+        let absent = dir.path().join("copy/none");
+        clone_cache(&dir.path().join("missing"), &absent);
+        assert!(!absent.exists());
     }
 }

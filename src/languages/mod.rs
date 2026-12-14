@@ -42,6 +42,13 @@ pub fn detect(path: &str) -> Option<Language> {
     }
 }
 
+/// The build caches a copy keeps, by their names in the copy.
+const ZIG_CACHE: &str = ".zig-cache";
+const CARGO_TARGET: &str = "target";
+const SWIFT_BUILD: &str = ".build";
+/// Where Zig puts its local cache when the project moves it.
+const ZIG_LOCAL_CACHE: &str = "ZIG_LOCAL_CACHE_DIR";
+
 /// Folders that hold build outputs, caches, fetched dependencies and version control:
 /// nothing in them is the project's own source.
 pub const GENERATED_DIRECTORIES: [&str; 25] = [
@@ -224,14 +231,81 @@ pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
     }
 }
 
-/// The build caches a project copy for mutation testing starts from: Zig's local cache, and
-/// Cargo's `target`, which holds the compiled dependencies.
-pub fn cache_directories(language: Language) -> &'static [&'static str] {
+/// The build caches a project copy for mutation testing starts from: where the project keeps
+/// each, and its name in the copy. Zig's local cache and Cargo's target directory can be
+/// moved (`ZIG_LOCAL_CACHE_DIR`; `CARGO_TARGET_DIR` or `build.target-dir`), so each is
+/// looked up where the project's builds put it.
+pub fn cache_directories(
+    language: Language,
+    build_root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, &'static str)> {
     match language {
-        Language::Zig => &[".zig-cache"],
-        Language::Rust => &["target"],
-        Language::Python | Language::TypeScript => &[],
-        Language::Swift => &[".build"],
+        Language::Zig => {
+            let cache = std::env::var_os(ZIG_LOCAL_CACHE)
+                .map_or_else(|| build_root.join(ZIG_CACHE), std::path::PathBuf::from);
+            vec![(cache, ZIG_CACHE)]
+        }
+        Language::Rust => vec![(rust::target_directory(build_root), CARGO_TARGET)],
+        Language::Python | Language::TypeScript => Vec::new(),
+        Language::Swift => vec![(build_root.join(SWIFT_BUILD), SWIFT_BUILD)],
+    }
+}
+
+/// What makes a build in a project copy use the copy's own cache, from
+/// [`cache_directories`], even when the project moved its cache elsewhere: then every copy
+/// would build into the project's, and its mutants would change the project's build.
+/// `SwiftPM` always builds in the package's own `.build`, and Python and TypeScript have no
+/// build cache.
+pub fn copy_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
+    let variable = match language {
+        Language::Zig => (ZIG_LOCAL_CACHE, ZIG_CACHE),
+        Language::Rust => ("CARGO_TARGET_DIR", CARGO_TARGET),
+        Language::Python | Language::TypeScript | Language::Swift => return Vec::new(),
+    };
+    let (name, directory) = variable;
+    vec![(
+        name.to_owned(),
+        copy.join(directory).to_string_lossy().into_owned(),
+    )]
+}
+
+/// Whether a line of test output names a failed or hung test, in any language's test runner:
+///
+/// - Rust's libtest: `test a::b ... FAILED`, and `test a::b has been running for over 60
+///   seconds` for one that may be hung.
+/// - pytest's summary: `FAILED tests/test_a.py::test_b - ...` and `ERROR ...`.
+/// - Node's test runner: `not ok 3 - name` (TAP) and `✖ name` (spec).
+/// - Zig's test runner: `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b'
+///   failed`.
+/// - Swift: `XCTest`'s `Test Case '-[A b]' failed (...)`, and Swift Testing's `✘ Test b()`.
+pub fn is_failure_line(line: &str) -> bool {
+    let line = line.trim_start();
+    let rust = line.starts_with("test ")
+        && (line.ends_with(" ... FAILED") || line.contains(" has been running for over "));
+    let python = line.starts_with("FAILED ") || line.starts_with("ERROR ");
+    let node = line.starts_with("not ok ") || line.starts_with("✖ ");
+    let zig =
+        line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"));
+    let swift = (line.starts_with("Test Case '") && line.contains("' failed"))
+        || line.starts_with("✘ Test ");
+    rust || python || node || zig || swift
+}
+
+/// What narrows a test command to the tests that can see the file at `path` (relative to
+/// `build_root`): for Rust, `-p <package>`; nothing for a file outside every package, and
+/// nothing in the other languages, whose tests run whole.
+pub fn test_scope(language: Language, build_root: &std::path::Path, path: &str) -> Vec<String> {
+    match language {
+        Language::Rust => {
+            let file = build_root.join(path);
+            let arguments = rust::package_arguments(build_root, &[&file]);
+            if arguments.first().is_some_and(|first| first == "-p") {
+                arguments
+            } else {
+                Vec::new()
+            }
+        }
+        Language::Zig | Language::Python | Language::TypeScript | Language::Swift => Vec::new(),
     }
 }
 
@@ -311,9 +385,11 @@ pub struct FuzzCommand {
 pub fn fuzz_commands(
     language: Language,
     root: &std::path::Path,
-    sources: &[String],
+    files: &[(std::path::PathBuf, String)],
     runs: u64,
 ) -> Vec<FuzzCommand> {
+    let sources: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
+    let sources = sources.as_slice();
     match language {
         Language::Zig => zig::fuzz_command(sources, runs)
             .map(|argv| FuzzCommand {
@@ -322,7 +398,7 @@ pub fn fuzz_commands(
             })
             .into_iter()
             .collect(),
-        Language::Rust => rust::fuzz_commands(root, sources, runs),
+        Language::Rust => rust::fuzz_commands(root, files, runs),
         Language::Python => python::tools::fuzz_commands(root, sources),
         Language::TypeScript => typescript::tools::fuzz_commands(root, sources),
         Language::Swift => Vec::new(),
@@ -452,7 +528,10 @@ mod tests {
         assert_eq!(detect("node_modules/a/index.js"), None);
         assert_eq!(detect("dist/index.js"), None);
         assert_eq!(detect("public/vendor.min.js"), None);
-        assert_eq!(detect("Sources/App/ContentView.swift"), Some(Language::Swift));
+        assert_eq!(
+            detect("Sources/App/ContentView.swift"),
+            Some(Language::Swift)
+        );
         assert_eq!(detect("Package.swift"), None);
         assert_eq!(detect(".build/checkouts/a/Sources/a.swift"), None);
         assert_eq!(detect("DerivedData/App/Build/a.swift"), None);
@@ -878,5 +957,60 @@ mod tests {
             ids("// TODO: x // R20 exception: tracked in issue 12\n"),
             Vec::<&str>::new()
         );
+    }
+
+    /// A copy's build uses the copy's own cache in every language that has one, whatever
+    /// the project set, so no mutant is ever built into the project's cache.
+    #[test]
+    fn copies_build_into_their_own_cache() {
+        let copy = std::path::Path::new("/work/.guardian/mutate/0");
+        let in_copy = |name: &str| copy.join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            copy_environment(Language::Rust, copy),
+            [("CARGO_TARGET_DIR".to_owned(), in_copy("target"))]
+        );
+        assert_eq!(
+            copy_environment(Language::Zig, copy),
+            [("ZIG_LOCAL_CACHE_DIR".to_owned(), in_copy(".zig-cache"))]
+        );
+        for language in [Language::Python, Language::TypeScript, Language::Swift] {
+            assert!(copy_environment(language, copy).is_empty(), "{language:?}");
+        }
+        // Each variable names the cache that `cache_directories` clones into the copy.
+        let root = std::path::Path::new("/work");
+        let swift = cache_directories(Language::Swift, root);
+        assert_eq!(swift, [(root.join(".build"), ".build")]);
+        assert_eq!(cache_directories(Language::Python, root), []);
+    }
+
+    /// Each test runner's failed and hung tests are found; passing tests and summaries are
+    /// not.
+    #[test]
+    fn failure_lines_in_every_runner() {
+        let failures = [
+            "test swap::ahead ... FAILED",
+            "test refine::fit has been running for over 60 seconds",
+            "FAILED tests/test_a.py::test_b - AssertionError",
+            "ERROR tests/test_a.py::test_c",
+            "not ok 3 - doubles",
+            "✖ doubles (1.2ms)",
+            "1/3 root.test.even...FAIL (TestUnexpectedResult)",
+            "error: 'root.test.even' failed: expected true",
+            "Test Case '-[DemoTests testDouble]' failed (0.002 seconds).",
+            "✘ Test doubles() recorded an issue",
+        ];
+        for line in failures {
+            assert!(is_failure_line(line), "{line}");
+        }
+        let others = [
+            "test swap::ahead ... ok",
+            "test result: FAILED. 3 passed; 1 failed; 0 ignored",
+            "ok 2 - halves",
+            "Compiling demo v0.1.0",
+            "1 passed, 0 failed",
+        ];
+        for line in others {
+            assert!(!is_failure_line(line), "{line}");
+        }
     }
 }

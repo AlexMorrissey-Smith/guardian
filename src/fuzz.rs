@@ -9,8 +9,6 @@ use std::process::{Command, ExitCode};
 
 /// Inputs per fuzz test, in `check` and by default.
 pub const RUNS_DEFAULT: u64 = 100_000;
-/// The last lines of a failing run's output that are kept.
-const FAILURE_LINES_MAX: usize = 40;
 
 pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
     let runs = match arguments {
@@ -50,12 +48,13 @@ pub fn run(
     let prefix = project
         .relative(build_root)
         .unwrap_or_else(|| ".".to_owned());
-    let texts: Vec<String> = project
+    let files: Vec<(std::path::PathBuf, String)> = project
         .sources(&[prefix])?
         .iter()
-        .filter_map(|path| std::fs::read_to_string(project.root.join(path)).ok())
+        .map(|path| project.root.join(path))
+        .filter_map(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)))
         .collect();
-    let commands = languages::fuzz_commands(language, build_root, &texts, runs);
+    let commands = languages::fuzz_commands(language, build_root, &files, runs);
     if commands.is_empty() {
         report.push_str("fuzz: none (no fuzz tests)\n");
         return Ok(true);
@@ -78,13 +77,25 @@ fn run_one(
     report: &mut String,
 ) -> Result<bool, String> {
     eprintln!("guardian: {}", argv.join(" "));
-    let output = Command::new(&argv[0])
+    let step = if name.is_empty() { "fuzz" } else { name };
+    let log = crate::project::Project::containing(build_root)
+        .root
+        .join(crate::check::STEP_LOGS)
+        .join(format!("fuzz-{step}.log"));
+    let mut command = Command::new(&argv[0]);
+    command
         .args(&argv[1..])
         .env("FUZZ_RUNS", runs.to_string())
-        .current_dir(build_root)
-        .output()
-        .map_err(|error| format!("{}: {error}", argv[0]))?;
-    let passed = output.status.success();
+        .current_dir(build_root);
+    let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
+    let (passed, detail) = match ended {
+        crate::process::Ended::Exited(status) if status.success() => (true, String::new()),
+        crate::process::Ended::Exited(_) => (false, crate::check::failure_detail(&log, None)),
+        crate::process::Ended::Silent(idle) => {
+            (false, crate::check::failure_detail(&log, Some(idle)))
+        }
+        crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", argv[0])),
+    };
     let label = if name.is_empty() {
         String::new()
     } else {
@@ -92,13 +103,6 @@ fn run_one(
     };
     let outcome = if passed { "pass" } else { "fail" };
     append(report, format_args!("fuzz {label}{runs} runs: {outcome}\n"));
-    if !passed {
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
-        let lines: Vec<&str> = text.lines().collect();
-        for line in &lines[lines.len().saturating_sub(FAILURE_LINES_MAX)..] {
-            append(report, format_args!("    {line}\n"));
-        }
-    }
+    report.push_str(&detail);
     Ok(passed)
 }

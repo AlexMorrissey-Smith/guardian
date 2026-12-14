@@ -3,12 +3,20 @@
 //! would compile to an executable, which generates code only for what its tests reach.
 //! `cargo rustc` adds `--emit=llvm-ir` for the package's own crate only; dependencies build
 //! as usual, from the cache.
+//!
+//! The builds run in a target directory of guardian's own, next to the IR, so they never
+//! change the project's build: a package rebuilt with `--emit`, or cleaned to make Cargo
+//! write its IR again, would otherwise send the project's next `cargo test` back to
+//! compiling it and everything that depends on it. The first run starts that directory as a
+//! copy-on-write clone of the project's, so it starts warm.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The last lines of Cargo's output shown when a build fails.
 const ERROR_LINES_SHOWN_MAX: usize = 20;
+/// guardian's own target directory, inside the IR directory.
+const TARGET: &str = "target";
 
 /// A package in the build, and the target whose IR guardian takes: the library if it has
 /// one (its unit tests come with it), else its first binary.
@@ -25,24 +33,22 @@ enum Target {
 }
 
 pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<PathBuf>, String> {
-    let metadata = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(root)
-        .output()
-        .map_err(|error| format!("cargo metadata: {error}"))?;
-    if !metadata.status.success() {
-        return Err(failure("cargo metadata", &metadata.stderr));
+    let json = metadata(root)?;
+    let packages = packages(&json)?;
+    let target = directory.join(TARGET);
+    if !target.is_dir() {
+        crate::mutate::clone_cache(&target_directory_of(&json, root), &target);
     }
-    let packages = packages(&String::from_utf8_lossy(&metadata.stdout))?;
     let mut paths = Vec::with_capacity(packages.len());
     for package in &packages {
         let output = directory.join(format!("{}.ll", package.name));
-        build(root, package, &output)?;
+        build(root, &target, package, &output)?;
         // Cargo skips a crate it thinks is up to date, and then writes no IR. Clean just
-        // this package, and build it again.
+        // this package, in guardian's target directory, and build it again.
         if !output.is_file() {
             let cleaned = Command::new("cargo")
                 .args(["clean", "--quiet", "-p", &package.name])
+                .env("CARGO_TARGET_DIR", &target)
                 .current_dir(root)
                 .output()
                 .map_err(|error| format!("cargo clean: {error}"))?;
@@ -52,7 +58,7 @@ pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<PathBuf>, String> {
                     &cleaned.stderr,
                 ));
             }
-            build(root, package, &output)?;
+            build(root, &target, package, &output)?;
         }
         if !output.is_file() {
             return Err(format!(
@@ -66,11 +72,43 @@ pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-/// One package's test build, with its IR written to `output`.
-fn build(root: &Path, package: &Package, output: &Path) -> Result<(), String> {
+/// Where the project's own builds go: Cargo's answer, which follows `CARGO_TARGET_DIR` and
+/// `build.target-dir`, else `target` in `root`.
+pub fn target_directory(root: &Path) -> PathBuf {
+    metadata(root).map_or_else(
+        |_| root.join("target"),
+        |json| target_directory_of(&json, root),
+    )
+}
+
+/// `cargo metadata --no-deps` for the build at `root`.
+fn metadata(root: &Path) -> Result<String, String> {
+    let metadata = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(root)
+        .output()
+        .map_err(|error| format!("cargo metadata: {error}"))?;
+    if !metadata.status.success() {
+        return Err(failure("cargo metadata", &metadata.stderr));
+    }
+    Ok(String::from_utf8_lossy(&metadata.stdout).into_owned())
+}
+
+/// The target directory `cargo metadata` names, else `target` in `root`.
+fn target_directory_of(json: &str, root: &Path) -> PathBuf {
+    let value: Option<serde_json::Value> = serde_json::from_str(json).ok();
+    value
+        .as_ref()
+        .and_then(|value| value["target_directory"].as_str())
+        .map_or_else(|| root.join("target"), PathBuf::from)
+}
+
+/// One package's library (or binary) build in `target`, with its IR written to `output`.
+fn build(root: &Path, target: &Path, package: &Package, output: &Path) -> Result<(), String> {
     let mut command = Command::new("cargo");
     command
         .args(["rustc", "--quiet", "-p", &package.name])
+        .env("CARGO_TARGET_DIR", target)
         .current_dir(root);
     match &package.target {
         Target::Library => command.arg("--lib"),
@@ -166,5 +204,19 @@ mod tests {
             ]
         );
         assert!(packages("not json").is_err());
+    }
+
+    /// The project's target directory is Cargo's answer; without one it is `target` in the
+    /// build root.
+    #[test]
+    fn target_directory_follows_cargo() {
+        let root = Path::new("/work");
+        let json = serde_json::json!({ "packages": [], "target_directory": "/elsewhere/out" });
+        assert_eq!(
+            target_directory_of(&json.to_string(), root),
+            PathBuf::from("/elsewhere/out")
+        );
+        assert_eq!(target_directory_of("{}", root), root.join("target"));
+        assert_eq!(target_directory_of("not json", root), root.join("target"));
     }
 }

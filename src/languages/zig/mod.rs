@@ -24,6 +24,8 @@ const ERROR_LINES_SHOWN_MAX: usize = 20;
 /// Builds the LLVM IR of the project's debug test build, as `zig.ll` in `directory`. `zig test` on the
 /// root file needs no change to the project's build, but it can't see modules that only
 /// `build.zig` provides; a project that imports those can't have its call graph checked.
+/// It shares the project's cache, which is content-addressed: the IR build only adds to it,
+/// and changes nothing the project's own builds use.
 pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     let output = directory.join("zig.ll");
     let entry = TEST_ROOTS

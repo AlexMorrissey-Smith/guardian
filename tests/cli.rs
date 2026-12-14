@@ -423,6 +423,113 @@ fn check_runs_a_rust_project() {
     assert!(report.contains("fuzz tests 100000 runs: pass"), "{report}");
 }
 
+/// `callgraph` and `mutate` build in guardian's own directories, never in the project's,
+/// even when the project keeps its build in a target directory of its own inside the
+/// repository: afterwards its `cargo test` has nothing to compile.
+#[test]
+fn rust_steps_leave_the_project_build_alone() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("cargo isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("rust-build");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write(".cargo/config.toml", "[build]\ntarget-dir = \"out\"\n");
+    repo.write(
+        "src/lib.rs",
+        "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        \
+         assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    repo.write(".gitignore", "out/\n");
+    repo.commit();
+    let cargo_test = || {
+        Command::new("cargo")
+            .arg("test")
+            .current_dir(&repo.path)
+            .output()
+            .expect("cargo runs")
+    };
+    let warm = cargo_test();
+    assert!(warm.status.success(), "{}", stderr(&warm));
+    let callgraph = repo.guardian(&["callgraph"]);
+    assert!(callgraph.status.success(), "{}", stderr(&callgraph));
+    assert!(repo.file(".guardian/ir/target").is_dir());
+    // With its IR gone, Cargo sees the package as built and writes none: guardian cleans
+    // the package to build it again, which must not reach the project's build.
+    std::fs::remove_file(repo.file(".guardian/ir/demo.ll")).expect("callgraph wrote the IR");
+    let again = repo.guardian(&["callgraph"]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let mutate = repo.guardian(&["mutate", "--workers", "1", "src/lib.rs"]);
+    assert!(mutate.status.success(), "{}", stderr(&mutate));
+    let after = cargo_test();
+    assert!(after.status.success(), "{}", stderr(&after));
+    assert!(
+        !stderr(&after).contains("Compiling demo"),
+        "the project's build was changed:\n{}",
+        stderr(&after)
+    );
+}
+
+/// In a workspace where one package's tests already fail, `check` still runs every package's
+/// tests and names the failing one, and mutation testing still runs on the other package:
+/// each mutant runs only its own package's tests.
+#[test]
+fn check_keeps_going_past_a_failing_package() {
+    if Command::new("cargo").arg("--version").output().is_err() {
+        eprintln!("cargo isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("rust-workspace");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"good\", \"bad\"]\nresolver = \"3\"\n",
+    );
+    for name in ["good", "bad"] {
+        repo.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+        repo.write(&format!("{name}/src/lib.rs"), "");
+    }
+    repo.write(".gitignore", "target/\n");
+    repo.commit();
+    repo.write(
+        "good/src/lib.rs",
+        "pub fn big(x: u32) -> bool {\n    x > 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn edges() {\n        \
+         assert!(super::big(11));\n        assert!(!super::big(10));\n    }\n}\n",
+    );
+    repo.write(
+        "bad/src/lib.rs",
+        "pub fn small(x: u32) -> bool {\n    x < 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn wrong() {\n        \
+         assert!(super::small(10));\n    }\n}\n",
+    );
+    let check = repo.guardian(&["check"]);
+    let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
+        .expect("check writes a report");
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(report.contains("test-dev: fail"), "{report}");
+    assert!(report.contains("failed tests (1):"), "{report}");
+    assert!(report.contains("test tests::wrong ... FAILED"), "{report}");
+    assert!(report.contains("full output: "), "{report}");
+    assert!(repo.file(".guardian/steps/test-dev.log").is_file());
+    assert!(
+        report.contains("mutate good/src/lib.rs: 3 of 3 caught"),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "mutate bad/src/lib.rs: skipped: the tests fail before any change (`cargo test -p bad`)"
+        ),
+        "{report}"
+    );
+}
+
 /// Clippy's findings fail `check` with the rule each lint maps to: `unwrap` is R7.
 #[test]
 fn check_fails_on_clippy_rule_findings() {

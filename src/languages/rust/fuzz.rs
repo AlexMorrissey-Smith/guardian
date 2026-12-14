@@ -7,7 +7,8 @@
 //!   cargo-fuzz needs a nightly toolchain.
 
 use super::super::FuzzCommand;
-use std::path::Path;
+use super::package_arguments;
+use std::path::{Path, PathBuf};
 
 /// Where cargo-fuzz keeps its targets, from the build root.
 const CARGO_FUZZ_TARGETS: &str = "fuzz/fuzz_targets";
@@ -20,25 +21,27 @@ pub fn has_release_safe(root: &Path) -> bool {
         .any(|line| line.trim() == "[profile.release-safe]")
 }
 
-pub fn fuzz_commands(root: &Path, sources: &[String], runs: u64) -> Vec<FuzzCommand> {
+pub fn fuzz_commands(root: &Path, files: &[(PathBuf, String)], runs: u64) -> Vec<FuzzCommand> {
     let mut commands = Vec::new();
-    if sources.iter().any(|text| has_fuzz_test(text)) {
+    let fuzzed: Vec<&PathBuf> = files
+        .iter()
+        .filter(|(_, text)| has_fuzz_test(text))
+        .map(|(path, _)| path)
+        .collect();
+    if !fuzzed.is_empty() {
         let profile = if has_release_safe(root) {
             "release-safe"
         } else {
             "release"
         };
-        let argv = [
-            "cargo",
-            "test",
-            "--workspace",
-            "--profile",
-            profile,
-            "fuzz_",
-        ];
+        let mut argv: Vec<String> = ["cargo", "test", "--no-fail-fast"]
+            .map(str::to_owned)
+            .to_vec();
+        argv.extend(package_arguments(root, &fuzzed));
+        argv.extend(["--profile", profile, "fuzz_"].map(str::to_owned));
         commands.push(FuzzCommand {
             name: "tests".to_owned(),
-            argv: argv.map(str::to_owned).to_vec(),
+            argv,
         });
     }
     for target in cargo_fuzz_targets(root) {
@@ -110,5 +113,29 @@ mod tests {
         let rust_lint = commands.iter().find(|command| command.name == "rust_lint");
         let argv = &rust_lint.expect("found above").argv;
         assert_eq!(argv[argv.len() - 1], "-runs=7");
+    }
+
+    /// The fuzz run builds only the packages that have fuzz tests, not the whole workspace;
+    /// a fuzz test outside every package runs the workspace.
+    #[test]
+    fn fuzz_tests_run_in_their_own_packages() {
+        let dir = crate::testing::TempDir::new("fuzz-packages");
+        dir.write("Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+        dir.write("a/Cargo.toml", "[package]\nname = \"a\"\n");
+        dir.write("b/Cargo.toml", "[package]\nname = \"b\"\n");
+        let fuzzed = "#[test]\nfn fuzz_parse() {}\n".to_owned();
+        let files = [
+            (dir.path().join("a/src/lib.rs"), fuzzed.clone()),
+            (dir.path().join("b/src/lib.rs"), "pub fn f() {}\n".to_owned()),
+        ];
+        let commands = fuzz_commands(dir.path(), &files, 7);
+        let argv = &commands.first().expect("a fuzz test is run").argv;
+        assert!(argv.windows(2).any(|pair| pair == ["-p", "a"]), "{argv:?}");
+        assert!(!argv.contains(&"b".to_owned()), "{argv:?}");
+        assert!(!argv.contains(&"--workspace".to_owned()), "{argv:?}");
+        let loose = [(dir.path().join("tools/x.rs"), fuzzed)];
+        let workspace = fuzz_commands(dir.path(), &loose, 7);
+        let whole = &workspace.first().expect("a fuzz test is run").argv;
+        assert!(whole.contains(&"--workspace".to_owned()), "{whole:?}");
     }
 }
