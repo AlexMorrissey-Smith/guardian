@@ -108,12 +108,12 @@ fn line_shift(registry: &Registry, text: &str, chosen: usize) -> Outcome {
     shifted_text.push_str("\n\n");
     shifted_text.push_str(&lines[at..].join("\n"));
     let moved = |number: usize| if number >= line { number + 1 } else { number };
-    let mut expected = lint(registry, Language::Zig, text);
+    let mut expected = lint(registry, Language::Zig, "a.zig", text);
     for finding in &mut expected {
         finding.line = moved(finding.line);
         finding.line_last = moved(finding.line_last);
     }
-    let found = lint(registry, Language::Zig, &shifted_text);
+    let found = lint(registry, Language::Zig, "a.zig", &shifted_text);
     ensure(places(&found) == places(&expected), || {
         format!("a blank line above line {line} changed more than line numbers")
     })
@@ -162,8 +162,8 @@ fn rename(registry: &Registry, text: &str, chosen: usize) -> Outcome {
             .collect();
         places(&kept)
     };
-    let before = keep(lint(registry, Language::Zig, text));
-    let after = keep(lint(registry, Language::Zig, &renamed));
+    let before = keep(lint(registry, Language::Zig, "a.zig", text));
+    let after = keep(lint(registry, Language::Zig, "a.zig", &renamed));
     ensure(before == after, || {
         format!("renaming `{name}` to `{fresh}` changed findings")
     })

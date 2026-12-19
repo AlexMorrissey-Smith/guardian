@@ -102,8 +102,8 @@ impl Project {
         })
     }
 
-    /// The source files under each root-relative pathspec, in the project's languages, and each
-    /// file that a pathspec names, in any. In a git repository that is tracked and untracked
+    /// The source files under each root-relative pathspec, in the project's languages and not in
+    /// Cargo's output, and each file that a pathspec names, in any. In a git repository that is tracked and untracked
     /// files, minus ignored ones; elsewhere, a walk of the tree.
     pub fn sources(&self, pathspecs: &[String]) -> Result<Vec<String>, String> {
         let wanted = self.languages()?;
@@ -126,6 +126,7 @@ impl Project {
             languages::detect(path)
                 .is_some_and(|language| wanted.contains(&language) || pathspecs.contains(path))
                 && self.root.join(path).is_file()
+                && (pathspecs.contains(path) || !languages::is_in_cargo_output(&self.root, path))
         });
         paths.sort();
         paths.dedup();
@@ -165,11 +166,7 @@ impl Project {
             let entries =
                 std::fs::read_dir(&path).map_err(|error| format!("{}: {error}", path.display()))?;
             for entry in entries.flatten() {
-                let name = entry.file_name();
-                if !languages::GENERATED_DIRECTORIES
-                    .iter()
-                    .any(|skipped| name == *skipped)
-                {
+                if !languages::is_build_output(&path, &entry.file_name()) {
                     pending.push(entry.path());
                 }
             }
@@ -270,6 +267,13 @@ mod tests {
             dir.write("AGENTS.md", &line);
             assert_eq!(project.languages(), Ok(vec![Language::Zig]));
         }
+        dir.write(
+            "AGENTS.md",
+            "# AGENTS.md: Rust engineering rules (guardian)\n",
+        );
+        assert_eq!(project.languages(), Ok(vec![Language::Rust]));
+        dir.write("guardian.toml", "languages = [\"zig\", \"rust\"]\n");
+        assert_eq!(project.languages(), Ok(vec![Language::Zig, Language::Rust]));
         dir.write("guardian.toml", "languages = [\"zig\", \"zig\"]\n");
         assert_eq!(project.languages(), Ok(vec![Language::Zig]));
         for wrong in ["[]", "\"zig\"", "[\"cobol\"]", "[1]"] {

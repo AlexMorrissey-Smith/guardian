@@ -1,0 +1,1 @@
+const MAX_EVENTS: u32 = 4;

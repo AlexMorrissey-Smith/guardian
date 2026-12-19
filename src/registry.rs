@@ -61,14 +61,16 @@ pub struct Entry {
     /// Suggestions only: the rules this one protects.
     #[serde(default)]
     pub protects: Vec<String>,
-    /// How Zig checks the entry. None: the entry doesn't apply to Zig.
+    /// How each language checks the entry. None: the entry doesn't apply to that language.
     pub zig: Option<String>,
+    pub rust: Option<String>,
 }
 
 impl Entry {
     pub fn checked_by(&self, language: Language) -> Option<&str> {
         match language {
             Language::Zig => self.zig.as_deref(),
+            Language::Rust => self.rust.as_deref(),
         }
     }
 }
@@ -134,6 +136,7 @@ pub struct LanguageInfo {
 #[serde(deny_unknown_fields)]
 pub struct Languages {
     pub zig: LanguageInfo,
+    pub rust: LanguageInfo,
 }
 
 fn line_comment() -> String {
@@ -156,6 +159,7 @@ impl Registry {
     pub fn language(&self, language: Language) -> &LanguageInfo {
         match language {
             Language::Zig => &self.languages.zig,
+            Language::Rust => &self.languages.rust,
         }
     }
 
@@ -165,18 +169,20 @@ impl Registry {
     }
 }
 
-/// The languages guardian has rules for: Zig only.
+/// The languages guardian has rules for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Language {
     Zig,
+    Rust,
 }
 
 impl Language {
-    pub const ALL: [Language; 1] = [Language::Zig];
+    pub const ALL: [Language; 2] = [Language::Zig, Language::Rust];
 
     pub fn from_name(name: &str) -> Option<Language> {
         match name {
             "zig" => Some(Language::Zig),
+            "rust" => Some(Language::Rust),
             _ => None,
         }
     }
@@ -184,6 +190,7 @@ impl Language {
     pub fn name(self) -> &'static str {
         match self {
             Language::Zig => "zig",
+            Language::Rust => "rust",
         }
     }
 }
@@ -363,6 +370,7 @@ mod tests {
                 .map(|&protected| protected.to_owned())
                 .collect(),
             zig: None,
+            rust: None,
         }
     }
 

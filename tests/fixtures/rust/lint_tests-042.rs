@@ -1,0 +1,1 @@
+static CACHE: Mutex<Vec<u8>> = Mutex::new(Vec::new());

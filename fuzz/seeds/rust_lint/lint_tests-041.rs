@@ -1,0 +1,1 @@
+static COUNT: AtomicU32 = AtomicU32::new(0);

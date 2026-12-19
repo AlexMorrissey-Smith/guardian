@@ -23,6 +23,9 @@ struct Options {
     git: bool,
 }
 
+const NO_RUST_TEMPLATE: &str = "there is no template for Rust yet; run \
+                                `guardian agents rust > AGENTS.md` in your project";
+
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
     let usage = "usage: guardian init zig [<dir>] [--no-check] [--no-git]";
     let Some((language_name, rest)) = arguments.split_first() else {
@@ -37,6 +40,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let name = match language {
         Language::Zig => scaffold_zig(registry, directory)?,
+        Language::Rust => return Err(NO_RUST_TEMPLATE.to_owned()),
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -53,6 +57,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     if options.check {
         let argv: Vec<&str> = match language {
             Language::Zig => vec!["zig", "build", "test"],
+            Language::Rust => vec!["cargo", "test"],
         };
         let shown = argv.join(" ");
         eprintln!("guardian: {shown}");
@@ -233,6 +238,7 @@ fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
     crate::git::run(directory, &["config", "core.hooksPath", ".githooks"])?;
     let formatter = match language {
         Language::Zig => "zig fmt",
+        Language::Rust => "cargo fmt",
     };
     eprintln!("guardian: git pre-commit hook on ({formatter} and the rules on each commit)");
     Ok(())

@@ -247,6 +247,58 @@ fn edit_hook_blocks_only_in_opted_in_projects() {
     assert_eq!(stderr(&ignored), "");
 }
 
+/// A Rust project is linted when it says it is Rust: its `.rs` files, at the line and column of
+/// each finding, but not what Cargo built in `target`, and not `.rs` files in a Zig project.
+#[test]
+fn rust_projects_are_linted_when_they_say_so() {
+    let repo = Repo::new("rust-lint");
+    repo.write("Cargo.toml", "[package]\nname = \"a\"\n");
+    repo.write("src/lib.rs", "pub fn run() {\n    loop {}\n}\n");
+    // A module may have the name of Cargo's folder; only the folder beside Cargo.toml is output.
+    repo.write("src/target/mod.rs", "// TODO: finish\n");
+    repo.write("target/debug/build/out.rs", "// TODO: generated\n");
+    let zig_only = repo.guardian(&["lint"]);
+    assert!(zig_only.status.success(), "{}", stdout(&zig_only));
+
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    let failed = repo.guardian(&["lint"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let text = stdout(&failed);
+    assert!(text.contains("src/lib.rs:2:5: R2 "), "{text}");
+    assert!(text.contains("src/target/mod.rs:1:4: R20 "), "{text}");
+    assert!(!text.contains("out.rs"), "{text}");
+
+    assert!(repo.guardian(&["baseline"]).status.success());
+    let passed = repo.guardian(&["lint"]);
+    assert!(passed.status.success(), "{}", stdout(&passed));
+}
+
+/// A Rust file that can't be parsed, as while it is half-written, gets a note and the checks
+/// that need no syntax tree. The note fails neither `lint` nor the edit hook; a rule does.
+#[test]
+fn unparsed_rust_files_get_a_note_not_a_block() {
+    let repo = Repo::new("rust-unparsed");
+    repo.write(
+        "AGENTS.md",
+        "# AGENTS.md: Rust engineering rules (guardian)\n",
+    );
+    repo.write("src/lib.rs", "pub fn run() {\n    let a = (1;\n");
+    let linted = repo.guardian(&["lint"]);
+    let text = format!("{}{}", stdout(&linted), stderr(&linted));
+    assert!(linted.status.success(), "{text}");
+    assert!(text.contains("src/lib.rs: can't be parsed"), "{text}");
+
+    let noted = repo.hook(&edit_event(&repo.file("src/lib.rs")));
+    let context = format!("{}{}", stdout(&noted), stderr(&noted));
+    assert!(noted.status.success(), "{context}");
+    assert!(context.contains("can't be parsed"), "{context}");
+
+    repo.write("src/lib.rs", "// XXX: hack\npub fn run() {\n");
+    let blocked = repo.hook(&edit_event(&repo.file("src/lib.rs")));
+    assert_eq!(blocked.status.code(), Some(2), "{}", stderr(&blocked));
+    assert!(stderr(&blocked).contains("src/lib.rs:1:4: R20 XXX comment"));
+}
+
 /// The Bash hook reports a broken rule once, not after every later command.
 #[test]
 fn bash_hook_reports_each_change_once() {

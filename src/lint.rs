@@ -207,6 +207,7 @@ pub fn changed(
                 findings,
                 notes: file.notes,
                 unfollowed: file.unfollowed,
+                unparsed: file.unparsed,
             }
         })
         .collect())
@@ -231,6 +232,7 @@ pub fn with_baseline(
                 findings: applied.shown,
                 notes,
                 unfollowed: file.unfollowed,
+                unparsed: file.unparsed,
             }
         })
         .collect();

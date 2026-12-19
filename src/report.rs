@@ -15,6 +15,9 @@ pub struct FileFindings {
     pub findings: Vec<Finding>,
     /// Notes about the file: a read error, or counts over the baseline.
     pub notes: Vec<String>,
+    /// Why the file couldn't be parsed, if it couldn't: only the checks that need no syntax tree
+    /// ran. A file is like that while it is being edited, so it doesn't fail the lint.
+    pub unparsed: Option<String>,
     /// Functions whose ownership wasn't followed: too long, or with too many paths or a
     /// labelled switch.
     pub unfollowed: Vec<String>,
@@ -44,6 +47,7 @@ pub fn group(project: &Project, build_root: &Path, found: Vec<Located>) -> Vec<F
                 path,
                 findings,
                 notes: Vec::new(),
+                unparsed: None,
             }
         })
         .collect()
@@ -85,6 +89,15 @@ pub fn render(
             if kind == Kind::Rule {
                 for note in &file.notes {
                     append(&mut rendered.text, format_args!("{}: {note}\n", file.path));
+                }
+                if let Some(reason) = &file.unparsed {
+                    append(
+                        &mut rendered.text,
+                        format_args!(
+                            "{}: can't be parsed, so most rules weren't checked: {reason}\n",
+                            file.path
+                        ),
+                    );
                 }
             }
             for finding in file
@@ -177,6 +190,7 @@ mod tests {
                 Finding::at("S1", 20, 1, "function is 50 lines".to_owned()),
             ],
             notes: Vec::new(),
+            unparsed: None,
         }]
     }
 

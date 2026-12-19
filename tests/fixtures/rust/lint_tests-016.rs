@@ -1,0 +1,1 @@
+struct Node { next: Option<Box<Node>> }

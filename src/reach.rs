@@ -19,7 +19,10 @@ pub fn check(project: &Project, files: &mut [FileFindings]) -> Result<(), String
         let Some(folder) = absolute.parent().filter(|_| absolute.is_file()) else {
             continue;
         };
-        let Some(language) = languages::detect(&file.path) else {
+        let Some(language) = languages::detect(&file.path).filter(|&found| {
+            // Listing every source costs most of a lint in a large project.
+            languages::checks_reach(found)
+        }) else {
             continue;
         };
         let found_root = project.build_root(folder, &[language]);
@@ -110,6 +113,7 @@ mod tests {
                 path,
                 findings: Vec::new(),
                 notes: Vec::new(),
+                unparsed: None,
             })
             .collect();
         check(&project, &mut files).expect("the project reads");

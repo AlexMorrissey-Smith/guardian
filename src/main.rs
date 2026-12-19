@@ -1,4 +1,4 @@
-//! guardian: Power of Ten rules for Zig, checked by one analyser that runs on any source
+//! guardian: Power of Ten rules for Zig and Rust, checked by one analyser that runs on any source
 //! tree. Nothing is copied into the project being checked.
 //!
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
@@ -40,8 +40,8 @@ usage: guardian <command> [options]
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
-  agents zig [--verify <path>]
-           Print Zig's AGENTS.md. With --verify, check that <path> matches it.";
+  agents zig|rust [--verify <path>]
+           Print the language's AGENTS.md. With --verify, check that <path> matches it.";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();

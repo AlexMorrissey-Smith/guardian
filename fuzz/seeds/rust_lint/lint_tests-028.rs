@@ -1,0 +1,1 @@
+fn push(x: u32) { let v = vec![x]; }

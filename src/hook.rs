@@ -15,7 +15,7 @@ use crate::languages;
 use crate::lint;
 use crate::project::Project;
 use crate::registry::Registry;
-use crate::report::{self, Show};
+use crate::report::{self, Show, append};
 use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -232,11 +232,19 @@ fn after_edit(registry: &Registry, path: &Path) -> ExitCode {
             rules.text, suggestions.text
         ));
     }
+    // The note that a file can't be parsed is in the rules' text. It says what the next edit
+    // may already mend, so it doesn't block.
+    let mut context = rules.text;
     if suggestions.suggestions > 0 {
-        let context = format!(
-            "guardian suggestions (advice, not rules):\n{}",
-            suggestions.text
+        append(
+            &mut context,
+            format_args!(
+                "guardian suggestions (advice, not rules):\n{}",
+                suggestions.text
+            ),
         );
+    }
+    if !context.is_empty() {
         let output = serde_json::json!({
             "hookSpecificOutput": { "hookEventName": "PostToolUse", "additionalContext": context }
         });

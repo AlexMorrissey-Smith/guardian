@@ -1,0 +1,1 @@
+fn f() { let id = TypeId::of::<u8>(); }

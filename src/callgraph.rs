@@ -345,6 +345,7 @@ fn tidy(language: Language, project: &Project, findings: Findings) -> Vec<FileFi
             });
             FileFindings {
                 notes: Vec::new(),
+                unparsed: None,
                 findings: waive(project, &path, findings),
                 path,
                 unfollowed: Vec::new(),

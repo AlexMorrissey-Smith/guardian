@@ -1,4 +1,4 @@
-//! guardian: Power of Ten rules for Zig, checked by one analyser that runs on any source
+//! guardian: Power of Ten rules for Zig and Rust, checked by one analyser that runs on any source
 //! tree. The binary (`main.rs`) is a thin command line over this library; the fuzz
 //! targets in `fuzz/` call it directly.
 

@@ -81,6 +81,7 @@ pub fn audit_file(
 ) -> Audited {
     let mut file = FileFindings {
         unfollowed: Vec::new(),
+        unparsed: None,
         path: path.to_owned(),
         findings: Vec::new(),
         notes: Vec::new(),
@@ -101,9 +102,10 @@ pub fn audit_file(
             };
         }
     };
-    let linted = languages::lint_waived(registry, language, &text);
+    let linted = languages::lint_waived(registry, language, path, &text);
     let mut exceptions = exception_comments(registry, language, path, &text, &linted.comments);
     file.findings = linted.findings;
+    file.unparsed = linted.unparsed;
     for exception in &mut exceptions {
         exception.used = linted
             .waived
@@ -409,6 +411,7 @@ const text = \"not an R99 exception: at all\";
             path: "a.zig".to_owned(),
             findings: vec![Finding::at("R4", 1, 1, String::new())],
             notes: Vec::new(),
+            unparsed: None,
         }];
         assert_eq!(
             baseline_progress(&baseline, &files),

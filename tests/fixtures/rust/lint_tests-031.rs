@@ -1,0 +1,1 @@
+fn new() -> Vec<u8> { Vec::with_capacity(4) }

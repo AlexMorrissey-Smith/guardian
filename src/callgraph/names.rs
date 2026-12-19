@@ -1,5 +1,5 @@
 //! What a compiled program's symbol names say about its functions. Each language writes them its
-//! own way.
+//! own way. Nothing compiles Rust for the call graph yet, so no name is special in it.
 
 use crate::registry::Language;
 
@@ -14,12 +14,14 @@ pub fn is_test(language: Language, name: &str) -> bool {
         Language::Zig => name
             .split('.')
             .any(|part| part.starts_with("test") || part.starts_with("Test")),
+        Language::Rust => false,
     }
 }
 
 pub fn is_panic(language: Language, name: &str) -> bool {
     match language {
         Language::Zig => ZIG_PANICS.iter().any(|panic| name.starts_with(panic)),
+        Language::Rust => false,
     }
 }
 
@@ -27,6 +29,7 @@ pub fn is_panic(language: Language, name: &str) -> bool {
 pub fn is_start(language: Language, name: &str) -> bool {
     match language {
         Language::Zig => name.starts_with("start."),
+        Language::Rust => false,
     }
 }
 
@@ -34,6 +37,7 @@ pub fn is_start(language: Language, name: &str) -> bool {
 pub fn is_thread_start(language: Language, name: &str) -> bool {
     match language {
         Language::Zig => name.starts_with("Thread.") && name.ends_with(".entryFn"),
+        Language::Rust => false,
     }
 }
 
@@ -45,6 +49,7 @@ pub fn is_main(language: Language, name: &str) -> bool {
             let parts: Vec<&str> = name.split('.').collect();
             matches!(parts[..], [_, "main"])
         }
+        Language::Rust => false,
     }
 }
 
@@ -52,6 +57,7 @@ pub fn is_main(language: Language, name: &str) -> bool {
 pub fn without_numbers(language: Language, text: &str) -> String {
     let marker = match language {
         Language::Zig => "__func_",
+        Language::Rust => return text.to_owned(),
     };
     let mut pieces = text.split(marker);
     let mut out = pieces.next().unwrap_or("").to_owned();

@@ -68,8 +68,11 @@ dependencies = [
 name = "guardian"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
+ "syn",
  "toml",
  "tree-sitter",
  "tree-sitter-zig",

@@ -1,0 +1,1 @@
+fn f(x: u8) { assert!(x > 0); }

@@ -1,0 +1,1 @@
+fn f() { unreachable!() } // parse rejected every other case

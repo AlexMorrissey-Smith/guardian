@@ -1,19 +1,23 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
 
+pub mod rust;
 pub mod zig;
 
 use crate::finding::{Exceptions, Finding};
 use crate::registry::{Language, Registry};
 
-/// Git pathspecs that cover every source file in these languages, for git commands that only
-/// need sources. `*` matches across directories in a pathspec.
+/// Git pathspecs that cover every source file in these languages, and the files beside them
+/// that change what is built from it, for git commands that only need those. `*` matches
+/// across directories in a pathspec.
 pub fn pathspecs(languages: &[Language]) -> Vec<&'static str> {
     languages
         .iter()
-        .map(|language| match language {
-            Language::Zig => "*.zig",
+        .flat_map(|language| match language {
+            Language::Zig => ["*.zig"].as_slice(),
+            Language::Rust => ["*.rs", "*Cargo.toml", "*Cargo.lock"].as_slice(),
         })
+        .copied()
         .collect()
 }
 
@@ -30,28 +34,62 @@ pub fn detect(path: &str) -> Option<Language> {
         return None;
     }
     let extension = name.rsplit_once('.').map(|(_, extension)| extension)?;
-    (extension == "zig").then_some(Language::Zig)
+    match extension {
+        "zig" => Some(Language::Zig),
+        "rs" => Some(Language::Rust),
+        _ => None,
+    }
 }
 
 /// Zig's local build cache, by its name in a copy.
 const ZIG_CACHE: &str = ".zig-cache";
 /// Where Zig puts its local cache when the project moves it.
 const ZIG_LOCAL_CACHE: &str = "ZIG_LOCAL_CACHE_DIR";
+/// Where Cargo builds when the project moves it.
+const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
 
 /// Folders that hold build outputs, caches, fetched dependencies and version control:
 /// nothing in them is the project's own source.
 pub const GENERATED_DIRECTORIES: [&str; 5] =
     [".git", ".zig-cache", "zig-out", "zig-pkg", ".guardian"];
 
+/// Whether the folder `name` in `dir` holds build outputs. Unlike [`GENERATED_DIRECTORIES`],
+/// Cargo's `target` is a name that source can have, so it only counts beside a `Cargo.toml`.
+pub fn is_build_output(dir: &std::path::Path, name: &std::ffi::OsStr) -> bool {
+    GENERATED_DIRECTORIES.iter().any(|skipped| name == *skipped)
+        || (name == rust::TARGET && dir.join(rust::BUILD_FILE).is_file())
+}
+
+/// Whether the root-relative `path` is in a folder that Cargo builds in, which git may list when
+/// the project doesn't ignore it.
+pub fn is_in_cargo_output(root: &std::path::Path, path: &str) -> bool {
+    let mut dir = root.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    for _ in 0..path.len() {
+        let Some(part) = parts.next() else {
+            break;
+        };
+        if parts.peek().is_none() {
+            break;
+        }
+        if part == rust::TARGET && dir.join(rust::BUILD_FILE).is_file() {
+            return true;
+        }
+        dir.push(part);
+    }
+    false
+}
+
 /// Whether `dir` is the root of a build in this language: it has its build file.
 pub fn is_build_root(dir: &std::path::Path, language: Language) -> bool {
     match language {
         Language::Zig => dir.join(zig::BUILD_FILE).is_file(),
+        Language::Rust => dir.join(rust::BUILD_FILE).is_file(),
     }
 }
 
 /// The language a build root builds: Zig when it has a `build.zig`, or a test root, since
-/// `zig test src/root.zig` needs no build file.
+/// `zig test src/root.zig` needs no build file; else Rust when it has a `Cargo.toml`.
 pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
     Language::ALL.into_iter().find(|&language| {
         is_build_root(root, language)
@@ -59,6 +97,7 @@ pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
                 Language::Zig => zig::TEST_ROOTS
                     .iter()
                     .any(|entry| root.join(entry).is_file()),
+                Language::Rust => false,
             }
     })
 }
@@ -72,19 +111,21 @@ pub enum Step {
 }
 
 /// The language a step runs in for this build, or why it can't run there: no build file and
-/// no test root.
+/// no test root, or a language that it isn't built for yet.
 pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
     let name = match step {
         Step::CallGraph => "the call graph",
         Step::Mutation => "mutation testing",
         Step::Fuzzing => "fuzzing",
     };
-    language_of_build(build_root).ok_or_else(|| {
-        format!(
+    match language_of_build(build_root) {
+        Some(Language::Zig) => Ok(Language::Zig),
+        Some(Language::Rust) => Err(format!("{name} isn't built for Rust yet")),
+        None => Err(format!(
             "no build.zig, src/root.zig or src/main.zig in {}, so {name} can't run",
             build_root.display()
-        )
-    })
+        )),
+    }
 }
 
 /// What following ownership says about one file.
@@ -101,6 +142,8 @@ pub struct Followed {
 pub fn ownership(language: Language, root: &std::path::Path, paths: &[String]) -> Vec<Followed> {
     match language {
         Language::Zig => zig::ownership::check_files(root, paths),
+        // The borrow checker does this.
+        Language::Rust => vec![Followed::default(); paths.len()],
     }
 }
 
@@ -108,6 +151,16 @@ pub fn ownership(language: Language, root: &std::path::Path, paths: &[String]) -
 pub fn unfollowed_reason(language: Language) -> &'static str {
     match language {
         Language::Zig => "it is too long, has too many paths or has a labelled switch",
+        Language::Rust => "the borrow checker does that",
+    }
+}
+
+/// Whether [`reached`] can tell for this language which files the build compiles.
+pub fn checks_reach(language: Language) -> bool {
+    match language {
+        Language::Zig => true,
+        // Phase 8: Cargo's dependency files.
+        Language::Rust => false,
     }
 }
 
@@ -120,6 +173,7 @@ pub fn reached(
 ) -> Option<std::collections::BTreeSet<String>> {
     match language {
         Language::Zig => zig::reach::reached(build_root, inside),
+        Language::Rust => None,
     }
 }
 
@@ -130,6 +184,7 @@ pub fn has_tests(language: Language, text: &str) -> bool {
             let line = line.trim_start();
             line.starts_with("test \"") || line.starts_with("test {")
         }),
+        Language::Rust => text.lines().any(|line| line.trim() == "#[test]"),
     }
 }
 
@@ -167,6 +222,7 @@ pub fn programs(language: Language, root: &std::path::Path) -> Result<Vec<Progra
             let programs = zig::programs::programs(root)?;
             Ok(programs.into_iter().map(Program::Zig).collect())
         }
+        Language::Rust => Err("the call graph isn't built for Rust yet".to_owned()),
     }
 }
 
@@ -174,6 +230,7 @@ pub fn programs(language: Language, root: &std::path::Path) -> Result<Vec<Progra
 pub fn callee(language: Language, statement: &str) -> Option<String> {
     match language {
         Language::Zig => zig::callee(statement),
+        Language::Rust => None,
     }
 }
 
@@ -181,13 +238,15 @@ pub fn callee(language: Language, statement: &str) -> Option<String> {
 pub fn skipped_calls(language: Language) -> &'static [&'static str] {
     match language {
         Language::Zig => &zig::SKIP_CALLS,
+        Language::Rust => &[],
     }
 }
 
-/// The changes mutation testing tries in a file.
+/// The changes mutation testing tries in a file. None yet for Rust.
 pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
+        Language::Rust => Vec::new(),
     }
 }
 
@@ -202,6 +261,10 @@ pub fn cache_directories(
             std::env::var_os(ZIG_LOCAL_CACHE)
                 .map_or_else(|| build_root.join(ZIG_CACHE), std::path::PathBuf::from),
         ],
+        Language::Rust => vec![
+            std::env::var_os(CARGO_TARGET_DIR)
+                .map_or_else(|| build_root.join(rust::TARGET), std::path::PathBuf::from),
+        ],
     }
 }
 
@@ -209,6 +272,7 @@ pub fn cache_directories(
 pub fn copy_cache(language: Language, copy: &std::path::Path) -> std::path::PathBuf {
     match language {
         Language::Zig => copy.join(ZIG_CACHE),
+        Language::Rust => copy.join(rust::TARGET),
     }
 }
 
@@ -219,6 +283,7 @@ pub fn cache_environment(
 ) -> Vec<(String, std::path::PathBuf)> {
     match language {
         Language::Zig => vec![(ZIG_LOCAL_CACHE.to_owned(), cache.to_path_buf())],
+        Language::Rust => vec![(CARGO_TARGET_DIR.to_owned(), cache.to_path_buf())],
     }
 }
 
@@ -227,6 +292,7 @@ pub fn cache_environment(
 pub fn outside_dependencies(language: Language, build_root: &std::path::Path) -> Vec<String> {
     match language {
         Language::Zig => zig::outside_dependencies(build_root),
+        Language::Rust => Vec::new(),
     }
 }
 
@@ -240,12 +306,17 @@ pub fn copy_environment(
 }
 
 /// Whether a line of test output names a failed test. For Zig's test runner that is
-/// `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b' failed`.
+/// `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b' failed`. For Rust's it is
+/// `test a::b ... FAILED`, or a test that has run for long and may hang.
 pub fn is_failure_line(language: Language, line: &str) -> bool {
     let line = line.trim_start();
     match language {
         Language::Zig => {
             line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"))
+        }
+        Language::Rust => {
+            line.starts_with("test ")
+                && (line.ends_with("... FAILED") || line.contains("has been running for over"))
         }
     }
 }
@@ -259,6 +330,7 @@ pub fn test_commands(
 ) -> Vec<Vec<String>> {
     match language {
         Language::Zig => zig::test_commands(build_root, files),
+        Language::Rust => Vec::new(),
     }
 }
 
@@ -266,6 +338,7 @@ pub fn test_commands(
 pub fn is_compile_error(language: Language, output: &str) -> bool {
     match language {
         Language::Zig => zig::is_compile_error(output),
+        Language::Rust => output.contains("error: could not compile"),
     }
 }
 
@@ -289,6 +362,7 @@ pub fn fuzz_commands(
             .map(|argv| FuzzCommand { argv })
             .into_iter()
             .collect(),
+        Language::Rust => Vec::new(),
     }
 }
 
@@ -296,6 +370,7 @@ pub fn fuzz_commands(
 pub fn saved_input(language: Language, line: &str) -> Option<&str> {
     match language {
         Language::Zig => zig::saved_input(line),
+        Language::Rust => None,
     }
 }
 
@@ -306,6 +381,7 @@ pub fn keep_input_hint(language: Language) -> &'static str {
             "Put each beside its test and in its options, \
              `.corpus = &.{@embedFile(\"<name>\")}`, so every test run tries it"
         }
+        Language::Rust => "Add a test that reads each with `include_bytes!`",
     }
 }
 
@@ -314,6 +390,7 @@ pub fn keep_input_hint(language: Language) -> &'static str {
 pub fn tool_ignores(language: Language) -> &'static [&'static str] {
     match language {
         Language::Zig => &["zig fmt: off"],
+        Language::Rust => &["rustfmt::skip"],
     }
 }
 
@@ -363,8 +440,9 @@ pub fn build_sources(
 }
 
 /// Every finding in one file's source, after exceptions, sorted by place.
-pub fn lint(registry: &Registry, language: Language, text: &str) -> Vec<Finding> {
-    lint_waived(registry, language, text).findings
+/// `path` is the file's, from the project's root: Rust's test files are known by it.
+pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> Vec<Finding> {
+    lint_waived(registry, language, path, text).findings
 }
 
 /// A finding an exception comment waived, and the 1-based line of that comment.
@@ -377,16 +455,28 @@ pub struct Linted<'a> {
     /// Each with the 1-based line of the comment that waived it.
     pub waived: Vec<Waived>,
     pub comments: Vec<Comment<'a>>,
+    /// Why the file couldn't be parsed. Then `findings` has only what needs no syntax tree.
+    pub unparsed: Option<String>,
 }
 
 /// The findings, and those exception comments waived, with the comment that waived each.
-pub fn lint_waived<'a>(registry: &Registry, language: Language, text: &'a str) -> Linted<'a> {
-    let (comments, mut findings) = match language {
+pub fn lint_waived<'a>(
+    registry: &Registry,
+    language: Language,
+    path: &str,
+    text: &'a str,
+) -> Linted<'a> {
+    let (comments, checked) = match language {
         Language::Zig => {
             let comments = zig::comments(text);
             let findings = zig::check(registry, text, &comments);
-            (comments, findings)
+            (comments, Ok(findings))
         }
+        Language::Rust => (rust::comments(text), rust::check(registry, path, text)),
+    };
+    let (mut findings, unparsed) = match checked {
+        Ok(findings) => (findings, None),
+        Err(reason) => (Vec::new(), Some(reason)),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
@@ -407,6 +497,7 @@ pub fn lint_waived<'a>(registry: &Registry, language: Language, text: &'a str) -
         findings,
         waived,
         comments,
+        unparsed,
     }
 }
 
@@ -460,6 +551,7 @@ fn check_debt_markers(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
 fn reported_ids(language: Language) -> &'static [&'static str] {
     match language {
         Language::Zig => &ZIG_IDS,
+        Language::Rust => &RUST_IDS,
     }
 }
 
@@ -471,13 +563,19 @@ const ZIG_IDS: [&str; 34] = [
 ];
 
 #[cfg(test)]
+const RUST_IDS: [&str; 25] = [
+    "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R20", "S1", "S2",
+    "S3", "S4", "S6", "S7", "S8", "S9", "S10", "S16", "S17", "S18",
+];
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::registry;
 
     fn ids(text: &str) -> Vec<&'static str> {
         let registry = registry::load().expect("the shipped registry is valid");
-        lint(&registry, Language::Zig, text)
+        lint(&registry, Language::Zig, "src/a.zig", text)
             .iter()
             .map(|finding| finding.id)
             .collect()
@@ -493,7 +591,10 @@ mod tests {
         assert_eq!(detect(".zig-cache/o/ab/dependencies.zig"), None);
         assert_eq!(detect("vendor/zig-pkg/lib/a.zig"), None);
         assert_eq!(detect("src/cache/a.zig"), Some(Language::Zig));
-        assert_eq!(detect("src/lib.rs"), None);
+        assert_eq!(detect("src/lib.rs"), Some(Language::Rust));
+        assert_eq!(detect("build.rs"), Some(Language::Rust));
+        // A module can have the name of Cargo's folder.
+        assert_eq!(detect("src/target/mod.rs"), Some(Language::Rust));
         assert_eq!(detect("src/main.py"), None);
     }
 
@@ -502,11 +603,10 @@ mod tests {
     #[test]
     fn pathspecs_cover_every_language() {
         for language in Language::ALL {
-            let specs = pathspecs(&[language]);
-            assert_eq!(specs.len(), 1);
-            assert_eq!(detect(&specs[0].replace('*', "a")), Some(language));
+            let sources = pathspecs(&[language])[0].replace('*', "a");
+            assert_eq!(detect(&sources), Some(language));
         }
-        assert_eq!(pathspecs(&Language::ALL).len(), Language::ALL.len());
+        assert_eq!(pathspecs(&Language::ALL).len(), 4);
     }
 
     /// Every ID a check reports is a registry entry for the language.
@@ -563,7 +663,8 @@ mod tests {
     }
 
     /// Lints every fixture in `tests/fixtures/<language>`, and compares
-    /// with `<name>.expected`: the findings it must give, one `line ID` a line. Returns
+    /// with `<name>.expected`: the findings it must give, one `line ID` a line, or one
+    /// `line:column ID` where the columns matter. Returns
     /// how many fixtures it checked, and a description of each that differs.
     fn fixture_failures(language: Language, extension: &str) -> (usize, Vec<String>) {
         let registry = registry::load().expect("the shipped registry is valid");
@@ -583,9 +684,17 @@ mod tests {
             let expected_text = std::fs::read_to_string(fixture.with_extension("expected"))
                 .expect("each fixture has expectations");
             let mut expected: Vec<String> = expected_text.lines().map(str::to_owned).collect();
-            let mut found: Vec<String> = lint(&registry, language, &text)
+            let has_columns = expected_text.contains(':');
+            let mut found: Vec<String> = lint(&registry, language, "src/fixture", &text)
                 .iter()
-                .map(|finding| format!("{} {}", finding.line, finding.id))
+                .map(|finding| {
+                    let column = if has_columns {
+                        format!(":{}", finding.column)
+                    } else {
+                        String::new()
+                    };
+                    format!("{}{column} {}", finding.line, finding.id)
+                })
                 .collect();
             expected.sort();
             found.sort();
@@ -613,6 +722,110 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    /// Every Rust fixture gets exactly the findings beside it. All but those with columns came
+    /// with the checks, from the tool they were written for.
+    #[test]
+    fn rust_fixtures_give_their_findings() {
+        let (checked, failures) = fixture_failures(Language::Rust, "rs");
+        assert!(checked >= 114, "only {checked} fixtures found");
+        assert!(
+            failures.is_empty(),
+            "{} fixture(s) differ:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// A Rust file that can't be parsed gets the checks that need no syntax tree, and says why
+    /// it got no others. One that nests as deep as it may is parsed, on whatever stack.
+    #[test]
+    fn unparsed_rust_files_say_so() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let linted = |text: &str| {
+            let linted = lint_waived(&registry, Language::Rust, "src/a.rs", text);
+            let ids: Vec<&str> = linted.findings.iter().map(|finding| finding.id).collect();
+            (ids.join(" "), linted.unparsed)
+        };
+        let (ids, reason) = linted("// TODO: more\nfn f() {\n    loop {}\n");
+        assert_eq!(ids, "R20");
+        assert!(reason.is_some_and(|reason| reason.starts_with("line 2: ")));
+    }
+
+    /// Every way to nest is parsed as deep as the guard allows, whatever stack the caller has,
+    /// and refused deeper than that.
+    #[test]
+    fn rust_nesting_is_bounded() {
+        // Each is `start`, `open` many times, `middle`, `close` as many, `end`.
+        const WAYS: [[&str; 5]; 14] = [
+            ["const A: u8 = ", "(", "1", ")", ";"],
+            ["const A: u8 = ", "!", "1", "", ";"],
+            ["const A: u8 = ", "{", "1", "}", ";"],
+            ["const A: u8 = ", "1 + ", "1", "", ";"],
+            ["const A: u8 = ", "", "a", ".a()", ";"],
+            ["const A: u8 = ", "", "a", "()", ";"],
+            ["const A: u8 = ", "a(", "1", ")", ";"],
+            ["const A: u8 = ", "a![", "1", "]", ";"],
+            ["const A: u8 = ", "|| ", "1", "", ";"],
+            ["const A: u8 = ", "match a { _ => ", "1", "}", ";"],
+            ["const A: u8 = ", "if a { 1 } else ", "{ 2 }", "", ";"],
+            ["type A = ", "&", "u8", "", ";"],
+            ["type A = ", "B<", "u8", ">", ";"],
+            ["", "mod a { ", "fn f() {}", " }", "\n"],
+        ];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let unparsed =
+            |text: &str| lint_waived(&registry, Language::Rust, "src/a.rs", text).unparsed;
+        for [start, open, middle, close, end] in WAYS {
+            let nested = |count: usize| {
+                let (open, close) = (open.repeat(count), close.repeat(count));
+                format!("{start}{open}{middle}{close}{end}")
+            };
+            let mut count = rust::NESTING_MAX;
+            while rust::nesting(&nested(count)).depth > rust::NESTING_MAX {
+                count -= 1;
+            }
+            assert!(count * 4 > rust::NESTING_MAX, "{open}{close}: {count}");
+            assert_eq!(unparsed(&nested(count)), None, "{open}{close} {count} deep");
+            let reason = unparsed(&nested(9_999)).unwrap_or_default();
+            assert!(
+                reason.contains("nested more than"),
+                "{open}{close}: {reason}"
+            );
+        }
+    }
+
+    /// Seeded random edits of every Rust fixture, through the lexer, syn and the checks:
+    /// nothing panics, and findings point inside the file.
+    #[test]
+    fn fuzz_rust_lint() {
+        use crate::testing::{check, ensure};
+        const PIECES: [&str; 14] = [
+            "fn ", "{", "}", "(", ")", "\"", "'", "//", "/*", "*/", "r#\"", "\\\n", "loop ",
+            "impl ",
+        ];
+        let registry = registry::load().expect("the shipped registry is valid");
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rust");
+        let fixtures: Vec<String> = std::fs::read_dir(&directory)
+            .expect("the fixtures exist")
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|found| found == "rs"))
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .collect();
+        check("rust lint", |generator| {
+            let fixture = generator.pick(&fixtures)?;
+            let text = generator.mutate(fixture, &PIECES)?;
+            let lines = text.lines().count() + 1;
+            for finding in lint(&registry, Language::Rust, "src/fuzz.rs", &text) {
+                ensure(
+                    (1..=lines).contains(&finding.line) && finding.line_last >= finding.line,
+                    || format!("{finding:?} in {text:?}"),
+                )?;
+            }
+            Ok(())
+        });
     }
 
     /// Seeded random edits of every fixture, through the whole lint and mutant selection:
@@ -657,7 +870,7 @@ mod tests {
             let lines = text.lines().count() + 1;
             let path = ["a.zig".to_owned()];
             let mut followed = zig::ownership::check(&path, |_| Some(text.clone()));
-            let mut findings = lint(&registry, Language::Zig, &text);
+            let mut findings = lint(&registry, Language::Zig, "a.zig", &text);
             findings.append(&mut followed[0].findings);
             for finding in findings {
                 ensure(

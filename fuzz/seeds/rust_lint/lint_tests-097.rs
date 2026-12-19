@@ -1,0 +1,1 @@
+fn f() { g().expect("new reserved a slot for every event"); }

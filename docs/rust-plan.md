@@ -334,6 +334,23 @@ Each phase leaves every Zig test, fixture and message as it is. **The common che
 - The `dyn` in `zig/ownership.rs` is gone, so it needs no R9 exception.
 - Left for phase 2, as nothing in Zig needs them: `target` in `GENERATED_DIRECTORIES`, a list from `language_of_build`, and a path for `lint` and `mutants`.
 
+**Phase 2 is written** (20 December 2026), uncommitted on `rust-phase-1`. Against its "done when":
+
+- **Fixtures:** all 109 old ones give their findings, through `rust_fixtures_give_their_findings`. Six new ones (`columns`, `r4_long_function`, `s1_near_limit`, `r10_expect_reason`, `r11_long_line`, `exception_above_attribute`) check columns as `line:column ID`, counted in characters.
+- **Corpus:** the 4,495 `.rs` files in the cargo registry and std's source (2.17 M lines) lint with no crash in 5.0 s on one thread. syn can't read 3 of them, which get the note. `Alter`'s 4,494 files give 43,110 rule findings and 1 note.
+- **Speed**, hyperfine, release: one `Alter` file takes 2.9 ms at the median size (289 lines), 6.4 ms at the 99th percentile (1,714 lines) and 17.2 ms for the largest (15,777 lines). The edit hook on the largest takes 28 ms. `guardian lint .` on `Alter` takes 1.15 s.
+- **Nesting:** `rust_nesting_is_bounded` builds 14 ways to nest, from brackets to `else if`, `&` and `mod`. Each parses at the deepest the guard allows and is refused at 9,999.
+- **Zig:** gui's `lint --advice .` is byte-identical to the version before phase 1, `callgraph` is the same without instance numbers, and `mutate`'s verdicts and report are identical. Linting one file takes 127.46 M instructions against 127.24 M (+0.2%). No Zig test, fixture or message changed.
+- `cargo test` passes (180 unit, 2 ignored; 16 CLI); Clippy and `cargo fmt --check` are clean; the fuzz package type-checks.
+
+What the next phases need to know:
+
+- **The nesting limit is 512, not 256.** The guard counts what nests without brackets too (`a.b().c()`, `!!a`, `if … else if`), so it reads deeper than brackets alone, and one real file reaches 453. A debug build overflowed 8 MiB at about 450 nested blocks and 300 nested `mod`s, and 2 MiB at 48. So every file is parsed on a thread with a 64 MiB stack, which is address space only.
+- **`reach::check` skips a language with no reach check** (`languages::checks_reach`). Before, it listed every source in the project before finding that out, which cost 80 ms per file in `Alter`.
+- **Cargo's `target`** is left out only beside a `Cargo.toml`, both in the walk and in what git lists, so `src/target/mod.rs` is still linted.
+- **Steps not built for Rust say so.** `check`'s test step says to run `cargo test`, `cargo fmt --check` and `cargo clippy --all-targets`. `callgraph`, `mutate` and `fuzz` stop with "isn't built for Rust yet", and `init rust` says there is no template. `rules/rust.md` says the same, and replaces the core text that promises mutants.
+- **Left for later:** a Rust metamorphic test beside `src/languages/zig/metamorphic.rs` (section 5 put it in phase 2; not written), and `#[expect]` reasons in the approved-exceptions list (phase 3).
+
 Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) should be set from phase 6's timings, not promised now.
 
 ## Dependencies
@@ -355,13 +372,13 @@ All four were in the old `Cargo.toml`. They bring one more crate, `unicode-ident
 
 To list in PLAN.md as each arrives:
 
-| Rule | Where                                                 | Why                                                                                     |
-| ---- | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| R1   | `languages/rust/checks.rs`, `errors.rs`, `mutants.rs` | `syn`'s `Visit` walks the tree by recursion. The nesting guard bounds its depth.        |
-| R1   | `syn`'s parser, in the dependency                     | The same, and the same guard                                                            |
-| R3   | Every file of guardian                                | A short-lived tool allocates freely. True already; unlisted.                            |
-| R5   | `languages/rust/checks.rs`                            | Many small visitor functions; the fixtures pin each check                               |
-| R6   | `testing.rs`, `tests/cli.rs`, `fuzz/fuzz_targets/*`   | Counters for unique folder names, and the registry loaded once. True already; unlisted. |
+| Rule | Where                                                  | Why                                                                                     |
+| ---- | ------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| R1   | `languages/rust/visitor.rs`, `errors.rs`, `mutants.rs` | `syn`'s `Visit` walks the tree by recursion. The nesting guard bounds its depth.        |
+| R1   | `syn`'s parser, in the dependency                      | The same, and the same guard                                                            |
+| R3   | Every file of guardian                                 | A short-lived tool allocates freely. True already; unlisted.                            |
+| R5   | `languages/rust/visitor.rs`                            | Many small visitor functions; the fixtures pin each check                               |
+| R6   | `testing.rs`, `tests/cli.rs`, `fuzz/fuzz_targets/*`    | Counters for unique folder names, and the registry loaded once. True already; unlisted. |
 
 No new `unsafe`.
 

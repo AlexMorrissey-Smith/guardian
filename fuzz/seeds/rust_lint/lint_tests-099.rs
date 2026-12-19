@@ -1,0 +1,1 @@
+fn f() { unreachable!("can't happen"); }

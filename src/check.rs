@@ -157,6 +157,13 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
             true
         }
         Some(Language::Zig) => run_zig_tests(root, steps),
+        Some(Language::Rust) => {
+            let reason = "guardian doesn't run Rust's yet; run `cargo test`, `cargo fmt --check` \
+                          and `cargo clippy --all-targets`";
+            append(steps, format_args!("test: skipped: {reason}\n"));
+            eprintln!("guardian: test skipped: {reason}");
+            true
+        }
     }
 }
 
@@ -329,6 +336,7 @@ fn mutate_changed(
             Language::Zig => {
                 "no src/root.zig, src/main.zig or build.zig, so there are no tests to run"
             }
+            Language::Rust => "it isn't built for Rust yet",
         };
         append(steps, format_args!("mutate: skipped: {reason}\n"));
         eprintln!("guardian: mutate skipped: {reason}");

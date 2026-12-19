@@ -492,6 +492,7 @@ pub fn run(
     };
     let tested = match language {
         Language::Zig => zig::run(&request, &mut tallies)?,
+        Language::Rust => return Err("mutation testing isn't built for Rust yet".to_owned()),
     };
     assert_eq!(tested.results.len(), given.len());
     for (file, verdicts) in tested.results.iter().enumerate() {
@@ -1058,6 +1059,7 @@ pub fn summarize(
             path,
             findings,
             notes: Vec::new(),
+            unparsed: None,
         });
     }
     Ok((summary, files))

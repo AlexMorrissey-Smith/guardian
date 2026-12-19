@@ -16,6 +16,7 @@ use std::fmt;
 
 const CORE: &str = include_str!("../rules/core.md");
 const ZIG: &str = include_str!("../rules/zig.md");
+const RUST: &str = include_str!("../rules/rust.md");
 const FIRST_MARKER: &str = "<!-- first -->";
 const REPLACE_MARKER: &str = "<!-- replace -->";
 /// More placeholders than this in one file means a runaway substitution.
@@ -71,6 +72,7 @@ impl fmt::Display for AgentsError {
 fn language_text(language: Language) -> &'static str {
     match language {
         Language::Zig => ZIG,
+        Language::Rust => RUST,
     }
 }
 
@@ -529,6 +531,44 @@ mod tests {
             .expect("core R1 text");
         let zig_r1 = text.find("@call(.always_tail").expect("Zig R1 text");
         assert!(core_r1 < zig_r1);
+    }
+
+    fn rust() -> String {
+        let registry = registry::load().expect("the shipped registry is valid");
+        render(&registry, Language::Rust).expect("the Rust AGENTS.md renders")
+    }
+
+    /// The Rust file merges the same way: the toolchain step leads, a rule with no Rust value
+    /// is left out of the table, and no placeholder survives.
+    #[test]
+    fn rust_renders_merged() {
+        let text = rust();
+        assert!(text.starts_with("# AGENTS.md: Rust engineering rules (guardian)"));
+        assert!(text.contains("### R9: "));
+        assert!(text.contains("#[expect(clippy::cast_possible_truncation"));
+        assert!(!text.contains("R21"));
+        assert!(!text.contains("| S11"));
+        assert!(text.contains("| S23"));
+        assert!(!text.contains("{{"));
+        assert!(!text.contains(FIRST_MARKER));
+        let toolchain = text
+            .find("Run `rustc --version`")
+            .expect("the Rust toolchain step is there");
+        let read = text
+            .find("Read the code around")
+            .expect("the core step is there");
+        assert!(toolchain < read);
+    }
+
+    /// `docs/AGENTS.rust.md` is current. If this fails, regenerate it with
+    /// `cargo run -- agents rust > docs/AGENTS.rust.md`.
+    #[test]
+    fn generated_rust_agents_is_current() {
+        let committed = include_str!("../docs/AGENTS.rust.md");
+        assert!(
+            committed == rust(),
+            "docs/AGENTS.rust.md is stale: regenerate it"
+        );
     }
 
     /// `docs/AGENTS.zig.md` is what the generator produces now. If this fails, regenerate it

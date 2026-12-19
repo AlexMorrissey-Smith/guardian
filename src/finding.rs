@@ -42,7 +42,6 @@ pub struct Exceptions<'a> {
 }
 
 impl<'a> Exceptions<'a> {
-    /// The exceptions in a Zig file.
     pub fn new(text: &'a str) -> Exceptions<'a> {
         let lines: Vec<&str> = text.lines().collect();
         let file_wide = lines
@@ -53,8 +52,8 @@ impl<'a> Exceptions<'a> {
         Exceptions { lines, file_wide }
     }
 
-    /// True when `<id> exception:` is on the 1-based `line`, in the comments directly above
-    /// it, or in a file-wide `//!` comment.
+    /// True when `<id> exception:` is on the 1-based `line`, in the comments and attributes
+    /// directly above it, or in a file-wide `//!` comment.
     pub fn waives(&self, id: &str, line: usize) -> bool {
         self.waiver(id, line).is_some()
     }
@@ -75,10 +74,13 @@ impl<'a> Exceptions<'a> {
         let end = index.min(self.lines.len());
         for at in (0..end).rev() {
             let text = self.lines[at].trim_start();
-            if !text.starts_with("//") {
+            // The block runs through Rust's attributes (`#[test]`), but only comments carry
+            // markers: an `#[expect]` reason is Clippy's.
+            let is_comment = text.starts_with("//");
+            if !is_comment && !text.starts_with("#[") {
                 break;
             }
-            if contains_marker(text, &marker) {
+            if is_comment && contains_marker(text, &marker) {
                 return Some(at + 1);
             }
         }
@@ -139,6 +141,21 @@ fn f() void {
         let exceptions = Exceptions::new("// R12 exception: names R12.\nwhile (true) {}\n");
         assert!(exceptions.waives("R12", 2));
         assert!(!exceptions.waives("R2", 2));
+    }
+
+    /// A Rust exception above a function reads through its attributes; an attribute's own
+    /// text never waives anything.
+    #[test]
+    fn exceptions_read_through_attributes() {
+        let text = "\
+// R4 exception: a generated table, kept in one place.
+#[must_use]
+#[expect(clippy::too_many_lines, reason = \"R6 exception: not a comment\")]
+fn table() {}
+";
+        let exceptions = Exceptions::new(text);
+        assert!(exceptions.waives("R4", 4));
+        assert!(!exceptions.waives("R6", 4));
     }
 
     #[test]

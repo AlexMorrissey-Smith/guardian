@@ -1,0 +1,145 @@
+//! What single expressions, types and attributes say, for the Rust checks.
+
+use quote::ToTokens;
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::{Attribute, Expr};
+
+/// The identifier words in a type, path or expression: `Box<dyn Error>` gives Box, dyn, Error.
+pub fn words(tokens: &impl ToTokens) -> Vec<String> {
+    // Identifiers only: a doc comment is a `#[doc = "…"]` string, and the words in it, or in
+    // any string, aren't code.
+    let mut found = Vec::new();
+    let mut pending = vec![tokens.to_token_stream()];
+    for _ in 0..TOKEN_GROUPS_MAX {
+        let Some(stream) = pending.pop() else {
+            return found;
+        };
+        for tree in stream {
+            match tree {
+                proc_macro2::TokenTree::Ident(ident) => found.push(ident.to_string()),
+                proc_macro2::TokenTree::Group(group) => pending.push(group.stream()),
+                proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+            }
+        }
+    }
+    found
+}
+
+/// More nested groups of tokens than any real item has.
+const TOKEN_GROUPS_MAX: usize = 1_000_000;
+
+/// True when an `#[expect(lint, reason = "...")]` reason starts `<ID> exception:`.
+pub fn expect_names_a_rule(attribute: &Attribute) -> bool {
+    let parser = Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+    let Ok(items) = attribute.parse_args_with(parser) else {
+        return false;
+    };
+    items.iter().any(|item| {
+        let syn::Meta::NameValue(pair) = item else {
+            return false;
+        };
+        let Expr::Lit(literal) = &pair.value else {
+            return false;
+        };
+        let syn::Lit::Str(reason) = &literal.lit else {
+            return false;
+        };
+        let text = reason.value();
+        let Some((id, _)) = text.trim_start().split_once(" exception:") else {
+            return false;
+        };
+        pair.path.is_ident("reason") && crate::registry::id_kind(id).is_some()
+    })
+}
+
+pub fn is_proof(text: Option<String>, words_min: usize) -> bool {
+    text.is_some_and(|text| text.split_whitespace().count() >= words_min)
+}
+
+/// The first argument of a macro call, when it is a string literal: `unreachable!("why")`.
+pub fn first_string_literal(mac: &syn::Macro) -> Option<String> {
+    let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
+    let arguments = parser.parse2(mac.tokens.clone()).ok()?;
+    if let Some(Expr::Lit(literal)) = arguments.first()
+        && let syn::Lit::Str(text) = &literal.lit
+    {
+        return Some(text.value());
+    }
+    None
+}
+
+/// Whether line `line` (1-based), or the comment block directly above it, has a comment of
+/// `words_min` words or more.
+pub fn has_proof_comment(lines: &[&str], line: u32, words_min: usize) -> bool {
+    let index = usize::try_from(line).expect("u32 fits in usize on supported targets") - 1;
+    let comment_words = |text: &str| {
+        text.find("//")
+            .map_or(0, |start| text[start + 2..].split_whitespace().count())
+    };
+    if lines
+        .get(index)
+        .is_some_and(|text| comment_words(text) >= words_min)
+    {
+        return true;
+    }
+    let mut word_count = 0;
+    for text in lines.iter().take(index).rev() {
+        if !text.trim_start().starts_with("//") {
+            break;
+        }
+        word_count += comment_words(text);
+    }
+    word_count >= words_min
+}
+
+/// R5: why an assertion can't fail, or `None`. Catches the obvious cases only: `true`,
+/// both sides the same, `|| true`, and a length compared `>= 0`.
+pub fn tautology(name: &str, tokens: &proc_macro2::TokenStream) -> Option<&'static str> {
+    let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
+    let arguments = parser.parse2(tokens.clone()).ok()?;
+    let text = |expr: &Expr| expr.to_token_stream().to_string();
+    if name.ends_with("_eq") {
+        let (left, right) = (arguments.first()?, arguments.get(1)?);
+        return (text(left) == text(right)).then_some("both sides are the same expression");
+    }
+    let mut condition = arguments.first()?;
+    if let Expr::Paren(inner) = condition {
+        condition = &inner.expr;
+    }
+    if is_true_literal(condition) {
+        return Some("it is `true`");
+    }
+    let Expr::Binary(binary) = condition else {
+        return None;
+    };
+    let is_or = matches!(binary.op, syn::BinOp::Or(_));
+    let is_reflexive = matches!(
+        binary.op,
+        syn::BinOp::Eq(_) | syn::BinOp::Le(_) | syn::BinOp::Ge(_)
+    );
+    let is_at_least = matches!(binary.op, syn::BinOp::Ge(_));
+    if is_or && (is_true_literal(&binary.left) || is_true_literal(&binary.right)) {
+        return Some("`|| true` is always true");
+    }
+    if is_reflexive && text(&binary.left) == text(&binary.right) {
+        return Some("both sides are the same expression");
+    }
+    let is_length_at_least_zero = is_zero(&binary.right) && is_len_call(&binary.left);
+    (is_at_least && is_length_at_least_zero).then_some("a length is never negative")
+}
+
+fn is_true_literal(expr: &Expr) -> bool {
+    let Expr::Lit(literal) = expr else {
+        return false;
+    };
+    matches!(&literal.lit, syn::Lit::Bool(value) if value.value)
+}
+
+fn is_zero(expr: &Expr) -> bool {
+    matches!(expr, Expr::Lit(l) if matches!(&l.lit, syn::Lit::Int(i) if i.base10_digits() == "0"))
+}
+
+fn is_len_call(expr: &Expr) -> bool {
+    matches!(expr, Expr::MethodCall(call) if call.method == "len")
+}
