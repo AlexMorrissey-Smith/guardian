@@ -9,6 +9,7 @@
 
 use crate::languages;
 use crate::project::Project;
+use crate::registry::Language;
 use crate::report::append;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -17,8 +18,6 @@ use std::process::{Command, ExitCode};
 pub const RUNS_DEFAULT: u64 = 100_000;
 /// Failing inputs, kept under the project's root.
 const KEPT: &str = ".guardian/fuzz";
-/// What Zig prints before the quoted path of a failing input.
-const SAVED: &str = "input saved to '";
 
 /// How the fuzz tests ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,7 +42,12 @@ pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
     let project = Project::containing(&cwd);
     let _watch = crate::progress::Watch::begin(&project.root)?;
     let mut report = String::new();
-    let ended = run(&project, &project.build_root(&cwd), runs, &mut report)?;
+    let ended = run(
+        &project,
+        &project.build_root(&cwd, &project.languages()?),
+        runs,
+        &mut report,
+    )?;
     print!("{report}");
     Ok(if ended == Fuzzed::Passed {
         ExitCode::SUCCESS
@@ -72,6 +76,7 @@ pub fn run(
     let files: Vec<(std::path::PathBuf, String)> = project
         .sources(&[prefix])?
         .iter()
+        .filter(|path| languages::detect(path) == Some(language))
         .map(|path| project.root.join(path))
         .filter_map(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)))
         .collect();
@@ -83,18 +88,17 @@ pub fn run(
     }
     let mut worst = Fuzzed::Passed;
     for command in &commands {
-        worst = worst.max(run_one(build_root, &command.argv, runs, report)?);
+        worst = worst.max(run_one(language, build_root, &command.argv, runs, report)?);
     }
     let kept = kept(&project.root);
     if !kept.is_empty() {
         append(
             report,
             format_args!(
-                "    {} failing input(s) in {KEPT}: {}. Put each beside its test and in its \
-                 options, `.corpus = &.{{@embedFile(\"<name>\")}}`, so every test run tries it; \
-                 then delete it there\n",
+                "    {} failing input(s) in {KEPT}: {}. {}; then delete it there\n",
                 kept.len(),
-                kept.join(", ")
+                kept.join(", "),
+                languages::keep_input_hint(language)
             ),
         );
     }
@@ -105,6 +109,7 @@ pub fn run(
 /// of its output on failure. `FUZZ_RUNS` tells seeded fuzz tests how many inputs to try;
 /// `zig build test --fuzz` takes the count as a flag and ignores it.
 fn run_one(
+    language: Language,
     build_root: &Path,
     argv: &[String],
     runs: u64,
@@ -120,19 +125,22 @@ fn run_one(
         .current_dir(build_root);
     let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
     let output = std::fs::read_to_string(&log).unwrap_or_default();
-    let found = saved_inputs(&output);
+    let found = saved_inputs(language, &output);
     for path in &found {
         keep(&root, &build_root.join(path));
     }
     let (passed, detail) = match ended {
         crate::process::Ended::Exited(_) if !found.is_empty() => {
-            (false, crate::check::failure_detail(&log, None))
+            (false, crate::check::failure_detail(language, &log, None))
         }
         crate::process::Ended::Exited(status) if status.success() => (true, String::new()),
-        crate::process::Ended::Exited(_) => (false, crate::check::failure_detail(&log, None)),
-        crate::process::Ended::Silent(idle) => {
-            (false, crate::check::failure_detail(&log, Some(idle)))
+        crate::process::Ended::Exited(_) => {
+            (false, crate::check::failure_detail(language, &log, None))
         }
+        crate::process::Ended::Silent(idle) => (
+            false,
+            crate::check::failure_detail(language, &log, Some(idle)),
+        ),
         crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", argv[0])),
     };
     let outcome = if passed { "pass" } else { "fail" };
@@ -145,12 +153,11 @@ fn run_one(
     })
 }
 
-/// The failing inputs that Zig's output says it saved, by path from the build root.
-fn saved_inputs(output: &str) -> Vec<&str> {
+/// The failing inputs that the output says were saved, by path from the build root.
+fn saved_inputs(language: Language, output: &str) -> Vec<&str> {
     output
         .lines()
-        .filter_map(|line| line.split_once(SAVED)?.1.split_once('\''))
-        .map(|(path, _)| path)
+        .filter_map(|line| languages::saved_input(language, line))
         .collect()
 }
 
@@ -188,8 +195,11 @@ mod tests {
     fn failing_inputs_are_kept() {
         let output =
             "ok\nerror: test 'a' exited with code 1; input saved to '.zig-cache/f/crash'\n";
-        assert_eq!(saved_inputs(output), [".zig-cache/f/crash"]);
-        assert_eq!(saved_inputs("Runs: 608 -> 690\n"), Vec::<&str>::new());
+        assert_eq!(saved_inputs(Language::Zig, output), [".zig-cache/f/crash"]);
+        assert_eq!(
+            saved_inputs(Language::Zig, "Runs: 608 -> 690\n"),
+            Vec::<&str>::new()
+        );
         let dir = crate::testing::TempDir::new("fuzz-kept");
         assert_eq!(kept(dir.path()), Vec::<String>::new());
         for input in ["one", "two", "one"] {

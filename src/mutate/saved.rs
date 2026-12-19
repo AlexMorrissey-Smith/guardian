@@ -5,12 +5,11 @@
 //! A result holds while what it depends on is the same. A mutant that a test binary caught
 //! depends on the files that binary is made from; one that survived, or didn't compile,
 //! depends on those of every binary that holds it. As with Zig's own cache of test runs, a
-//! file that a test opens while it runs isn't seen. Another Zig, another guardian or another
+//! file that a test opens while it runs isn't seen. Another compiler, another guardian or another
 //! test command drops them all.
 
 use super::{Mutant, Outcome, Verdict};
 use crate::git::Fingerprint;
-use crate::languages::units::Units;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
@@ -23,8 +22,13 @@ const RESULTS_MAX: usize = 500_000;
 /// What decides whether a kept result still holds.
 #[derive(Debug)]
 pub enum Depends {
-    /// By test binary.
-    On(Units),
+    /// By test binary: one that caught a mutant, or every one that holds its file.
+    On {
+        by_binary: BTreeMap<String, String>,
+        by_file: BTreeMap<String, String>,
+        /// The test command also runs something that isn't a test binary.
+        runs_others: bool,
+    },
     /// The tests can only be run whole, so any file counts: a hash of them all.
     Everything(String),
 }
@@ -35,11 +39,15 @@ impl Depends {
     fn hash(&self, path: &str, verdict: &Verdict) -> Option<String> {
         match self {
             Depends::Everything(hash) => Some(hash.clone()),
-            Depends::On(units) => match (&verdict.by, verdict.outcome) {
-                (Some(name), Outcome::Caught | Outcome::TimedOut) => units.hash_named(name),
+            Depends::On {
+                by_binary,
+                by_file,
+                runs_others,
+            } => match (&verdict.by, verdict.outcome) {
+                (Some(name), Outcome::Caught | Outcome::TimedOut) => by_binary.get(name).cloned(),
                 // The whole command decided, or every binary did.
-                _ if !units.others.is_empty() => None,
-                _ => Some(units.hash_holding(path)),
+                _ if *runs_others => None,
+                _ => by_file.get(path).cloned(),
             },
         }
     }
@@ -172,16 +180,14 @@ fn parse(lines: &str) -> BTreeMap<String, (String, Verdict)> {
     known
 }
 
-/// What every kept result shares: this build of guardian, the Zig that compiles, and the test
+/// What every kept result shares: this build of guardian, the compiler's version, and the test
 /// command. Guardian is known by its own program, so any change to it counts.
-pub fn identity(command: &[String]) -> String {
+pub fn identity(compiler: &str, command: &[String]) -> String {
     let mut fingerprint = Fingerprint::new();
     fingerprint.update(env!("CARGO_PKG_VERSION").as_bytes());
     let program = std::env::current_exe().and_then(std::fs::read);
     fingerprint.update(&program.unwrap_or_default());
-    let mut zig = std::process::Command::new("zig");
-    let version = crate::process::output(zig.arg("version"));
-    fingerprint.update(&version.map_or_else(|_| Vec::new(), |output| output.stdout));
+    fingerprint.update(compiler.as_bytes());
     for word in command {
         fingerprint.update(word.as_bytes());
     }

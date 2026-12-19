@@ -8,10 +8,10 @@
 //! them. What each mutated text gave is kept in `.guardian/first-pass.txt`, by the compiler's
 //! version and the text, so a run with nothing new runs nothing.
 
-use super::Target;
+use super::{Mutant, Target};
 use crate::git::Fingerprint;
-use crate::languages;
-use crate::registry::Language;
+use crate::languages::zig;
+use crate::mutate::Kind;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -21,8 +21,8 @@ const KEPT_MAX: usize = 200_000;
 
 /// Takes out of `targets` the mutants that fail the first pass, and gives how many went from
 /// each.
-pub fn drop_failing(language: Language, build_root: &Path, targets: &mut [Target]) -> Vec<usize> {
-    let version = languages::compiler_version(language);
+pub fn drop_failing(build_root: &Path, targets: &mut [Target]) -> Vec<usize> {
+    let version = zig::compiler_version();
     let key_of = |text: &str| {
         let mut fingerprint = Fingerprint::new();
         fingerprint.update(version.as_bytes());
@@ -47,7 +47,7 @@ pub fn drop_failing(language: Language, build_root: &Path, targets: &mut [Target
             .mutants
             .iter()
             .map(|mutant| {
-                mutant.kind.can_orphan().then(|| {
+                can_orphan(mutant).then(|| {
                     let mutated = format!(
                         "{}{}{}",
                         &target.text[..mutant.start],
@@ -60,8 +60,7 @@ pub fn drop_failing(language: Language, build_root: &Path, targets: &mut [Target
             .collect();
         plan.push((unchanged, mutants));
     }
-    let checked = languages::first_pass(
-        language,
+    let checked = zig::first_pass(
         &texts
             .iter()
             .map(|(_, text)| text.clone())
@@ -106,6 +105,19 @@ pub fn drop_failing(language: Language, build_root: &Path, targets: &mut [Target
     dropped
 }
 
+/// Whether the change can leave a name unused, which Zig rejects before it compiles.
+fn can_orphan(mutant: &Mutant) -> bool {
+    matches!(
+        mutant.kind,
+        Kind::Condition
+            | Kind::Statement
+            | Kind::DefaultReturn
+            | Kind::Unreachable
+            | Kind::Errdefer
+            | Kind::Prong
+    )
+}
+
 fn load(path: &Path) -> BTreeMap<String, bool> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return BTreeMap::new();
@@ -124,7 +136,7 @@ fn save(path: &Path, known: &BTreeMap<String, bool>) {
         text.push_str(key);
         text.push_str(if passed { "\tpasses\n" } else { "\tfails\n" });
     }
-    if let Err(error) = super::saved::replace(path, &text) {
+    if let Err(error) = super::replace(path, &text) {
         eprintln!("guardian: {FILE}: {error}");
     }
 }
@@ -132,13 +144,12 @@ fn save(path: &Path, known: &BTreeMap<String, bool>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mutate::Kind;
 
     /// Taking out `x += 1;` leaves `x` never changed, which Zig rejects; swapping `+=` for
     /// `-=` doesn't. A file that fails unchanged keeps every mutant.
     #[test]
     fn mutants_that_fail_the_first_pass_are_dropped() {
-        if languages::compiler_version(Language::Zig).is_empty() {
+        if zig::compiler_version().is_empty() {
             return; // No Zig here.
         }
         let dir = crate::testing::TempDir::new("first-pass");
@@ -147,11 +158,11 @@ mod tests {
         let make = |text: &str| Target {
             path: "a.zig".to_owned(),
             text: text.to_owned(),
-            mutants: crate::languages::mutants(Language::Zig, text),
+            mutants: zig::mutants(text),
         };
         let mut targets = [make(good), make(&bad)];
         let before: Vec<usize> = targets.iter().map(|target| target.mutants.len()).collect();
-        let dropped = drop_failing(Language::Zig, dir.path(), &mut targets);
+        let dropped = drop_failing(dir.path(), &mut targets);
         assert_eq!(dropped, [1, 0]);
         assert_eq!(targets[0].mutants.len(), before[0] - 1);
         assert!(
@@ -170,6 +181,6 @@ mod tests {
         let kept = std::fs::read_to_string(dir.path().join(FILE)).expect("answers are kept");
         assert!(kept.contains("fails"));
         let mut again = [make(good)];
-        assert_eq!(drop_failing(Language::Zig, dir.path(), &mut again), [1]);
+        assert_eq!(drop_failing(dir.path(), &mut again), [1]);
     }
 }

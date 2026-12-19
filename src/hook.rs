@@ -200,12 +200,17 @@ fn after_edit(registry: &Registry, path: &Path) -> ExitCode {
     let Some(project) = path.parent().and_then(Project::opted_in) else {
         return ExitCode::SUCCESS;
     };
-    let Some(relative) = project
-        .relative(path)
-        .filter(|relative| languages::detect(relative).is_some())
-    else {
+    let Some(relative) = project.relative(path) else {
         return ExitCode::SUCCESS;
     };
+    let Some(language) = languages::detect(&relative) else {
+        return ExitCode::SUCCESS;
+    };
+    match project.languages() {
+        Ok(wanted) if wanted.contains(&language) => {}
+        Ok(_) => return ExitCode::SUCCESS,
+        Err(error) => return block(&format!("guardian: {error}\n")),
+    }
     let mut edited = lint::lint_file(registry, &project.root, &relative);
     // What uses a new declaration may come with the next edit. Later hooks and `lint` say so.
     edited.findings.retain(|finding| finding.id != "S30");
@@ -272,10 +277,14 @@ fn stop(cwd: &Path) -> ExitCode {
     let Some(project) = Project::opted_in(cwd).filter(|project| project.git) else {
         return ExitCode::SUCCESS;
     };
-    crate::mutate::remove_leftovers(&project.build_root(cwd));
+    let wanted = match project.languages() {
+        Ok(wanted) => wanted,
+        Err(error) => return block(&format!("guardian: {error}\n")),
+    };
+    crate::mutate::remove_leftovers(&project.build_root(cwd, &wanted));
     let report = check::read_report(&project.root);
     if report.as_ref().is_some_and(|report| {
-        report.passed && report.fingerprint == check::fingerprint(&project.root)
+        report.passed && report.fingerprint == check::fingerprint(&project.root, &wanted)
     }) {
         return ExitCode::SUCCESS;
     }
@@ -284,7 +293,7 @@ fn stop(cwd: &Path) -> ExitCode {
         || check::default_base(&project.root),
         |report| report.commit,
     );
-    let changed = check::changed_sources(&project.root, &since);
+    let changed = check::changed_sources(&project.root, &since, &wanted);
     if changed.is_empty() && !failed {
         return ExitCode::SUCCESS;
     }

@@ -1,11 +1,11 @@
 //! Which test binaries a mutant that runs by itself has to be tried in. Most binaries of a
 //! layered project are built from a changed file without using what changed in it, and each
 //! costs a compile. So before those mutants run, one build per binary, or a few, finds what it
-//! uses (`languages::probe`), for all of them at once.
+//! uses (`languages::zig::probe`), for all of them at once.
 
-use super::{Alone, Outcome, Target, in_copy};
-use crate::languages::probe::{self, Point};
-use crate::languages::units::{Unit, Units};
+use super::{Alone, LANGUAGE, Outcome, Target, in_copy};
+use crate::languages::zig::probe::{self, Point};
+use crate::languages::zig::units::{Unit, Units};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -147,9 +147,9 @@ fn used_by(
             break;
         }
         let errors = copy.with_extension("stderr");
-        let compile = in_copy(alone.language, alone.build_root, copy, &unit.compile_only());
+        let compile = in_copy(alone.build_root, copy, &unit.compile_only());
         let (outcome, output) = super::run_command(
-            alone.language,
+            LANGUAGE,
             copy,
             &mut compile.command(copy),
             alone.chosen.timeout,

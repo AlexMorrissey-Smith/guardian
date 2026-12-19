@@ -57,13 +57,14 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         None => default_base(&project.root),
     };
     eprintln!("guardian: checking changes since {base}");
-    let build_root = project.build_root(&cwd);
+    let wanted = project.languages()?;
+    let build_root = project.build_root(&cwd, &wanted);
     let last_pass = read_report(&project.root).and_then(|report| report.last_pass);
     let started = std::time::Instant::now();
     let _watch = progress::Watch::begin(&project.root)?;
     let mut report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
-        fingerprint: fingerprint(&project.root),
+        fingerprint: fingerprint(&project.root, &wanted),
         passed: false,
         last_pass,
     };
@@ -160,10 +161,16 @@ fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> boo
 }
 
 fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
-    let mut passed = run_step(root, "test-debug", &["zig", "build", "test"], steps);
+    let mut passed = run_step(
+        Language::Zig,
+        root,
+        "test-debug",
+        &["zig", "build", "test"],
+        steps,
+    );
     if offers_optimize(root) {
         let argv = ["zig", "build", "test", "-Doptimize=ReleaseSafe"];
-        passed &= run_step(root, "test-safe", &argv, steps);
+        passed &= run_step(Language::Zig, root, "test-safe", &argv, steps);
     } else {
         // A build without `-Doptimize` picks its own modes; its test step runs whichever it
         // ships, as guardian's template runs both Debug and ReleaseSafe.
@@ -182,12 +189,26 @@ fn offers_optimize(root: &Path) -> bool {
     help.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("-Doptimize="))
 }
 
-fn run_step(root: &Path, name: &str, argv: &[&str], steps: &mut String) -> bool {
-    run_checked(root, name, argv, |status| status == Some(0), steps)
+fn run_step(
+    language: Language,
+    root: &Path,
+    name: &str,
+    argv: &[&str],
+    steps: &mut String,
+) -> bool {
+    run_checked(
+        language,
+        root,
+        name,
+        argv,
+        |status| status == Some(0),
+        steps,
+    )
 }
 
 /// Runs `argv` as a step that passes when `passes` accepts its exit status.
 fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
+    language: Language,
     root: &Path,
     name: &str,
     argv: &[S],
@@ -205,8 +226,8 @@ fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
     let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
     let (ok, detail) = match ended {
         crate::process::Ended::Exited(status) if passes(status.code()) => (true, String::new()),
-        crate::process::Ended::Exited(_) => (false, failure_detail(&log, None)),
-        crate::process::Ended::Silent(idle) => (false, failure_detail(&log, Some(idle))),
+        crate::process::Ended::Exited(_) => (false, failure_detail(language, &log, None)),
+        crate::process::Ended::Silent(idle) => (false, failure_detail(language, &log, Some(idle))),
         crate::process::Ended::NotRun(error) => (false, format!("    {}: {error}\n", shown[0])),
     };
     append(
@@ -346,7 +367,11 @@ fn mutate_changed(
 /// The last lines of a step's output.
 /// Why a step failed: the tests it names as failed, the end of its output, and where the
 /// whole output is. A step stopped for silence says so, and names the tests still running.
-pub fn failure_detail(log: &Path, silent: Option<std::time::Duration>) -> String {
+pub fn failure_detail(
+    language: Language,
+    log: &Path,
+    silent: Option<std::time::Duration>,
+) -> String {
     let output = std::fs::read_to_string(log).unwrap_or_default();
     let mut text = String::new();
     if let Some(idle) = silent {
@@ -359,7 +384,7 @@ pub fn failure_detail(log: &Path, silent: Option<std::time::Duration>) -> String
             ),
         );
     }
-    text.push_str(&failure_text(&output));
+    text.push_str(&failure_text(language, &output));
     append(
         &mut text,
         format_args!("    full output: {}\n", log.display()),
@@ -368,11 +393,11 @@ pub fn failure_detail(log: &Path, silent: Option<std::time::Duration>) -> String
 }
 
 /// The tests a run's output names as failed or hung, then the end of the output.
-pub fn failure_text(output: &str) -> String {
+pub fn failure_text(language: Language, output: &str) -> String {
     let mut text = String::new();
     let failed: Vec<&str> = output
         .lines()
-        .filter(|line| crate::languages::is_failure_line(line))
+        .filter(|line| crate::languages::is_failure_line(language, line))
         .collect();
     if !failed.is_empty() {
         append(
@@ -470,13 +495,12 @@ fn parse_report(text: &str) -> Option<Report> {
     })
 }
 
-/// A hash of the commit, the diff from it, and every untracked source file: equal
-/// fingerprints mean the source is exactly what was checked.
-pub fn fingerprint(root: &Path) -> String {
+/// A hash of the commit, the diff from it, and every untracked source file in these languages:
+/// equal fingerprints mean the source is exactly what was checked.
+pub fn fingerprint(root: &Path, wanted: &[Language]) -> String {
     let mut fingerprint = Fingerprint::new();
     let head = git::head(root);
     fingerprint.update(head.as_deref().unwrap_or("none").as_bytes());
-    let pathspecs = languages::PATHSPECS;
     if head.is_some() {
         let mut arguments = vec![
             "diff",
@@ -486,32 +510,32 @@ pub fn fingerprint(root: &Path) -> String {
             "--no-ext-diff",
             "--",
         ];
-        arguments.extend(pathspecs);
+        arguments.extend(languages::pathspecs(wanted));
         fingerprint.update(git::run(root, &arguments).unwrap_or_default().as_bytes());
     }
-    for path in untracked_sources(root) {
+    for path in untracked_sources(root, wanted) {
         fingerprint.update(path.as_bytes());
         fingerprint.update(&std::fs::read(root.join(&path)).unwrap_or_default());
     }
     fingerprint.hex()
 }
 
-/// Source files changed since `since`, including untracked ones.
-pub fn changed_sources(root: &Path, since: &str) -> Vec<String> {
+/// Source files in these languages changed since `since`, including untracked ones.
+pub fn changed_sources(root: &Path, since: &str, wanted: &[Language]) -> Vec<String> {
     let mut arguments = vec!["diff", "--name-only", "--no-renames", since, "--"];
-    arguments.extend(languages::PATHSPECS);
+    arguments.extend(languages::pathspecs(wanted));
     let diff = git::run(root, &arguments).unwrap_or_default();
     let mut paths: Vec<String> = diff.lines().map(str::to_owned).collect();
-    paths.extend(untracked_sources(root));
+    paths.extend(untracked_sources(root, wanted));
     paths.retain(|path| languages::detect(path).is_some() && root.join(path).is_file());
     paths.sort();
     paths.dedup();
     paths
 }
 
-fn untracked_sources(root: &Path) -> Vec<String> {
+fn untracked_sources(root: &Path, wanted: &[Language]) -> Vec<String> {
     let mut arguments = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
-    arguments.extend(languages::PATHSPECS);
+    arguments.extend(languages::pathspecs(wanted));
     let listed = git::run(root, &arguments).unwrap_or_default();
     listed
         .split('\0')
@@ -562,14 +586,17 @@ mod tests {
         dir.write("a.zig", "const a = 1;\n");
         dir.git(&["add", "."]);
         dir.git(&["commit", "-qm", "start"]);
-        let clean = fingerprint(dir.path());
+        let clean = fingerprint(dir.path(), &[Language::Zig]);
         dir.write("notes.md", "unrelated\n");
-        assert_eq!(fingerprint(dir.path()), clean);
+        assert_eq!(fingerprint(dir.path(), &[Language::Zig]), clean);
         dir.write("a.zig", "const a = 2;\n");
-        let edited = fingerprint(dir.path());
+        let edited = fingerprint(dir.path(), &[Language::Zig]);
         assert_ne!(edited, clean);
         dir.write("b.zig", "const b = 1;\n");
-        assert_ne!(fingerprint(dir.path()), edited);
-        assert_eq!(changed_sources(dir.path(), "HEAD"), ["a.zig", "b.zig"]);
+        assert_ne!(fingerprint(dir.path(), &[Language::Zig]), edited);
+        assert_eq!(
+            changed_sources(dir.path(), "HEAD", &[Language::Zig]),
+            ["a.zig", "b.zig"]
+        );
     }
 }

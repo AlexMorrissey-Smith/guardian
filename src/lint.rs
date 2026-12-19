@@ -9,9 +9,8 @@ use crate::languages;
 use crate::languages::Followed;
 use crate::project::Project;
 use crate::reach;
-use crate::registry::Registry;
+use crate::registry::{Language, Registry};
 use crate::report::{self, FileFindings, Show};
-use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,9 +72,12 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 /// Finding nothing in a function that wasn't checked would look like a pass.
 fn say_unfollowed(files: &[FileFindings]) {
     for file in files {
+        let Some(reason) = languages::detect(&file.path).map(languages::unfollowed_reason) else {
+            continue;
+        };
         for name in &file.unfollowed {
             eprintln!(
-                "guardian: {}: ownership in `{name}` isn't checked: it is too long, has too many paths or has a labelled switch.",
+                "guardian: {}: ownership in `{name}` isn't checked: {reason}.",
                 file.path
             );
         }
@@ -184,9 +186,14 @@ pub fn changed(
         return Err("--changed needs a git repository, to know what changed".to_owned());
     }
     let changed = git::changed(&project.root, base, pathspecs)?;
+    let wanted = project.languages()?;
     let paths: Vec<String> = changed
         .keys()
-        .filter(|path| languages::detect(path).is_some() && project.root.join(path).is_file())
+        .filter(|path| {
+            languages::detect(path)
+                .is_some_and(|language| wanted.contains(&language) || pathspecs.contains(path))
+                && project.root.join(path).is_file()
+        })
         .cloned()
         .collect();
     let linted = lint_files(registry, project, &paths)?;
@@ -248,36 +255,36 @@ pub fn lint_files(
 
 /// Adds what following ownership finds, without what an exception comment waives.
 fn add_ownership(root: &Path, files: &mut [FileFindings]) {
-    let paths: Vec<String> = files
-        .iter()
-        .map(|file| file.path.clone())
-        .filter(|path| languages::detect(path).is_some())
-        .collect();
-    let mut followed: HashMap<&str, Followed> = paths
-        .iter()
-        .map(String::as_str)
-        .zip(languages::ownership(root, &paths))
-        .collect();
-    for file in files {
-        let Followed {
-            findings,
-            unfollowed,
-        } = followed.remove(file.path.as_str()).unwrap_or_default();
-        file.unfollowed = unfollowed;
-        if findings.is_empty() {
-            continue;
+    for language in Language::ALL {
+        let mut own: Vec<&mut FileFindings> = files
+            .iter_mut()
+            .filter(|file| languages::detect(&file.path) == Some(language))
+            .collect();
+        let paths: Vec<String> = own.iter().map(|file| file.path.clone()).collect();
+        let all = languages::ownership(language, root, &paths);
+        assert_eq!(all.len(), own.len());
+        for (file, followed) in own.iter_mut().zip(all) {
+            add_followed(root, file, followed);
         }
-        let Ok(text) = read(&root.join(&file.path)) else {
-            continue; // Linting it said so.
-        };
-        let exceptions = Exceptions::new(&text);
-        let kept = findings
-            .into_iter()
-            .filter(|finding| !exceptions.waives(finding.id, finding.line));
-        file.findings.extend(kept);
-        file.findings
-            .sort_by_key(|finding| (!finding.whole_file, finding.line, finding.column));
     }
+}
+
+fn add_followed(root: &Path, file: &mut FileFindings, followed: Followed) {
+    file.unfollowed = followed.unfollowed;
+    if followed.findings.is_empty() {
+        return;
+    }
+    let Ok(text) = read(&root.join(&file.path)) else {
+        return; // Linting it said so.
+    };
+    let exceptions = Exceptions::new(&text);
+    let kept = followed
+        .findings
+        .into_iter()
+        .filter(|finding| !exceptions.waives(finding.id, finding.line));
+    file.findings.extend(kept);
+    file.findings
+        .sort_by_key(|finding| (!finding.whole_file, finding.line, finding.column));
 }
 
 /// `each` of the paths, in their order, spread over the machine's cores.

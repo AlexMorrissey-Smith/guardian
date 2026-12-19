@@ -1,18 +1,21 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
 
-mod zig;
-
-pub use zig::ownership::Followed;
-pub use zig::programs::Program;
-pub use zig::{combine, imports, probe, source_paths, units};
+pub mod zig;
 
 use crate::finding::{Exceptions, Finding};
 use crate::registry::{Language, Registry};
 
-/// Git pathspecs that cover every file guardian checks, for git commands that only need
-/// sources. `*` matches across directories in a pathspec.
-pub const PATHSPECS: [&str; 1] = ["*.zig"];
+/// Git pathspecs that cover every source file in these languages, for git commands that only
+/// need sources. `*` matches across directories in a pathspec.
+pub fn pathspecs(languages: &[Language]) -> Vec<&'static str> {
+    languages
+        .iter()
+        .map(|language| match language {
+            Language::Zig => "*.zig",
+        })
+        .collect()
+}
 
 /// The language of a file guardian checks, or None for every other file.
 pub fn detect(path: &str) -> Option<Language> {
@@ -40,21 +43,24 @@ const ZIG_LOCAL_CACHE: &str = "ZIG_LOCAL_CACHE_DIR";
 pub const GENERATED_DIRECTORIES: [&str; 5] =
     [".git", ".zig-cache", "zig-out", "zig-pkg", ".guardian"];
 
-/// The file that marks the root of a build.
-pub const BUILD_FILE: &str = "build.zig";
-
-/// Whether `dir` is the root of a build: it has a `build.zig`.
-pub fn is_build_root(dir: &std::path::Path) -> bool {
-    dir.join(BUILD_FILE).is_file()
+/// Whether `dir` is the root of a build in this language: it has its build file.
+pub fn is_build_root(dir: &std::path::Path, language: Language) -> bool {
+    match language {
+        Language::Zig => dir.join(zig::BUILD_FILE).is_file(),
+    }
 }
 
 /// The language a build root builds: Zig when it has a `build.zig`, or a test root, since
 /// `zig test src/root.zig` needs no build file.
 pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
-    let has_test_root = zig::TEST_ROOTS
-        .iter()
-        .any(|entry| root.join(entry).is_file());
-    (is_build_root(root) || has_test_root).then_some(Language::Zig)
+    Language::ALL.into_iter().find(|&language| {
+        is_build_root(root, language)
+            || match language {
+                Language::Zig => zig::TEST_ROOTS
+                    .iter()
+                    .any(|entry| root.join(entry).is_file()),
+            }
+    })
 }
 
 /// A whole-project step: the call graph, mutation testing or fuzzing.
@@ -81,36 +87,86 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
     })
 }
 
-/// What following ownership through functions and across files says about each of `paths`, by
-/// its place there.
-pub fn ownership(root: &std::path::Path, paths: &[String]) -> Vec<zig::ownership::Followed> {
-    zig::ownership::check_files(root, paths)
+/// What following ownership says about one file.
+#[derive(Debug, Clone, Default)]
+pub struct Followed {
+    pub findings: Vec<Finding>,
+    /// The functions that are too long, too deep or have too many paths, so that nothing is
+    /// known about them.
+    pub unfollowed: Vec<String>,
+}
+
+/// What following ownership through functions and across files says about each of `paths`, all
+/// in this language, by its place there.
+pub fn ownership(language: Language, root: &std::path::Path, paths: &[String]) -> Vec<Followed> {
+    match language {
+        Language::Zig => zig::ownership::check_files(root, paths),
+    }
+}
+
+/// Why a function in this language can be one that `ownership` doesn't follow.
+pub fn unfollowed_reason(language: Language) -> &'static str {
+    match language {
+        Language::Zig => "it is too long, has too many paths or has a labelled switch",
+    }
+}
+
+/// Every file the build at `build_root` reaches, by its path from there, of the files inside it.
+/// None when its targets can't be told.
+pub fn reached(
+    language: Language,
+    build_root: &std::path::Path,
+    inside: &[String],
+) -> Option<std::collections::BTreeSet<String>> {
+    match language {
+        Language::Zig => zig::reach::reached(build_root, inside),
+    }
+}
+
+/// Whether a file has tests of its own.
+pub fn has_tests(language: Language, text: &str) -> bool {
+    match language {
+        Language::Zig => text.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("test \"") || line.starts_with("test {")
+        }),
+    }
+}
+
+/// One program to read the call graph of.
+#[derive(Debug)]
+pub enum Program {
+    Zig(zig::programs::Program),
+}
+
+impl Program {
+    pub fn name(&self) -> &str {
+        match self {
+            Program::Zig(program) => &program.name,
+        }
+    }
+
+    /// Compiles it from `root` to LLVM IR and assembly, without changing what the project's own
+    /// builds use.
+    pub fn emit(
+        &self,
+        root: &std::path::Path,
+        ir: &std::path::Path,
+        assembly: &std::path::Path,
+    ) -> Result<(), String> {
+        match self {
+            Program::Zig(program) => program.emit(root, ir, assembly),
+        }
+    }
 }
 
 /// The programs that the project's tests are made from, for the call graph.
 pub fn programs(language: Language, root: &std::path::Path) -> Result<Vec<Program>, String> {
     match language {
-        Language::Zig => zig::programs::programs(root),
-    }
-}
-
-/// The files of a build that only its tests use, from every source file of the build, by its
-/// path from the build root, with its text, and the roots of its modules.
-pub fn test_support(
-    language: Language,
-    files: &[(String, String)],
-    roots: &std::collections::BTreeSet<String>,
-) -> std::collections::BTreeSet<String> {
-    match language {
-        Language::Zig => zig::test_support(files, roots),
-    }
-}
-
-/// Whether each text passes the compiler's checks that need no types, as far as they can be run
-/// without compiling. None where they couldn't be run.
-pub fn first_pass(language: Language, texts: &[String]) -> Vec<Option<bool>> {
-    match language {
-        Language::Zig => zig::first_pass(texts),
+        Language::Zig => {
+            let programs = zig::programs::programs(root)?;
+            Ok(programs.into_iter().map(Program::Zig).collect())
+        }
     }
 }
 
@@ -121,16 +177,10 @@ pub fn callee(language: Language, statement: &str) -> Option<String> {
     }
 }
 
-/// The compiler's version, which what `first_pass` says depends on.
-pub fn compiler_version(language: Language) -> String {
+/// Calls that only make things faster or say what happens: no test can see one taken out.
+pub fn skipped_calls(language: Language) -> &'static [&'static str] {
     match language {
-        Language::Zig => {
-            let mut zig = std::process::Command::new("zig");
-            crate::process::output(zig.arg("version")).map_or_else(
-                |_| String::new(),
-                |output| String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-            )
-        }
+        Language::Zig => &zig::SKIP_CALLS,
     }
 }
 
@@ -189,11 +239,15 @@ pub fn copy_environment(
     cache_environment(language, &copy_cache(language, copy))
 }
 
-/// Whether a line of test output names a failed test in Zig's test runner:
+/// Whether a line of test output names a failed test. For Zig's test runner that is
 /// `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b' failed`.
-pub fn is_failure_line(line: &str) -> bool {
+pub fn is_failure_line(language: Language, line: &str) -> bool {
     let line = line.trim_start();
-    line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"))
+    match language {
+        Language::Zig => {
+            line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"))
+        }
+    }
 }
 
 /// The commands that run a project's tests, fastest first. Mutation testing uses the first
@@ -238,6 +292,31 @@ pub fn fuzz_commands(
     }
 }
 
+/// The path of the failing input that a line of a fuzz run's output says it saved.
+pub fn saved_input(language: Language, line: &str) -> Option<&str> {
+    match language {
+        Language::Zig => zig::saved_input(line),
+    }
+}
+
+/// How to make a failing input part of the tests.
+pub fn keep_input_hint(language: Language) -> &'static str {
+    match language {
+        Language::Zig => {
+            "Put each beside its test and in its options, \
+             `.corpus = &.{@embedFile(\"<name>\")}`, so every test run tries it"
+        }
+    }
+}
+
+/// Comments that tell another tool to skip code. An exception handed to one can't be judged stale
+/// by guardian's lint.
+pub fn tool_ignores(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::Zig => &["zig fmt: off"],
+    }
+}
+
 /// A comment: its 1-based line, 1-based column of its `//`, and its text from there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Comment<'a> {
@@ -273,7 +352,7 @@ pub fn build_sources(
             .map_or_else(std::path::PathBuf::new, std::path::Path::to_path_buf);
         *owner
             .entry(parent)
-            .or_insert_with_key(|parent| project.build_root(parent) == build_root)
+            .or_insert_with_key(|parent| project.build_root(parent, &[language]) == build_root)
     };
     Ok(found
         .into_iter()
@@ -376,9 +455,16 @@ fn check_debt_markers(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
     }
 }
 
-/// Every check ID Zig's lint can report, so a test can confirm each is in the registry.
+/// Every check ID a language's lint can report, so a test can confirm each is in the registry.
 #[cfg(test)]
-pub const REPORTED_IDS: [&str; 34] = [
+fn reported_ids(language: Language) -> &'static [&'static str] {
+    match language {
+        Language::Zig => &ZIG_IDS,
+    }
+}
+
+#[cfg(test)]
+const ZIG_IDS: [&str; 34] = [
     "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R11", "R12", "R20", "S1", "S2", "S3",
     "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S16", "S17", "S26", "S27",
     "R10", "R24", "S18", "S28", "S29",
@@ -414,21 +500,28 @@ mod tests {
     /// git's pathspecs cover what `detect` knows: a file missing from them would be
     /// invisible to the check's fingerprint and to `--changed`.
     #[test]
-    fn pathspecs_cover_zig() {
-        assert_eq!(detect("a.zig"), Some(Language::Zig));
-        assert_eq!(PATHSPECS, ["*.zig"]);
+    fn pathspecs_cover_every_language() {
+        for language in Language::ALL {
+            let specs = pathspecs(&[language]);
+            assert_eq!(specs.len(), 1);
+            assert_eq!(detect(&specs[0].replace('*', "a")), Some(language));
+        }
+        assert_eq!(pathspecs(&Language::ALL).len(), Language::ALL.len());
     }
 
     /// Every ID a check reports is a registry entry for the language.
     #[test]
     fn reported_ids_are_in_the_registry() {
         let registry = registry::load().expect("the shipped registry is valid");
-        for id in REPORTED_IDS {
-            let entry = registry.find(id).expect("reported IDs are registered");
-            assert!(
-                entry.checked_by(Language::Zig).is_some(),
-                "{id} applies to Zig"
-            );
+        for language in Language::ALL {
+            for id in reported_ids(language) {
+                let entry = registry.find(id).expect("reported IDs are registered");
+                assert!(
+                    entry.checked_by(language).is_some(),
+                    "{id} applies to {}",
+                    language.name()
+                );
+            }
         }
     }
 
@@ -617,7 +710,7 @@ mod tests {
             "error: 'root.test.even' failed: expected true",
         ];
         for line in failures {
-            assert!(is_failure_line(line), "{line}");
+            assert!(is_failure_line(Language::Zig, line), "{line}");
         }
         let others = [
             "1/3 root.test.even...OK",
@@ -625,7 +718,7 @@ mod tests {
             "1 passed, 0 failed",
         ];
         for line in others {
-            assert!(!is_failure_line(line), "{line}");
+            assert!(!is_failure_line(Language::Zig, line), "{line}");
         }
     }
 }

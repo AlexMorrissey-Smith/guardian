@@ -3,6 +3,7 @@
 
 use crate::git;
 use crate::languages;
+use crate::registry::Language;
 use std::path::{Path, PathBuf};
 
 /// More files than this in one walk means the walk started in the wrong place.
@@ -49,9 +50,32 @@ impl Project {
         })
     }
 
+    /// The languages the project wants checked: those `guardian.toml` lists, else those the first
+    /// line of guardian's AGENTS.md names, else Zig. Source in another language is only checked
+    /// when its file is named.
+    pub fn languages(&self) -> Result<Vec<Language>, String> {
+        if let Some(listed) = crate::config::languages(&self.root)? {
+            return Ok(listed);
+        }
+        let title = agents_title(&self.root).unwrap_or_default().to_lowercase();
+        let named: Vec<Language> = Language::ALL
+            .into_iter()
+            .filter(|language| {
+                title
+                    .split(|letter: char| !letter.is_alphanumeric())
+                    .any(|word| word == language.name())
+            })
+            .collect();
+        Ok(if named.is_empty() {
+            vec![Language::Zig]
+        } else {
+            named
+        })
+    }
+
     /// The folder whose build `start` belongs to: the nearest one, from `start` up to the
-    /// root, with a `build.zig`; else the project root.
-    pub fn build_root(&self, start: &Path) -> std::path::PathBuf {
+    /// root, with a build file of one of these languages; else the project root.
+    pub fn build_root(&self, start: &Path, languages: &[Language]) -> std::path::PathBuf {
         let inside: Vec<&Path> = start
             .ancestors()
             .take(ANCESTORS_MAX)
@@ -59,7 +83,11 @@ impl Project {
             .collect();
         inside
             .iter()
-            .find(|dir| languages::is_build_root(dir))
+            .find(|dir| {
+                languages
+                    .iter()
+                    .any(|&language| languages::is_build_root(dir, language))
+            })
             .map_or_else(|| self.root.clone(), |found| found.to_path_buf())
     }
 
@@ -74,9 +102,11 @@ impl Project {
         })
     }
 
-    /// The checked source files under each root-relative pathspec. In a git repository that
-    /// is tracked and untracked files, minus ignored ones; elsewhere, a walk of the tree.
+    /// The source files under each root-relative pathspec, in the project's languages, and each
+    /// file that a pathspec names, in any. In a git repository that is tracked and untracked
+    /// files, minus ignored ones; elsewhere, a walk of the tree.
     pub fn sources(&self, pathspecs: &[String]) -> Result<Vec<String>, String> {
+        let wanted = self.languages()?;
         let mut paths = Vec::new();
         for pathspec in pathspecs {
             let mut found = if self.git {
@@ -92,7 +122,11 @@ impl Project {
             paths.extend(found);
         }
         // A tracked file deleted from the working tree is still listed by git.
-        paths.retain(|path| languages::detect(path).is_some() && self.root.join(path).is_file());
+        paths.retain(|path| {
+            languages::detect(path)
+                .is_some_and(|language| wanted.contains(&language) || pathspecs.contains(path))
+                && self.root.join(path).is_file()
+        });
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -151,13 +185,14 @@ fn is_opted_in(dir: &Path) -> bool {
     if dir.join("guardian.toml").is_file() {
         return true;
     }
-    let Ok(agents) = std::fs::read_to_string(dir.join("AGENTS.md")) else {
-        return false;
-    };
-    agents
-        .lines()
-        .next()
-        .is_some_and(|first| first.contains("(guardian)"))
+    agents_title(dir).is_some()
+}
+
+/// The first line of the AGENTS.md that guardian generated in `dir`, if it has one.
+fn agents_title(dir: &Path) -> Option<String> {
+    let agents = std::fs::read_to_string(dir.join("AGENTS.md")).ok()?;
+    let first = agents.lines().next()?;
+    first.contains("(guardian)").then(|| first.to_owned())
 }
 
 #[cfg(test)]
@@ -221,6 +256,26 @@ mod tests {
                 .as_deref(),
             Some("src/deep/a.zig")
         );
+    }
+
+    /// The languages come from guardian.toml, then the AGENTS.md title, and are Zig when neither
+    /// names one that guardian has rules for.
+    #[test]
+    fn languages_come_from_the_opt_in() {
+        let dir = TempDir::new("languages");
+        let project = Project::containing(dir.path());
+        assert_eq!(project.languages(), Ok(vec![Language::Zig]));
+        for title in ["Zig", "COBOL"] {
+            let line = format!("# AGENTS.md: {title} engineering rules (guardian)\n");
+            dir.write("AGENTS.md", &line);
+            assert_eq!(project.languages(), Ok(vec![Language::Zig]));
+        }
+        dir.write("guardian.toml", "languages = [\"zig\", \"zig\"]\n");
+        assert_eq!(project.languages(), Ok(vec![Language::Zig]));
+        for wrong in ["[]", "\"zig\"", "[\"cobol\"]", "[1]"] {
+            dir.write("guardian.toml", &format!("languages = {wrong}\n"));
+            assert!(project.languages().is_err(), "{wrong}");
+        }
     }
 
     #[test]

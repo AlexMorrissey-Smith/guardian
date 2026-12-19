@@ -12,6 +12,7 @@ pub mod ownership;
 mod patterns;
 pub mod probe;
 pub mod programs;
+pub mod reach;
 mod symbols;
 mod syntax;
 pub mod units;
@@ -29,6 +30,35 @@ use std::process::Command;
 
 /// The files a Zig project's tests are built from, in the order guardian tries them.
 pub const TEST_ROOTS: [&str; 2] = ["src/root.zig", "src/main.zig"];
+/// The file that marks the root of a build.
+pub const BUILD_FILE: &str = "build.zig";
+/// Calls that only make things faster or say what happens: no test can see one taken out.
+pub const SKIP_CALLS: [&str; 8] = [
+    "ensureTotalCapacity",
+    "ensureTotalCapacityPrecise",
+    "ensureUnusedCapacity",
+    "log.debug",
+    "log.info",
+    "log.warn",
+    "log.err",
+    "debug.print",
+];
+
+/// The path in the line that Zig's fuzzer prints for a failing input it saved.
+pub fn saved_input(line: &str) -> Option<&str> {
+    let (_, after) = line.split_once("input saved to '")?;
+    after.split_once('\'').map(|(path, _)| path)
+}
+
+/// The compiler's version, which what `first_pass` says depends on.
+pub fn compiler_version() -> String {
+    let mut zig = Command::new("zig");
+    crate::process::output(zig.arg("version")).map_or_else(
+        |_| String::new(),
+        |output| String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+    )
+}
+
 /// The parser-based findings for one file: every check except the line-and-comment ones the
 /// languages share. A finding inside a region the parser couldn't read is dropped: guardian
 /// doesn't guess at code it can't see.

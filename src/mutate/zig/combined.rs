@@ -1,5 +1,5 @@
 //! Most mutants from one build. Compiling takes most of mutation testing's time, so every
-//! mutant that can be is compiled into one copy of the project (see `languages::combine`),
+//! mutant that can be is compiled into one copy of the project (see `languages::zig::combine`),
 //! and the tests then run once per mutant, chosen by an environment variable. Its test binaries
 //! are run directly, and for each mutant only those that call its function, quickest first, up
 //! to the first that fails.
@@ -24,12 +24,11 @@
 
 use super::direct::{self, End, Limits};
 use super::session;
-use super::{Chosen, Outcome, Recorder, Target, Verdict};
+use super::{Chosen, LANGUAGE, Outcome, Recorder, Results, Target, Verdict};
 use crate::languages;
-use crate::languages::combine::{self, Choice, Copyable, Expanded, Line};
-use crate::languages::units::{self, Invocation, Log};
+use crate::languages::zig::combine::{self, Choice, Copyable, Expanded, Line};
+use crate::languages::zig::units::{self, Invocation, Log};
 use crate::progress;
-use crate::registry::Language;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,9 +59,6 @@ struct Active {
     choice: Choice,
 }
 
-/// By file and mutant: what became of each, or None for those to run by themselves.
-pub type Results = Vec<Vec<Option<Verdict>>>;
-
 /// What the combined build showed beside its results.
 #[derive(Debug, Default)]
 pub struct Shown {
@@ -77,7 +73,6 @@ pub type Unnoticed = BTreeMap<(usize, usize), BTreeSet<String>>;
 
 /// Fills in the results it can.
 pub fn run(
-    language: Language,
     build_root: &Path,
     targets: &[Target],
     chosen: &Chosen,
@@ -101,7 +96,7 @@ pub fn run(
     if active.len() < 2 {
         return none; // One mutant gains nothing from a build of its own.
     }
-    let copy = match super::make_copies(language, build_root, &["combined"]) {
+    let copy = match super::make_copies(LANGUAGE, build_root, &["combined"]) {
         Ok(mut copies) => copies.remove(0),
         Err(error) => {
             eprintln!("guardian: no combined build ({error}); mutants run one by one");
@@ -110,7 +105,6 @@ pub fn run(
     };
     eprintln!("guardian: {} mutant(s) in one build", active.len());
     let build = Build {
-        language,
         copy: &copy,
         targets,
         chosen,
@@ -119,7 +113,7 @@ pub fn run(
         return none;
     };
     if chosen.units.is_ok() {
-        drop_debug_objects(language, &copy);
+        drop_debug_objects(&copy);
     }
     // Nothing compiles from here on, and a test binary mostly keeps one core busy.
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -193,8 +187,8 @@ fn alone_seconds(outside: usize, inside: usize, chosen: &Chosen, workers: usize)
 /// failed test looks up its stack trace in them, which takes it a hundred times longer than
 /// failing does, and nobody reads the trace. The binaries themselves stay as they are, and
 /// their unchanged runs come after this, so a test that needs the files shows there.
-fn drop_debug_objects(language: Language, copy: &Path) {
-    let outputs = languages::copy_cache(language, copy).join("o");
+fn drop_debug_objects(copy: &Path) {
+    let outputs = languages::copy_cache(LANGUAGE, copy).join("o");
     for folder in std::fs::read_dir(&outputs).into_iter().flatten().flatten() {
         for entry in std::fs::read_dir(folder.path())
             .into_iter()
@@ -314,7 +308,6 @@ impl Binary {
 
 /// The combined build, in its copy of the project.
 struct Build<'a> {
-    language: Language,
     copy: &'a Path,
     targets: &'a [Target],
     chosen: &'a Chosen,
@@ -370,7 +363,7 @@ impl Build<'_> {
             if active.len() == before {
                 eprintln!(
                     "guardian: the combined build doesn't compile; mutants run one by one\n{}",
-                    crate::check::failure_text(&units::without_commands(&output))
+                    crate::check::failure_text(LANGUAGE, &units::without_commands(&output))
                 );
                 return None;
             }
@@ -416,7 +409,7 @@ impl Build<'_> {
         let command = units::verbose(&self.chosen.command);
         let variable = (combine::VARIABLE, combine::TRAP);
         super::run_tests(
-            self.language,
+            LANGUAGE,
             self.copy,
             &command,
             self.chosen.timeout.max(BUILD_TIMEOUT),
@@ -480,9 +473,9 @@ impl Build<'_> {
         let mut command = unit.compile_to(name).command(self.copy);
         let timeout = self.chosen.timeout.max(BUILD_TIMEOUT);
         let (outcome, output) =
-            super::run_command(self.language, self.copy, &mut command, timeout, &errors);
+            super::run_command(LANGUAGE, self.copy, &mut command, timeout, &errors);
         if outcome != Outcome::Survived {
-            return Err(crate::check::failure_text(&output));
+            return Err(crate::check::failure_text(LANGUAGE, &output));
         }
         let mut runs = unit.runs.clone();
         for run in &mut runs {
@@ -531,7 +524,7 @@ impl Build<'_> {
                 return Err(format!(
                     "`{name}` fails by itself with no mutant chosen ({:?})\n{}",
                     unchanged.end,
-                    crate::check::failure_text(&unchanged.output)
+                    crate::check::failure_text(LANGUAGE, &unchanged.output)
                 ));
             }
         }
@@ -566,7 +559,7 @@ impl Build<'_> {
         let errors = clone.with_extension("stderr");
         let variable = (combine::VARIABLE, "0");
         let (outcome, _) = super::run_tests(
-            self.language,
+            LANGUAGE,
             &clone,
             &self.chosen.command,
             self.chosen.timeout,
@@ -592,7 +585,7 @@ impl Build<'_> {
             let number = entry.choice.number.to_string();
             let errors = place.with_extension(format!("{number}.stderr"));
             let (outcome, _) = super::run_tests(
-                self.language,
+                LANGUAGE,
                 place,
                 &self.chosen.command,
                 self.chosen.timeout,

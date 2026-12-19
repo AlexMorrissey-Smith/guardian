@@ -1,6 +1,7 @@
 //! The project's settings, from `guardian.toml`. The file may be empty: it also marks a project
 //! that follows guardian's rules.
 
+use crate::registry::Language;
 use std::path::Path;
 
 pub const FILE: &str = "guardian.toml";
@@ -13,6 +14,31 @@ pub fn read(directory: &Path) -> Result<toml::Table, String> {
         Err(error) => return Err(format!("{FILE}: {error}")),
     };
     text.parse().map_err(|error| format!("{FILE}: {error}"))
+}
+
+/// The languages the project in `directory` wants checked, as `languages = ["zig"]`. None when
+/// the file doesn't say.
+pub fn languages(directory: &Path) -> Result<Option<Vec<Language>>, String> {
+    let Some(value) = read(directory)?.remove("languages") else {
+        return Ok(None);
+    };
+    let names: Option<Vec<&str>> = value
+        .as_array()
+        .and_then(|names| names.iter().map(toml::Value::as_str).collect());
+    let Some(names) = names.filter(|names| !names.is_empty()) else {
+        return Err(format!(
+            "{FILE}: `languages` must be a list of names, such as [\"zig\"]"
+        ));
+    };
+    let mut languages = Vec::new();
+    for name in names {
+        let language = Language::from_name(name)
+            .ok_or_else(|| format!("{FILE}: `languages` names `{name}`, which has no rules"))?;
+        if !languages.contains(&language) {
+            languages.push(language);
+        }
+    }
+    Ok(Some(languages))
 }
 
 /// What the nearest `guardian.toml` at or above `build_root` has under `[section]` with this name.

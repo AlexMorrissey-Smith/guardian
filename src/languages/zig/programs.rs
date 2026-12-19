@@ -2,6 +2,7 @@
 //! assembly, in debug mode, without linking.
 
 use super::units::{self, Invocation, Log};
+use crate::registry::Language;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -93,7 +94,7 @@ fn chosen(compiles: &[Invocation], root: &Path) -> Vec<Invocation> {
         let path = Path::new(file);
         let is_ours = path.strip_prefix(root).unwrap_or(path).is_relative()
             && !file.starts_with("..")
-            && super::super::detect(file).is_some();
+            && super::super::detect(file) == Some(Language::Zig);
         if action == "translate-c" || !is_ours || !seen.insert((action == "test", file.to_owned()))
         {
             continue;

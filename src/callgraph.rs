@@ -10,13 +10,14 @@
 //! stack bound for each entry point ([`stack`]).
 
 mod ir;
+mod names;
 mod stack;
 
 use crate::finding::{Exceptions, Finding};
 use crate::graph;
 use crate::languages::Program;
 use crate::project::Project;
-use crate::registry::{Limits, Registry};
+use crate::registry::{Language, Limits, Registry};
 use crate::report::{FileFindings, append};
 use ir::Module;
 use stack::Bounds;
@@ -45,7 +46,11 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
-    let outcome = run(registry, &project, &project.build_root(&cwd))?;
+    let outcome = run(
+        registry,
+        &project,
+        &project.build_root(&cwd, &project.languages()?),
+    )?;
     let rendered = crate::report::render(registry, &outcome.files, crate::report::Show::Both, None);
     print!("{}{}", rendered.text, outcome.chain);
     Ok(if rendered.rules > 0 {
@@ -74,6 +79,7 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     let analysed = crate::lint::map_files(&numbers, |number| {
         let index: usize = number.parse().expect("it was written as a number");
         analyse_program(
+            language,
             &programs[index],
             &directory.join(number),
             build_root,
@@ -92,7 +98,7 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
                 }
                 bounds.add(bound);
             }
-            Err(reason) => failures.push(format!("{}: {reason}", program.name)),
+            Err(reason) => failures.push(format!("{}: {reason}", program.name())),
         }
     }
     if failures.len() == programs.len() {
@@ -108,13 +114,14 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     let compiled = programs.len() - failures.len();
     chain.push_str(&bounds.text(compiled));
     Ok(Outcome {
-        files: tidy(project, findings),
+        files: tidy(language, project, findings),
         chain,
     })
 }
 
 /// Both files are tens of megabytes, so they're deleted as soon as they're read.
 fn analyse_program(
+    language: Language,
     program: &Program,
     output: &Path,
     build_root: &Path,
@@ -130,8 +137,8 @@ fn analyse_program(
         Ok::<String, String>(text)
     };
     let (ir, assembly) = (read(&ir)?, read(&assembly)?);
-    let graph = Graph::new(Module::read(&ir, &assembly), |function| {
-        location(function, project).is_some()
+    let graph = Graph::new(language, Module::read(&ir, &assembly), |function| {
+        location(language, function, project).is_some()
     });
     Ok(analyse(&graph, limits, project))
 }
@@ -139,6 +146,8 @@ fn analyse_program(
 /// A program's functions, with its calls by index.
 #[derive(Debug)]
 struct Graph<'a> {
+    /// What its names are written in.
+    language: Language,
     module: Module<'a>,
     /// Each function's callees that are defined here.
     calls: Vec<Vec<usize>>,
@@ -148,14 +157,18 @@ struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    fn new(module: Module<'a>, is_ours: impl Fn(&ir::Function<'a>) -> bool) -> Graph<'a> {
+    fn new(
+        language: Language,
+        module: Module<'a>,
+        is_ours: impl Fn(&ir::Function<'a>) -> bool,
+    ) -> Graph<'a> {
         let index_of: HashMap<&str, usize> = module
             .functions
             .iter()
             .enumerate()
             .map(|(index, function)| (function.name, index))
             .collect();
-        let pointed_to = pointed_to(&module, &index_of, is_ours);
+        let pointed_to = pointed_to(language, &module, &index_of, is_ours);
         let mut by_signature: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, function) in module.functions.iter().enumerate() {
             if pointed_to.contains(function.name) {
@@ -195,6 +208,7 @@ impl<'a> Graph<'a> {
                 })
                 .collect();
         Graph {
+            language,
             module,
             calls,
             indirect,
@@ -207,6 +221,7 @@ impl<'a> Graph<'a> {
 /// code never meets outside a test. What starts the program counts as the project's, since it
 /// chooses the allocator and the I/O that `main` is given.
 fn pointed_to<'a>(
+    language: Language,
     module: &Module<'a>,
     index_of: &HashMap<&'a str, usize>,
     is_ours: impl Fn(&ir::Function<'a>) -> bool,
@@ -216,11 +231,11 @@ fn pointed_to<'a>(
     let mut pending: Vec<&str> = module
         .functions
         .iter()
-        .filter(|function| is_ours(function) || function.name.starts_with("start."))
+        .filter(|function| is_ours(function) || names::is_start(language, function.name))
         .map(|function| function.name)
         .collect();
     while let Some(name) = pending.pop() {
-        if is_test_name(name) || !seen.insert(name) {
+        if names::is_test(language, name) || !seen.insert(name) {
             continue;
         }
         let mut pointers = module.globals.get(name).cloned().unwrap_or_default();
@@ -230,7 +245,11 @@ fn pointed_to<'a>(
             pointers.extend(&function.mentions);
         }
         pending.extend(&pointers);
-        pointed_to.extend(pointers.iter().filter(|pointer| !is_test_name(pointer)));
+        pointed_to.extend(
+            pointers
+                .iter()
+                .filter(|pointer| !names::is_test(language, pointer)),
+        );
     }
     pointed_to
 }
@@ -238,7 +257,7 @@ fn pointed_to<'a>(
 /// Parses IR and analyses its call graph without a project: the number of functions, and
 /// how many lie on a cycle. What the fuzz targets exercise, since a project would read files.
 pub fn shape(ir: &str) -> (usize, usize) {
-    let graph = Graph::new(Module::read(ir, ir), |_| true);
+    let graph = Graph::new(Language::Zig, Module::read(ir, ir), |_| true);
     let count = graph.module.functions.len();
     assert_eq!(graph.calls.len(), count);
     assert!(
@@ -259,20 +278,13 @@ pub fn shape(ir: &str) -> (usize, usize) {
     (count, cyclic)
 }
 
-/// True for a test, the test runner, or a test helper: a part of the qualified name is
-/// `test`, or starts with `test` or `Test` (`table.test.full`, `Store.TestContext.open`).
-fn is_test_name(name: &str) -> bool {
-    name.split('.')
-        .any(|part| part.starts_with("test") || part.starts_with("Test"))
-}
-
 /// R1 looks at direct calls only. Every function of a matching type is too coarse a guess at what
 /// a pointer calls to accuse code of recursion by.
 fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, Bounds) {
     let functions = &graph.module.functions;
     let locations: Vec<Option<(String, usize)>> = functions
         .iter()
-        .map(|function| location(function, project))
+        .map(|function| location(graph.language, function, project))
         .collect();
     let mut findings = Findings::new();
     let mut add = |path: &str, finding: Finding| {
@@ -319,7 +331,7 @@ fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, 
 }
 
 /// Each finding once, without those an exception comment waives.
-fn tidy(project: &Project, findings: Findings) -> Vec<FileFindings> {
+fn tidy(language: Language, project: &Project, findings: Findings) -> Vec<FileFindings> {
     findings
         .into_iter()
         .map(|(path, mut findings)| {
@@ -328,7 +340,8 @@ fn tidy(project: &Project, findings: Findings) -> Vec<FileFindings> {
             let mut seen = HashSet::new();
             findings.sort_by_key(|finding| finding.line);
             findings.retain(|finding| {
-                seen.insert((finding.id, finding.line, without_numbers(&finding.message)))
+                let message = names::without_numbers(language, &finding.message);
+                seen.insert((finding.id, finding.line, message))
             });
             FileFindings {
                 notes: Vec::new(),
@@ -338,16 +351,6 @@ fn tidy(project: &Project, findings: Findings) -> Vec<FileFindings> {
             }
         })
         .collect()
-}
-
-/// Without the `__func_750` that tells a generic function's instances apart.
-fn without_numbers(text: &str) -> String {
-    let mut pieces = text.split("__func_");
-    let mut out = pieces.next().unwrap_or("").to_owned();
-    for piece in pieces {
-        out.push_str(piece.trim_start_matches(|letter: char| letter.is_ascii_digit()));
-    }
-    out
 }
 
 /// Drops the findings an exception comment waives.
@@ -364,12 +367,14 @@ fn waive(project: &Project, path: &str, findings: Vec<Finding>) -> Vec<Finding> 
 
 /// The project-relative path and line of a function in the project's own source, or None
 /// for code outside it: the standard library, dependencies, generated code.
-fn location(function: &ir::Function<'_>, project: &Project) -> Option<(String, usize)> {
+fn location(
+    language: Language,
+    function: &ir::Function<'_>,
+    project: &Project,
+) -> Option<(String, usize)> {
     let (file, line) = function.source.as_ref()?;
     let path = project.relative(Path::new(file))?;
-    crate::languages::detect(&path)
-        .is_some()
-        .then_some((path, *line))
+    (crate::languages::detect(&path) == Some(language)).then_some((path, *line))
 }
 
 #[cfg(test)]
@@ -410,26 +415,9 @@ define void @c() !dbg !3 {
   call void %1(ptr @a)
 }
 ";
-        let graph = Graph::new(Module::read(ir, ""), |_| true);
+        let graph = Graph::new(Language::Zig, Module::read(ir, ""), |_| true);
         assert_eq!(graph.module.functions.len(), 3);
         assert_eq!(graph.module.functions[1].largest_array_bytes, 2048);
         assert_eq!(graph::in_cycles(&graph.calls), [true, true, false]);
-    }
-
-    /// The same generic function in two programs is one finding.
-    #[test]
-    fn instance_numbers_are_ignored() {
-        assert_eq!(without_numbers("a.b__func_12 (a.b__func_3)"), "a.b (a.b)");
-        assert_eq!(without_numbers("a.b2"), "a.b2");
-    }
-
-    #[test]
-    fn test_code_is_recognized_by_name() {
-        assert!(is_test_name("table.test.table: random operations"));
-        assert!(is_test_name("tests.testOutcome"));
-        assert!(is_test_name("Store.TestContext.open"));
-        assert!(is_test_name("test_runner.fuzz__func_1152"));
-        assert!(!is_test_name("Store.replay"));
-        assert!(!is_test_name("parse.Scanner.run"));
     }
 }

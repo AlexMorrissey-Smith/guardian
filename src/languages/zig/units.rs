@@ -3,6 +3,7 @@
 //! a binary exactly as the build does, without `zig build` in between.
 
 use crate::git::Fingerprint;
+use crate::registry::Language;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -440,7 +441,7 @@ fn imports_sources(configurer: &Unit) -> bool {
         files.iter().any(|file| {
             is_zig(file)
                 && base(file) != "build.zig"
-                && super::super::detect(file).is_some()
+                && super::super::detect(file) == Some(Language::Zig)
                 && !file.starts_with('/')
                 && !file.starts_with("..")
         })

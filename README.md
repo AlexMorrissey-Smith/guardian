@@ -141,6 +141,8 @@ This runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig`, a st
 - a `guardian.toml`, or
 - an AGENTS.md from `guardian agents zig > AGENTS.md`.
 
+Either one says which languages to check: `languages = ["zig"]` in `guardian.toml`, or else the first line of AGENTS.md. When neither does, guardian checks Zig, the only language it has rules for so far.
+
 ### Claude Code hooks
 
 Install once, for every project, with `guardian hooks --install`. It backs your settings up to `settings.json.before-guardian` first, and adds these entries to `~/.claude/settings.json` (`guardian hooks` shows the change without making it):

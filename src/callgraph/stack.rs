@@ -5,16 +5,13 @@
 //! Frames are those of a debug build, which are larger than a release build's. C code that the
 //! program calls isn't counted.
 
-use super::{Graph, is_test_name};
+use super::{Graph, names};
 use crate::graph;
 use crate::report::append;
 
 /// Functions shown of the deepest chain.
 const CHAIN_NAMES_SHOWN_MAX: usize = 8;
 const ENTRIES_SHOWN_MAX: usize = 8;
-/// What the standard library's panics are called. Every check that could fail calls one, and
-/// what it needs is told separately: by then the program has already failed.
-const PANICS: [&str; 3] = ["debug.FullPanic(", "debug.panic", "debug.defaultPanic"];
 
 /// A number of bytes, or None where recursion leaves no bound.
 type Bytes = Option<u64>;
@@ -150,14 +147,12 @@ impl Bounds {
     }
 }
 
-fn is_panic(name: &str) -> bool {
-    PANICS.iter().any(|panic| name.starts_with(panic))
-}
-
 /// The bounds of one program. `locations` has the place of each function in the project's source.
 pub fn bounds(graph: &Graph<'_>, locations: &[Option<(String, usize)>]) -> Bounds {
     let functions = &graph.module.functions;
-    let is_ours = |index: usize| locations[index].is_some() && !is_test_name(functions[index].name);
+    let is_ours = |index: usize| {
+        locations[index].is_some() && !names::is_test(graph.language, functions[index].name)
+    };
     let depths = Depths::new(graph, locations);
     let mut bounds = Bounds {
         functions: (0..functions.len()).filter(|&index| is_ours(index)).count(),
@@ -165,7 +160,7 @@ pub fn bounds(graph: &Graph<'_>, locations: &[Option<(String, usize)>]) -> Bound
     };
     let mut deepest: Option<usize> = None;
     for index in 0..functions.len() {
-        if is_panic(functions[index].name) {
+        if names::is_panic(graph.language, functions[index].name) {
             bounds.panic = bounds.panic.max(depths.depth[index].unwrap_or(0));
         }
         let is_deeper = deepest
@@ -197,7 +192,7 @@ fn entry(
 ) -> Option<(&'static str, usize)> {
     let function = &graph.module.functions[index];
     let is_thread = graph.module.threads.contains(function.name)
-        || (function.name.starts_with("Thread.") && function.name.ends_with(".entryFn"));
+        || names::is_thread_start(graph.language, function.name);
     if is_thread {
         return first_of_ours(graph, index, is_ours).map(|ours| ("thread", ours));
     }
@@ -207,12 +202,12 @@ fn entry(
     if function.is_exported {
         return Some(("exported", index));
     }
-    let parts: Vec<&str> = function.name.split('.').collect();
-    let is_main = matches!(parts[..], [_, "main"]);
+    let is_main = names::is_main(graph.language, function.name);
     // In a test build `main` is a function like any other.
     let is_started = || {
         graph.calls.iter().enumerate().any(|(caller, callees)| {
-            graph.module.functions[caller].name.starts_with("start.") && callees.contains(&index)
+            names::is_start(graph.language, graph.module.functions[caller].name)
+                && callees.contains(&index)
         })
     };
     (is_main && is_started()).then_some(("main", index))
@@ -233,7 +228,7 @@ fn first_of_ours(
         if is_ours(next) {
             return Some(next);
         }
-        if is_test_name(graph.module.functions[next].name) {
+        if names::is_test(graph.language, graph.module.functions[next].name) {
             return None;
         }
         for &callee in &graph.calls[next] {
@@ -265,7 +260,8 @@ impl Depths {
                     .chain(&graph.indirect[index])
                     .copied()
                     .filter(|&callee| {
-                        is_panic(functions[index].name) || !is_panic(functions[callee].name)
+                        names::is_panic(graph.language, functions[index].name)
+                            || !names::is_panic(graph.language, functions[callee].name)
                     })
                     .collect();
                 callees.sort_unstable();
@@ -380,6 +376,7 @@ fn uses_no_stack(graph: &Graph<'_>, edges: &[Vec<usize>], component: &[usize]) -
 mod tests {
     use super::super::{Graph, ir::Module};
     use super::*;
+    use crate::registry::Language;
 
     const IR: &str = "\
 %Pair = type { i8, [3 x i64] }
@@ -416,7 +413,7 @@ define internal fastcc void @a.test.x() {
 ";
 
     fn found(ir: &str) -> (Bounds, Vec<Bytes>) {
-        let graph = Graph::new(Module::read(ir, ""), |function| {
+        let graph = Graph::new(Language::Zig, Module::read(ir, ""), |function| {
             function.name.starts_with("a.")
         });
         let locations: Vec<_> = graph

@@ -30,9 +30,6 @@ const EMPTY_REASONS: [&str; 10] = [
     "required",
     "necessary",
 ];
-/// Lines that hand an exception to a tool's own ignore comment, which guardian's lint can't
-/// judge stale: `zig fmt: off`.
-const TOOL_IGNORES: [&str; 1] = ["zig fmt: off"];
 
 /// An `<ID> exception: <reason>` comment.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -164,7 +161,9 @@ fn exception_comments(
                 .find(id)
                 .and_then(|entry| entry.checked_by(language))
                 .is_some_and(|how| how.contains("`lint`"));
-            let tool_ignore = TOOL_IGNORES.iter().any(|ignore| line.contains(ignore));
+            let tool_ignore = languages::tool_ignores(language)
+                .iter()
+                .any(|ignore| line.contains(ignore));
             found.push(Exception {
                 path: path.to_owned(),
                 line: index + 1,

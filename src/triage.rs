@@ -600,7 +600,10 @@ fn check_status(project: &Project, checked: Option<&Checked>) -> String {
             .to_owned();
     };
     let short: String = checked.commit.chars().take(7).collect();
-    if checked.fingerprint == check::fingerprint(&project.root) {
+    let is_current = project
+        .languages()
+        .is_ok_and(|wanted| checked.fingerprint == check::fingerprint(&project.root, &wanted));
+    if is_current {
         return format!("{}, from {short}, current", checked.result);
     }
     let behind = git::run(

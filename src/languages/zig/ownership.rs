@@ -10,6 +10,7 @@
 //! inside again, so the checks see across files. What a call that can't be resolved is given is
 //! forgotten: nothing more is said about it.
 
+use super::super::Followed;
 use super::flow::{self, Action, Graph, Place, Release, Step, Value};
 use super::symbols::Symbols;
 use super::syntax;
@@ -93,9 +94,10 @@ struct Ending {
 /// The summary of what a call calls, and whether what is before the `.` is its first parameter.
 type Found<'s> = Option<(&'s Summary, bool)>;
 
-struct Walk<'g, 's> {
+struct Walk<'g, F> {
     graph: &'g Graph,
-    find: &'g dyn Fn(&str) -> Found<'s>,
+    /// Finds what a call by this path calls, as a `Found`.
+    find: &'g F,
     findings: BTreeSet<(&'static str, usize, String)>,
     /// What was made but not released when a path ended, with the line it ended on.
     leaked: BTreeMap<Step, usize>,
@@ -105,7 +107,7 @@ struct Walk<'g, 's> {
     ends_lives: bool,
 }
 
-impl Walk<'_, '_> {
+impl<'s, F: Fn(&str) -> Found<'s>> Walk<'_, F> {
     /// False when there are too many paths to follow.
     fn run(&mut self) -> bool {
         let mut seen: HashSet<(Step, State)> = HashSet::new();
@@ -886,15 +888,6 @@ fn within(container: &str, name: &str) -> String {
     } else {
         format!("{container}.{name}")
     }
-}
-
-/// What following ownership says about one file.
-#[derive(Debug, Clone, Default)]
-pub struct Followed {
-    pub findings: Vec<Finding>,
-    /// The functions that are too long, too deep or have too many paths, so that nothing is
-    /// known about them.
-    pub unfollowed: Vec<String>,
 }
 
 /// The findings in each of `wanted`, by its index there. `read` gives a file's text by its path
