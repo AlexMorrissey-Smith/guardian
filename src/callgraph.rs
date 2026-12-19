@@ -1,64 +1,37 @@
-//! Whole-program checks that per-file linting can't make, from the LLVM IR of a debug build,
-//! where every call is still a call. Ported from the legacy `tools/callgraph.zig`. For
-//! functions in the project's own source:
+//! Whole-program checks that per-file linting can't make, from a debug build of each program
+//! the tests are made from, where every call is still a call. For functions in the project's
+//! own source:
 //!
 //! - R1: recursion, including across files and through standard-library callbacks.
 //! - R3: a single stack array of `stack_array_bytes_max` or more.
 //! - S14: a stack array of `stack_array_bytes_near` or more.
 //!
-//! It also finds the deepest call chain that starts in project code outside the tests, with
-//! an estimate of its stack use. Debug frames are larger than release ones, so the figure is
-//! an upper estimate.
+//! It also gives the deepest call chain that starts in project code outside the tests, and a
+//! stack bound for each entry point ([`stack`]).
+
+mod ir;
+mod stack;
 
 use crate::finding::{Exceptions, Finding};
 use crate::graph;
+use crate::languages::Program;
 use crate::project::Project;
 use crate::registry::{Limits, Registry};
 use crate::report::{FileFindings, append};
-use std::collections::{BTreeMap, HashMap};
+use ir::Module;
+use stack::Bounds;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Names shown for one cycle, and for the deepest chain, before "...".
+/// Names shown for one cycle before "...".
 const CYCLE_NAMES_SHOWN_MAX: usize = 4;
-const CHAIN_NAMES_SHOWN_MAX: usize = 8;
-/// A depth that recursion makes unbounded.
-const UNBOUNDED: u64 = u64::MAX;
-/// Where guardian writes the IR, inside the project: one `.ll` file per root file.
-pub const IR_DIRECTORY: &str = ".guardian/ir";
+/// Where guardian writes the IR and assembly, inside the project, while it reads them.
+const IR_DIRECTORY: &str = ".guardian/ir";
 
-/// One function defined in the IR.
-#[derive(Debug, Default)]
-struct IrFunction<'a> {
-    name: &'a str,
-    /// The `!dbg` metadata that names its source file and line, within its module.
-    subprogram: Option<u32>,
-    /// Its source file's absolute path and line, resolved within its module.
-    source: Option<(String, usize)>,
-    /// The sum of its `alloca` sizes, where the type's size is known.
-    frame_bytes: u64,
-    largest_array_bytes: u64,
-    callee_names: Vec<&'a str>,
-}
+type Findings = BTreeMap<String, Vec<Finding>>;
 
-/// Every module's functions, with calls joined across modules by symbol name.
-#[derive(Debug, Default)]
-struct Program<'a> {
-    functions: Vec<IrFunction<'a>>,
-    /// Each function's callees that are defined here, by index.
-    calls: Vec<Vec<usize>>,
-}
-
-/// One module's debug metadata, which numbers from `!0` in every module.
-#[derive(Debug, Default)]
-struct Metadata {
-    /// Subprogram metadata: its file's metadata ID, and its line.
-    subprograms: HashMap<u32, (u32, usize)>,
-    /// File metadata: the absolute path.
-    files: HashMap<u32, String>,
-}
-
-/// What the call graph found: findings by project-relative path, and the deepest chain.
+/// What the call graph found: findings by project-relative path, and the stack bounds as text.
 #[derive(Debug, Default)]
 pub struct Outcome {
     pub files: Vec<FileFindings>,
@@ -82,233 +55,208 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     })
 }
 
-/// Builds the IR of the project's test build, from `build_root`, and analyzes it.
+/// Compiles each program the project's tests are made from, from `build_root`, and analyses it.
+/// The programs share most of their code, so what several of them find is reported once.
 pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
     let directory = project.root.join(IR_DIRECTORY);
-    // Each language's `emit_ir` lists the files this run wrote; only those are read, so a
-    // file left from an earlier run never joins the graph.
+    // What a stopped run left behind.
+    if directory.is_dir() {
+        std::fs::remove_dir_all(&directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+    }
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
-    let paths = crate::languages::emit_ir(language, build_root, &directory)?;
-    let mut modules = Vec::with_capacity(paths.len());
-    for path in &paths {
-        modules.push(
-            std::fs::read_to_string(path)
-                .map_err(|error| format!("{}: {error}", path.display()))?,
+    let programs = crate::languages::programs(language, build_root)?;
+    let numbers: Vec<String> = (0..programs.len())
+        .map(|number| number.to_string())
+        .collect();
+    let analysed = crate::lint::map_files(&numbers, |number| {
+        let index: usize = number.parse().expect("it was written as a number");
+        analyse_program(
+            &programs[index],
+            &directory.join(number),
+            build_root,
+            &registry.limits,
+            project,
+        )
+    });
+    let mut findings = Findings::new();
+    let mut bounds = Bounds::default();
+    let mut failures = Vec::new();
+    for (program, result) in programs.iter().zip(analysed) {
+        match result {
+            Ok((found, bound)) => {
+                for (path, list) in found {
+                    findings.entry(path).or_default().extend(list);
+                }
+                bounds.add(bound);
+            }
+            Err(reason) => failures.push(format!("{}: {reason}", program.name)),
+        }
+    }
+    if failures.len() == programs.len() {
+        return Err(failures.join("\n"));
+    }
+    let mut chain = String::new();
+    for failure in &failures {
+        append(
+            &mut chain,
+            format_args!("callgraph doesn't cover {failure}\n"),
         );
     }
-    let program = parse(&modules);
-    Ok(analyze(&program, &registry.limits, project))
+    let compiled = programs.len() - failures.len();
+    chain.push_str(&bounds.text(compiled));
+    Ok(Outcome {
+        files: tidy(project, findings),
+        chain,
+    })
 }
 
-/// Parses IR and analyzes its call graph without a project: the number of functions, and
+/// Both files are tens of megabytes, so they're deleted as soon as they're read.
+fn analyse_program(
+    program: &Program,
+    output: &Path,
+    build_root: &Path,
+    limits: &Limits,
+    project: &Project,
+) -> Result<(Findings, Bounds), String> {
+    let (ir, assembly) = (output.with_extension("ll"), output.with_extension("s"));
+    program.emit(build_root, &ir, &assembly)?;
+    let read = |path: &Path| {
+        let text = std::fs::read_to_string(path);
+        let text = text.map_err(|error| format!("{}: {error}", path.display()))?;
+        std::fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok::<String, String>(text)
+    };
+    let (ir, assembly) = (read(&ir)?, read(&assembly)?);
+    let graph = Graph::new(Module::read(&ir, &assembly), |function| {
+        location(function, project).is_some()
+    });
+    Ok(analyse(&graph, limits, project))
+}
+
+/// A program's functions, with its calls by index.
+#[derive(Debug)]
+struct Graph<'a> {
+    module: Module<'a>,
+    /// Each function's callees that are defined here.
+    calls: Vec<Vec<usize>>,
+    /// What each function could call through a pointer, of what the project uses: every function with that signature whose
+    /// address is in the same place of a struct, or is used in some other way. Tests are left out, since only the test runner calls those.
+    indirect: Vec<Vec<usize>>,
+}
+
+impl<'a> Graph<'a> {
+    fn new(module: Module<'a>, is_ours: impl Fn(&ir::Function<'a>) -> bool) -> Graph<'a> {
+        let index_of: HashMap<&str, usize> = module
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.name, index))
+            .collect();
+        let pointed_to = pointed_to(&module, &index_of, is_ours);
+        let mut by_signature: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (index, function) in module.functions.iter().enumerate() {
+            if pointed_to.contains(function.name) {
+                by_signature
+                    .entry(&function.signature)
+                    .or_default()
+                    .push(index);
+            }
+        }
+        let calls = module
+            .functions
+            .iter()
+            .map(|function| {
+                // A callee that is only declared here is defined elsewhere, in C.
+                function
+                    .calls
+                    .iter()
+                    .filter_map(|call| index_of.get(call.name).copied())
+                    .collect()
+            })
+            .collect();
+        let indirect =
+            module
+                .functions
+                .iter()
+                .map(|function| {
+                    let mut targets = Vec::new();
+                    for call in &function.indirect {
+                        let same_type = by_signature.get(call.signature.as_str());
+                        targets.extend(same_type.into_iter().flatten().copied().filter(|&index| {
+                            module.taken[module.functions[index].name].fits(call)
+                        }));
+                    }
+                    targets.sort_unstable();
+                    targets.dedup();
+                    targets
+                })
+                .collect();
+        Graph {
+            module,
+            calls,
+            indirect,
+        }
+    }
+}
+
+/// The functions that the project's own code outside its tests has the address of, itself or by
+/// what it calls and points to. Those that only the test runner or a test has, the project's
+/// code never meets outside a test. What starts the program counts as the project's, since it
+/// chooses the allocator and the I/O that `main` is given.
+fn pointed_to<'a>(
+    module: &Module<'a>,
+    index_of: &HashMap<&'a str, usize>,
+    is_ours: impl Fn(&ir::Function<'a>) -> bool,
+) -> HashSet<&'a str> {
+    let mut pointed_to = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = module
+        .functions
+        .iter()
+        .filter(|function| is_ours(function) || function.name.starts_with("start."))
+        .map(|function| function.name)
+        .collect();
+    while let Some(name) = pending.pop() {
+        if is_test_name(name) || !seen.insert(name) {
+            continue;
+        }
+        let mut pointers = module.globals.get(name).cloned().unwrap_or_default();
+        if let Some(&index) = index_of.get(name) {
+            let function = &module.functions[index];
+            pending.extend(function.calls.iter().map(|call| call.name));
+            pointers.extend(&function.mentions);
+        }
+        pending.extend(&pointers);
+        pointed_to.extend(pointers.iter().filter(|pointer| !is_test_name(pointer)));
+    }
+    pointed_to
+}
+
+/// Parses IR and analyses its call graph without a project: the number of functions, and
 /// how many lie on a cycle. What the fuzz targets exercise, since a project would read files.
 pub fn shape(ir: &str) -> (usize, usize) {
-    let modules = [ir.to_owned()];
-    let program = parse(&modules);
-    assert_eq!(program.calls.len(), program.functions.len());
+    let graph = Graph::new(Module::read(ir, ir), |_| true);
+    let count = graph.module.functions.len();
+    assert_eq!(graph.calls.len(), count);
     assert!(
-        program
+        graph
             .calls
             .iter()
+            .chain(&graph.indirect)
             .flatten()
-            .all(|&callee| callee < program.functions.len())
+            .all(|&callee| callee < count)
     );
-    let components = graph::components(&program.calls);
-    let unplaced = vec![None; program.functions.len()];
-    assert_eq!(
-        deepest_chain(&program, &components, &unplaced),
-        "",
-        "nothing is project code"
-    );
-    let cyclic = graph::in_cycles(&program.calls)
+    let unplaced = vec![None; count];
+    let bounds = stack::bounds(&graph, &unplaced);
+    assert_eq!(bounds.functions, 0, "nothing is project code");
+    let cyclic = graph::in_cycles(&graph.calls)
         .into_iter()
         .filter(|&cyclic| cyclic)
         .count();
-    (program.functions.len(), cyclic)
-}
-
-/// Parses each module, resolving its functions' sources against its own metadata, then joins
-/// calls across modules by symbol name.
-fn parse(modules: &[String]) -> Program<'_> {
-    let mut program = Program::default();
-    for ir in modules {
-        program.functions.extend(parse_module(ir));
-    }
-    resolve_calls(&mut program);
-    program
-}
-
-fn parse_module(ir: &str) -> Vec<IrFunction<'_>> {
-    let mut functions = Vec::new();
-    let mut metadata = Metadata::default();
-    let mut current: Option<IrFunction<'_>> = None;
-    for line in ir.lines() {
-        if line.starts_with("define ") {
-            let at = line.find('@').map_or(line.len(), |at| at + 1);
-            current = Some(IrFunction {
-                name: parse_name(line, at),
-                subprogram: parse_reference(line, "!dbg !"),
-                ..IrFunction::default()
-            });
-        } else if let Some(function) = &mut current {
-            if line == "}" {
-                functions.extend(current.take());
-            } else {
-                parse_instruction(line, function);
-            }
-        } else if line.starts_with('!') {
-            parse_metadata(line, &mut metadata);
-        }
-    }
-    for function in &mut functions {
-        let place = function
-            .subprogram
-            .and_then(|id| metadata.subprograms.get(&id));
-        function.source =
-            place.and_then(|&(file, line)| Some((metadata.files.get(&file)?.clone(), line)));
-    }
-    functions
-}
-
-fn parse_instruction<'a>(line: &'a str, function: &mut IrFunction<'a>) {
-    if let Some(position) = line.find("= alloca ") {
-        let type_text = &line[position + "= alloca ".len()..];
-        let type_text = type_text.split(", align").next().unwrap_or(type_text);
-        let bytes = type_size(type_text);
-        function.frame_bytes = function.frame_bytes.saturating_add(bytes);
-        if type_text.starts_with('[') {
-            function.largest_array_bytes = function.largest_array_bytes.max(bytes);
-        }
-        return;
-    }
-    let Some(call) = line.find("call ").or_else(|| line.find("invoke ")) else {
-        return;
-    };
-    let Some(at) = line[call..].find('@').map(|at| call + at) else {
-        return;
-    };
-    // An indirect call (`call void %5(...)`) has its callee before any `@`, which is then an
-    // argument. Those calls go through a pointer, which R9 already forbids.
-    if let Some(percent) = line[call..at].find('%')
-        && line[call + percent..at].contains('(')
-    {
-        return;
-    }
-    let name = parse_name(line, at + 1);
-    if !name.starts_with("llvm.") {
-        function.callee_names.push(name);
-    }
-}
-
-/// An IR global name starting at `start`: `"quoted name"` or `bare.name(`.
-fn parse_name(line: &str, start: usize) -> &str {
-    let rest = &line[start.min(line.len())..];
-    if let Some(quoted) = rest.strip_prefix('"') {
-        return quoted.split('"').next().unwrap_or(quoted);
-    }
-    let end = rest.find(['(', ' ', ',']).unwrap_or(rest.len());
-    &rest[..end]
-}
-
-/// The number after the last `prefix` in `line`, as in `!dbg !42`.
-fn parse_reference(line: &str, prefix: &str) -> Option<u32> {
-    let position = line.rfind(prefix)?;
-    leading_number(&line[position + prefix.len()..])
-}
-
-fn leading_number(text: &str) -> Option<u32> {
-    let end = text
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(text.len());
-    text[..end].parse().ok()
-}
-
-fn parse_metadata(line: &str, metadata: &mut Metadata) {
-    let Some(id) = leading_number(&line[1..]) else {
-        return;
-    };
-    if line.contains("= distinct !DISubprogram(") {
-        let file = parse_reference(line, "file: !");
-        let number =
-            parse_reference(line, ", line: ").and_then(|number| usize::try_from(number).ok());
-        if let (Some(file), Some(number)) = (file, number) {
-            metadata.subprograms.insert(id, (file, number));
-        }
-    } else if line.contains("= !DIFile(") {
-        let filename = quoted_field(line, "filename: \"");
-        let directory = quoted_field(line, "directory: \"");
-        if let (Some(filename), Some(directory)) = (filename, directory) {
-            let path = Path::new(directory).join(filename);
-            metadata
-                .files
-                .insert(id, path.to_string_lossy().into_owned());
-        }
-    }
-}
-
-fn quoted_field<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    let start = line.find(prefix)? + prefix.len();
-    let length = line[start..].find('"')?;
-    Some(&line[start..start + length])
-}
-
-/// Bytes of an IR type such as `i32`, `ptr` or `[64 x [8 x i8]]`. Struct types count as 0,
-/// so frame sizes are an estimate.
-fn type_size(type_text: &str) -> u64 {
-    let mut text = type_text.trim();
-    let mut count: u64 = 1;
-    for _ in 0..type_text.len() {
-        let Some(inner) = text.strip_prefix('[') else {
-            break;
-        };
-        let Some((length, element)) = inner.split_once(" x ") else {
-            return 0;
-        };
-        let Ok(length) = length.parse::<u64>() else {
-            return 0;
-        };
-        count = count.saturating_mul(length);
-        text = element
-            .strip_suffix(']')
-            .unwrap_or(element)
-            .trim_end_matches(']');
-    }
-    count.saturating_mul(element_size(text))
-}
-
-fn element_size(text: &str) -> u64 {
-    match text {
-        "ptr" | "double" => 8,
-        "float" => 4,
-        // Structs and other named types: unknown.
-        _ => text
-            .strip_prefix('i')
-            .and_then(|bits| bits.parse::<u64>().ok())
-            .map_or(0, |bits| bits.div_ceil(8)),
-    }
-}
-
-fn resolve_calls(program: &mut Program<'_>) {
-    let index_of: HashMap<&str, usize> = program
-        .functions
-        .iter()
-        .enumerate()
-        .map(|(index, function)| (function.name, index))
-        .collect();
-    program.calls = program
-        .functions
-        .iter()
-        .map(|function| {
-            // A callee that is only declared here is defined elsewhere: not part of the graph.
-            function
-                .callee_names
-                .iter()
-                .filter_map(|name| index_of.get(name).copied())
-                .collect()
-        })
-        .collect();
+    (count, cyclic)
 }
 
 /// True for a test, the test runner, or a test helper: a part of the qualified name is
@@ -318,22 +266,26 @@ fn is_test_name(name: &str) -> bool {
         .any(|part| part.starts_with("test") || part.starts_with("Test"))
 }
 
-fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome {
-    let locations: Vec<Option<(String, usize)>> = program
-        .functions
+/// R1 looks at direct calls only. Every function of a matching type is too coarse a guess at what
+/// a pointer calls to accuse code of recursion by.
+fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, Bounds) {
+    let functions = &graph.module.functions;
+    let locations: Vec<Option<(String, usize)>> = functions
         .iter()
         .map(|function| location(function, project))
         .collect();
-    let components = graph::components(&program.calls);
-    let mut findings: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
-    for component in components
+    let mut findings = Findings::new();
+    let mut add = |path: &str, finding: Finding| {
+        findings.entry(path.to_owned()).or_default().push(finding);
+    };
+    for component in graph::components(&graph.calls)
         .iter()
-        .filter(|component| graph::is_cycle(&program.calls, component))
+        .filter(|component| graph::is_cycle(&graph.calls, component))
     {
         // A generic function's instances share one short name: each name counts once.
         let mut names: Vec<String> = Vec::with_capacity(component.len());
         for &member in component {
-            let name = program.functions[member].name.to_owned();
+            let name = functions[member].name.to_owned();
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -346,53 +298,56 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
         let cycle = format!("{count} function(s): {}", names.join(", "));
         for &member in component {
             if let Some((path, line)) = &locations[member] {
-                let message = format!(
-                    "{} is recursive (a cycle of {cycle})",
-                    program.functions[member].name.to_owned()
-                );
-                findings
-                    .entry(path.clone())
-                    .or_default()
-                    .push(Finding::at("R1", *line, 1, message));
+                let name = functions[member].name;
+                let message = format!("{name} is recursive (a cycle of {cycle})");
+                add(path, Finding::at("R1", *line, 1, message));
             }
         }
     }
     let maximum = u64::from(limits.stack_array_bytes_max);
     let near = u64::from(limits.stack_array_bytes_near);
-    for (function, located) in program.functions.iter().zip(&locations) {
+    for (function, located) in functions.iter().zip(&locations) {
         let bytes = function.largest_array_bytes;
         let Some((path, line)) = located.as_ref().filter(|_| bytes >= near) else {
             continue;
         };
         let id = if bytes >= maximum { "R3" } else { "S14" };
         let message = format!("{} puts a {bytes}-byte array on the stack", function.name);
-        findings
-            .entry(path.clone())
-            .or_default()
-            .push(Finding::at(id, *line, 1, message));
+        add(path, Finding::at(id, *line, 1, message));
     }
-    let files = findings
+    (findings, stack::bounds(graph, &locations))
+}
+
+/// Each finding once, without those an exception comment waives.
+fn tidy(project: &Project, findings: Findings) -> Vec<FileFindings> {
+    findings
         .into_iter()
         .map(|(path, mut findings)| {
-            // A generic function's instances share its line and message: report it once.
-            let mut seen = Vec::with_capacity(findings.len());
+            // A generic function's instances share its line and message, and so do a function's
+            // copies in several programs. The compiler numbers both differently each time.
+            let mut seen = HashSet::new();
+            findings.sort_by_key(|finding| finding.line);
             findings.retain(|finding| {
-                let key = (finding.id, finding.line, finding.message.clone());
-                let fresh = !seen.contains(&key);
-                seen.push(key);
-                fresh
+                seen.insert((finding.id, finding.line, without_numbers(&finding.message)))
             });
             FileFindings {
                 notes: Vec::new(),
                 findings: waive(project, &path, findings),
                 path,
+                unfollowed: Vec::new(),
             }
         })
-        .collect();
-    Outcome {
-        files,
-        chain: deepest_chain(program, &components, &locations),
+        .collect()
+}
+
+/// Without the `__func_750` that tells a generic function's instances apart.
+fn without_numbers(text: &str) -> String {
+    let mut pieces = text.split("__func_");
+    let mut out = pieces.next().unwrap_or("").to_owned();
+    for piece in pieces {
+        out.push_str(piece.trim_start_matches(|letter: char| letter.is_ascii_digit()));
     }
+    out
 }
 
 /// Drops the findings an exception comment waives.
@@ -409,94 +364,12 @@ fn waive(project: &Project, path: &str, findings: Vec<Finding>) -> Vec<Finding> 
 
 /// The project-relative path and line of a function in the project's own source, or None
 /// for code outside it: the standard library, dependencies, generated code.
-fn location(function: &IrFunction<'_>, project: &Project) -> Option<(String, usize)> {
+fn location(function: &ir::Function<'_>, project: &Project) -> Option<(String, usize)> {
     let (file, line) = function.source.as_ref()?;
-    let line = *line;
     let path = project.relative(Path::new(file))?;
     crate::languages::detect(&path)
         .is_some()
-        .then_some((path, line))
-}
-
-/// The longest path by estimated frame size, computed callees first, starting in project
-/// code outside the tests.
-fn deepest_chain(
-    program: &Program<'_>,
-    components: &[Vec<usize>],
-    locations: &[Option<(String, usize)>],
-) -> String {
-    let functions = &program.functions;
-    let mut depth = vec![0_u64; functions.len()];
-    let mut next: Vec<Option<usize>> = vec![None; functions.len()];
-    for component in components {
-        // Recursion inside the standard library (panic and format paths) isn't the
-        // project's to fix, so it counts as one frame. Project recursion is unbounded.
-        let cyclic = graph::is_cycle(&program.calls, component);
-        let project_cyclic = cyclic && component.iter().any(|&member| locations[member].is_some());
-        for &member in component {
-            if cyclic {
-                depth[member] = if project_cyclic {
-                    UNBOUNDED
-                } else {
-                    functions[member].frame_bytes
-                };
-                continue;
-            }
-            // The first deepest callee, as the legacy tool chose it.
-            let mut below = 0;
-            for &callee in &program.calls[member] {
-                if depth[callee] > below {
-                    below = depth[callee];
-                    next[member] = Some(callee);
-                }
-            }
-            depth[member] = if below == UNBOUNDED {
-                UNBOUNDED
-            } else {
-                below.saturating_add(functions[member].frame_bytes)
-            };
-        }
-    }
-    // The first deepest function, as the legacy tool chose it.
-    let mut start: Option<usize> = None;
-    for index in 0..functions.len() {
-        let counts = locations[index].is_some() && !is_test_name(functions[index].name);
-        if counts && start.is_none_or(|best| depth[index] > depth[best]) {
-            start = Some(index);
-        }
-    }
-    let Some(first) = start else {
-        return String::new();
-    };
-    let mut text = String::new();
-    if depth[first] == UNBOUNDED {
-        append(
-            &mut text,
-            format_args!(
-                "stack depth is unbounded: {} reaches recursion\n",
-                functions[first].name
-            ),
-        );
-    } else {
-        append(
-            &mut text,
-            format_args!(
-                "deepest chain outside the tests, about {} bytes in debug frames:\n",
-                depth[first]
-            ),
-        );
-    }
-    let mut cursor = Some(first);
-    for _ in 0..CHAIN_NAMES_SHOWN_MAX {
-        let Some(index) = cursor else {
-            break;
-        };
-        let name = functions[index].name;
-        let bytes = functions[index].frame_bytes;
-        append(&mut text, format_args!("  {name} ({bytes} bytes)\n"));
-        cursor = next[index];
-    }
-    text
+        .then_some((path, *line))
 }
 
 #[cfg(test)]
@@ -520,31 +393,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn type_sizes() {
-        assert_eq!(type_size("i32"), 4);
-        assert_eq!(type_size("i1"), 1);
-        assert_eq!(type_size("ptr"), 8);
-        assert_eq!(type_size("[8192 x i8]"), 8192);
-        assert_eq!(type_size("[64 x [2 x i32]]"), 512);
-        assert_eq!(type_size("{ i32, i1 }"), 0);
-    }
-
-    #[test]
-    fn names_and_references() {
-        let define = "define internal fastcc i1 @root.isEven(ptr %0) unnamed_addr #6 !dbg !103 {";
-        let at = define.find('@').expect("a define names its function") + 1;
-        assert_eq!(parse_name(define, at), "root.isEven");
-        assert_eq!(parse_reference(define, "!dbg !"), Some(103));
-        assert_eq!(
-            leading_number("5352 = !DIFile(filename: \"a\")"),
-            Some(5352)
-        );
-        let quoted = "call void @\"debug.FullPanic((x)).y\"(ptr %0)";
-        let quoted_at = quoted.find('@').expect("a call names its callee") + 1;
-        assert_eq!(parse_name(quoted, quoted_at), "debug.FullPanic((x)).y");
-    }
-
     /// Recursion across functions is found, and only direct calls count: a function passed
     /// as an argument to an indirect call isn't called.
     #[test]
@@ -562,38 +410,17 @@ define void @c() !dbg !3 {
   call void %1(ptr @a)
 }
 ";
-        let modules = [ir.to_owned()];
-        let program = parse(&modules);
-        assert_eq!(program.functions.len(), 3);
-        assert_eq!(program.functions[1].largest_array_bytes, 2048);
-        assert_eq!(graph::in_cycles(&program.calls), [true, true, false]);
+        let graph = Graph::new(Module::read(ir, ""), |_| true);
+        assert_eq!(graph.module.functions.len(), 3);
+        assert_eq!(graph.module.functions[1].largest_array_bytes, 2048);
+        assert_eq!(graph::in_cycles(&graph.calls), [true, true, false]);
     }
 
-    /// Each module resolves its sources against its own metadata, which numbers from `!0`
-    /// in every module; calls then join across modules by symbol name.
+    /// The same generic function in two programs is one finding.
     #[test]
-    fn modules_keep_their_own_metadata() {
-        let first = "define void @a() !dbg !1 {\n  call void @b()\n}\n\
-            !1 = distinct !DISubprogram(name: \"a\", file: !2, line: 3)\n\
-            !2 = !DIFile(filename: \"src/a.zig\", directory: \"/p\")\n";
-        let second = "define void @b() !dbg !1 {\n  call void @a()\n}\n\
-            !1 = distinct !DISubprogram(name: \"b\", file: !2, line: 7)\n\
-            !2 = !DIFile(filename: \"src/b.zig\", directory: \"/p\")\n";
-        let modules = [first.to_owned(), second.to_owned()];
-        let program = parse(&modules);
-        let sources: Vec<_> = program
-            .functions
-            .iter()
-            .map(|function| function.source.clone())
-            .collect();
-        assert_eq!(
-            sources,
-            [
-                Some(("/p/src/a.zig".to_owned(), 3)),
-                Some(("/p/src/b.zig".to_owned(), 7))
-            ]
-        );
-        assert_eq!(graph::in_cycles(&program.calls), [true, true]);
+    fn instance_numbers_are_ignored() {
+        assert_eq!(without_numbers("a.b__func_12 (a.b__func_3)"), "a.b (a.b)");
+        assert_eq!(without_numbers("a.b2"), "a.b2");
     }
 
     #[test]

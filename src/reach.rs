@@ -200,6 +200,7 @@ mod tests {
             .expect("the directory reads")
             .into_iter()
             .map(|path| FileFindings {
+                unfollowed: Vec::new(),
                 path,
                 findings: Vec::new(),
                 notes: Vec::new(),

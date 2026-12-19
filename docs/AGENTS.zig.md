@@ -388,10 +388,14 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | S16 | R7       | A catch-all over errors or enum values                                               | `lint`: `else` in an error switch, or over values of an enum in the same file  |
 | S17 | R7       | A declared error nothing produces                                                    | `lint`: error-set member                                                       |
 | S18 | R7, R24  | A failure path that leaves state half-changed                                        | `lint`: a `try` or `return error.X` after an acquisition, with no `errdefer`   |
+| S20 | R24      | A freed pointer left set                                                             | `lint`: a field that points to released memory when its function ends          |
 | S26 | R2       | A `while` whose bound isn't clear                                                    | `lint`: a `while` that doesn't count, with no comment                          |
 | S27 | R7       | An assumption with no reason given                                                   | `lint`: `.?` and `unreachable`                                                 |
 | S28 | R10      | A clock, random source or I/O that a test can't replace                              | `lint`: `std.time` and `std.crypto.random` reads, system calls, outside `main` |
 | S29 | R10      | A round trip that no test makes                                                      | `lint`: `encode`/`decode` and the like, in a file with tests                   |
+| S30 | R20      | A private declaration that nothing uses                                              | `lint`                                                                         |
+| S31 | R24      | Something used, released or returned after it was released                           | `lint`: follows each path, through calls to functions it can find              |
+| S32 | R24      | A path that forgets to release something                                             | `lint`: what one path releases and another doesn't                             |
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
 - A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".
@@ -403,7 +407,7 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | --------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`               | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines                  |
 | `guardian check`                        | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing                   |
-| `guardian callgraph`                    | Recursion across files, stack arrays and the deepest call chain                               |
+| `guardian callgraph`                    | Recursion across files, stack arrays, and the most stack each entry point can use |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project; `--changed` keeps only changed functions |
 | `guardian fuzz [--runs n]`              | The fuzz tests, for `n` inputs each (default 100,000)                                         |
 | `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                               |

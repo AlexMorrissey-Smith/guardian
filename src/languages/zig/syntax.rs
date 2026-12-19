@@ -649,12 +649,12 @@ fn tokens<'a>(root: Node<'a>, text: &'a str) -> Vec<Token<'a>> {
     tokens
 }
 
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
+pub fn children(node: Node<'_>) -> Vec<Node<'_>> {
     let mut cursor = node.walk();
     node.children(&mut cursor).collect()
 }
 
-fn line_of(node: Node<'_>) -> usize {
+pub fn line_of(node: Node<'_>) -> usize {
     node.start_position().row + 1
 }
 

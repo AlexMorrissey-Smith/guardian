@@ -168,7 +168,7 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | --------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`               | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines                  |
 | `guardian check`                        | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing                   |
-| `guardian callgraph`                    | Recursion across files, stack arrays and the deepest call chain                               |
+| `guardian callgraph`                    | Recursion across files, stack arrays, and the most stack each entry point can use |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project; `--changed` keeps only changed functions |
 | `guardian fuzz [--runs n]`              | The fuzz tests, for `n` inputs each (default 100,000)                                         |
 | `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                               |

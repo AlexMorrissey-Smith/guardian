@@ -1592,6 +1592,7 @@ pub fn summarize(
             .chain(uncovered(&tally.no_coverage))
             .collect();
         files.push(FileFindings {
+            unfollowed: Vec::new(),
             path,
             findings,
             notes: Vec::new(),

@@ -8,7 +8,7 @@ IR call graph, the combined mutation build, `zig build test --fuzz`, and the spe
 PLAN.md. No project here becomes a crate guardian links or a binary it runs. Where a project
 is only useful as a tool to run, it's under "Not taking".
 
-**Status, 2026-12-19.** Sections 1 to 4 are done, except as below. Sections 5 to 8 aren't started.
+**Status, 2026-12-20.** Sections 1 to 6 are done, except as below. Sections 7 and 8 aren't started.
 
 - **Fuzz inputs run first (1):** Zig can't be told to try an input, so guardian keeps each one and says to put it in the test's `corpus`.
 - **Determinism (1):** Zig 0.17 has no `std.time.timestamp` or `std.crypto.random`. S28 also covers calls that go around `std.Io`.
@@ -18,6 +18,11 @@ is only useful as a tool to run, it's under "Not taking".
 - **The type's maximum (3):** not taken. It needs the type, which tree-sitter doesn't have.
 - **`if` conditions (3):** kept. They found 4 new survivors in three gui files that had none left. With them gui has 18% more mutants and takes 164 s, not 153 s.
 - **`require_exhaustive_enum_switch` (4):** only for enums in the same file. Over any enum it was mostly noise, such as `switch (builtin.os.tag)`.
+
+- **Cached summaries (5):** not taken. Following ownership adds 2 to 4 ms to one file of gui, so there is nothing to save.
+- **What needs types (5):** the active union field, dividing by zero and a flow-aware `.?` aren't checked. The symbol table doesn't improve R6 or R17 yet.
+- **Leaks (5):** S32 reports only what one path releases and another doesn't. Memory no path releases may belong to the caller's arena.
+- **Frame sizes (6):** read from the assembly's stack adjustments in the debug build, so no second build is needed.
 
 There are two kinds of gain:
 
@@ -321,7 +326,8 @@ until the grammar is mended, and cheap if guardian's checks already work from to
 
 ## Power of Ten notes
 
-None of this needs an exception in guardian's own code. The flow analysis in section 5 must
+Two exceptions, listed in PLAN.md: lowering a function to steps and reading LLVM types recurse
+(R1), each to a fixed depth. The flow analysis in section 5 must
 bound its own work: zwanzig caps its worklist steps, and guardian should too (R2), reporting
 "not analysed: too many paths" rather than running on.
 

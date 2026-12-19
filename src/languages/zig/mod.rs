@@ -3,12 +3,16 @@
 mod checks;
 pub mod combine;
 mod errors;
+mod flow;
 mod lexer;
 #[cfg(test)]
 mod metamorphic;
 mod mutants;
+pub mod ownership;
 mod patterns;
 pub mod probe;
+pub mod programs;
+mod symbols;
 mod syntax;
 pub mod units;
 
@@ -25,38 +29,6 @@ use std::process::Command;
 
 /// The files a Zig project's tests are built from, in the order guardian tries them.
 pub const TEST_ROOTS: [&str; 2] = ["src/root.zig", "src/main.zig"];
-/// The last lines of the compiler's output shown when the IR can't be built.
-const ERROR_LINES_SHOWN_MAX: usize = 20;
-
-/// Builds the LLVM IR of the project's debug test build, as `zig.ll` in `directory`. `zig test` on the
-/// root file needs no change to the project's build, but it can't see modules that only
-/// `build.zig` provides; a project that imports those can't have its call graph checked.
-/// It shares the project's cache, which is content-addressed: the IR build only adds to it,
-/// and changes nothing the project's own builds use.
-pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<std::path::PathBuf>, String> {
-    let output = directory.join("zig.ll");
-    let entry = TEST_ROOTS
-        .into_iter()
-        .find(|entry| root.join(entry).is_file())
-        .ok_or_else(|| "no src/root.zig or src/main.zig to build the call graph from".to_owned())?;
-    let emit = format!("-femit-llvm-ir={}", output.display());
-    let mut command = Command::new("zig");
-    command
-        .args(["test", entry, &emit, "-fno-emit-bin"])
-        .current_dir(root);
-    let result = crate::process::output(&mut command).map_err(|error| format!("zig: {error}"))?;
-    if result.status.success() {
-        return Ok(vec![output]);
-    }
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    let lines: Vec<&str> = stderr.lines().collect();
-    let shown = lines[lines.len().saturating_sub(ERROR_LINES_SHOWN_MAX)..].join("\n");
-    Err(format!(
-        "`zig test {entry}` didn't compile on its own; if it imports modules that only build.zig \
-         provides, the call graph can't be checked yet.\n{shown}"
-    ))
-}
-
 /// The parser-based findings for one file: every check except the line-and-comment ones the
 /// languages share. A finding inside a region the parser couldn't read is dropped: guardian
 /// doesn't guess at code it can't see.

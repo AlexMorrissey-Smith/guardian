@@ -83,6 +83,7 @@ pub fn audit_file(
     approved: Option<&Approved>,
 ) -> Audited {
     let mut file = FileFindings {
+        unfollowed: Vec::new(),
         path: path.to_owned(),
         findings: Vec::new(),
         notes: Vec::new(),
@@ -405,6 +406,7 @@ const text = \"not an R99 exception: at all\";
         baseline.insert(("R4".to_owned(), "a.zig".to_owned()), 3);
         baseline.insert(("R6".to_owned(), "b.zig".to_owned()), 2);
         let files = vec![FileFindings {
+            unfollowed: Vec::new(),
             path: "a.zig".to_owned(),
             findings: vec![Finding::at("R4", 1, 1, String::new())],
             notes: Vec::new(),

@@ -259,8 +259,13 @@ mod tests {
         let ran = run(&mut shell("sleep 40 & echo $! >&2"), limits, true);
         assert_eq!(ran.end, End::Passed);
         assert!(ran.elapsed < Duration::from_secs(20));
-        let left = shell(&format!("kill -0 {}", ran.output.trim())).output();
-        assert!(!left.expect("sh runs").status.success());
+        // A killed process keeps its number until the system has collected it.
+        let is_gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            let left = shell(&format!("kill -0 {}", ran.output.trim())).output();
+            !left.expect("sh runs").status.success()
+        });
+        assert!(is_gone);
     }
 
     #[test]

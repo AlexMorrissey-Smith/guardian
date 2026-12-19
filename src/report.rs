@@ -15,6 +15,9 @@ pub struct FileFindings {
     pub findings: Vec<Finding>,
     /// Notes about the file: a read error, or counts over the baseline.
     pub notes: Vec<String>,
+    /// Functions whose ownership wasn't followed: too long, or with too many paths or a
+    /// labelled switch.
+    pub unfollowed: Vec<String>,
 }
 
 /// One diagnostic from an outside tool: its file (absolute, or relative to the build root),
@@ -37,6 +40,7 @@ pub fn group(project: &Project, build_root: &Path, found: Vec<Located>) -> Vec<F
         .map(|(path, mut findings)| {
             findings.sort_by_key(|finding| (finding.line, finding.column));
             FileFindings {
+                unfollowed: Vec::new(),
                 path,
                 findings,
                 notes: Vec::new(),
@@ -155,6 +159,7 @@ mod tests {
 
     fn files() -> Vec<FileFindings> {
         vec![FileFindings {
+            unfollowed: Vec::new(),
             path: "src/a.zig".to_owned(),
             findings: vec![
                 Finding::at(

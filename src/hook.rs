@@ -206,7 +206,10 @@ fn after_edit(registry: &Registry, path: &Path) -> ExitCode {
     else {
         return ExitCode::SUCCESS;
     };
-    let linted = vec![lint::lint_file(registry, &project.root, &relative)];
+    let mut edited = lint::lint_file(registry, &project.root, &relative);
+    // What uses a new declaration may come with the next edit. Later hooks and `lint` say so.
+    edited.findings.retain(|finding| finding.id != "S30");
+    let linted = vec![edited];
     let files = match lint::with_baseline(&project, linted) {
         Ok((files, _)) => files,
         Err(error) => return block(&format!("guardian: {error}\n")),

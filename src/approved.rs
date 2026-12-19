@@ -127,8 +127,8 @@ mod tests {
         let dir = TempDir::new("approved");
         dir.write(
             "src/a.zig",
-            "var a: u8 = 0; // R6 exception: one thread uses it.\n\
-             // S9 exception: the name C gives it.\nconst buf = 1;\n",
+            "pub var a: u8 = 0; // R6 exception: one thread uses it.\n\
+             // S9 exception: the name C gives it.\npub const buf = 1;\n",
         );
         let found = || -> Vec<(&'static str, usize)> {
             crate::lint::lint_file(&registry, dir.path(), "src/a.zig")

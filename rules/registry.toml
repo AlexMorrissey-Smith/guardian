@@ -431,8 +431,9 @@ id = "S20"
 kind = "suggestion"
 tier = "breaks"
 title = "A freed pointer left set"
-hint = "Set it to `nullptr` after `free`, unless its owner is zeroed next."
+hint = "Give the field a new value after the release, such as `&.{}`, `null` or `undefined`."
 protects = ["R24"]
+zig = "`lint`: a field that points to released memory when its function ends"
 
 [[entries]]
 id = "S21"
@@ -511,3 +512,31 @@ title = "A round trip that no test makes"
 hint = "Test that decoding what was encoded gives it back, for random or fuzzed values."
 protects = ["R10"]
 zig = "`lint`: `encode`/`decode` and the like, in a file with tests"
+
+[[entries]]
+id = "S30"
+kind = "suggestion"
+tier = "style"
+effort = "mechanical"
+title = "A private declaration that nothing uses"
+hint = "Delete it. Zig doesn't analyse it, so it may not even compile."
+protects = ["R20"]
+zig = "`lint`"
+
+[[entries]]
+id = "S31"
+kind = "suggestion"
+tier = "breaks"
+title = "Something used, released or returned after it was released"
+hint = "Release it once, after its last use, where its owner ends."
+protects = ["R24"]
+zig = "`lint`: follows each path, through calls to functions it can find"
+
+[[entries]]
+id = "S32"
+kind = "suggestion"
+tier = "breaks"
+title = "A path that forgets to release something"
+hint = "Put a `defer` right after it is made, or an `errdefer` if it is handed on."
+protects = ["R24"]
+zig = "`lint`: what one path releases and another doesn't"

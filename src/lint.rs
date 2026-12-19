@@ -3,13 +3,15 @@
 use crate::approved::Approved;
 use crate::audit;
 use crate::baseline;
-use crate::finding::Finding;
+use crate::finding::{Exceptions, Finding};
 use crate::git;
 use crate::languages;
+use crate::languages::Followed;
 use crate::project::Project;
 use crate::reach;
 use crate::registry::Registry;
 use crate::report::{self, FileFindings, Show};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,12 +61,25 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
             baseline::FILE_NAME
         );
     }
+    say_unfollowed(&files);
     summarize(rendered.rules, rendered.suggestions, files.len());
     Ok(if rendered.rules > 0 {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Finding nothing in a function that wasn't checked would look like a pass.
+fn say_unfollowed(files: &[FileFindings]) {
+    for file in files {
+        for name in &file.unfollowed {
+            eprintln!(
+                "guardian: {}: ownership in `{name}` isn't checked: it is too long, has too many paths or has a labelled switch.",
+                file.path
+            );
+        }
+    }
 }
 
 pub fn baseline_command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
@@ -184,6 +199,7 @@ pub fn changed(
                 path: file.path,
                 findings,
                 notes: file.notes,
+                unfollowed: file.unfollowed,
             }
         })
         .collect())
@@ -207,6 +223,7 @@ pub fn with_baseline(
                 path: file.path,
                 findings: applied.shown,
                 notes,
+                unfollowed: file.unfollowed,
             }
         })
         .collect();
@@ -225,7 +242,42 @@ pub fn lint_files(
         audit::audit_file(registry, &project.root, path, approved.as_ref()).file
     });
     reach::check(project, &mut files)?;
+    add_ownership(&project.root, &mut files);
     Ok(files)
+}
+
+/// Adds what following ownership finds, without what an exception comment waives.
+fn add_ownership(root: &Path, files: &mut [FileFindings]) {
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.path.clone())
+        .filter(|path| languages::detect(path).is_some())
+        .collect();
+    let mut followed: HashMap<&str, Followed> = paths
+        .iter()
+        .map(String::as_str)
+        .zip(languages::ownership(root, &paths))
+        .collect();
+    for file in files {
+        let Followed {
+            findings,
+            unfollowed,
+        } = followed.remove(file.path.as_str()).unwrap_or_default();
+        file.unfollowed = unfollowed;
+        if findings.is_empty() {
+            continue;
+        }
+        let Ok(text) = read(&root.join(&file.path)) else {
+            continue; // Linting it said so.
+        };
+        let exceptions = Exceptions::new(&text);
+        let kept = findings
+            .into_iter()
+            .filter(|finding| !exceptions.waives(finding.id, finding.line));
+        file.findings.extend(kept);
+        file.findings
+            .sort_by_key(|finding| (!finding.whole_file, finding.line, finding.column));
+    }
 }
 
 /// `each` of the paths, in their order, spread over the machine's cores.
@@ -264,14 +316,16 @@ pub fn map_files<T: Send>(paths: &[String], each: impl Fn(&str) -> T + Sync) -> 
 /// Lints one file, without the checks that read others. A file guardian can't read becomes a
 /// note, which fails the lint; so does a list of approved exceptions it can't read.
 pub fn lint_file(registry: &Registry, root: &Path, path: &str) -> FileFindings {
-    match Approved::load(root) {
+    let mut file = match Approved::load(root) {
         Ok(approved) => audit::audit_file(registry, root, path, approved.as_ref()).file,
         Err(error) => {
             let mut file = audit::audit_file(registry, root, path, None).file;
             file.notes.push(error);
             file
         }
-    }
+    };
+    add_ownership(root, std::slice::from_mut(&mut file));
+    file
 }
 
 /// A source file's text; too large or not UTF-8 is an error.
@@ -338,7 +392,7 @@ mod tests {
             let text = if index % 2 == 0 {
                 "// TODO: x\n"
             } else {
-                "const a = 1;\n"
+                "pub const a = 1;\n"
             };
             dir.write(path, text);
         }
@@ -363,11 +417,11 @@ mod tests {
         let registry = registry::load().expect("the shipped registry is valid");
         let dir = TempDir::new("changed");
         dir.git(&["init", "-q"]);
-        dir.write("old.zig", "// TODO: one\nconst a = 1;\n");
+        dir.write("old.zig", "// TODO: one\npub const a = 1;\n");
         dir.write("guardian-baseline.txt", "5 R20 old.zig\n");
         dir.git(&["add", "."]);
         dir.git(&["commit", "-qm", "start"]);
-        dir.write("old.zig", "// TODO: one\nconst a = 1; // TODO: two\n");
+        dir.write("old.zig", "// TODO: one\npub const a = 1; // TODO: two\n");
         dir.write("new.zig", "// FIXME: three\n");
         let project = Project::containing(dir.path());
         let files = changed(&registry, &project, "HEAD", &[".".to_owned()]).expect("git works");
@@ -380,5 +434,33 @@ mod tests {
             })
             .collect();
         assert_eq!(lines, [("new.zig", 1), ("old.zig", 2)]);
+    }
+
+    /// Ownership is followed into files that weren't asked for, an exception comment waives
+    /// what it finds, and a function it can't follow is named.
+    #[test]
+    fn ownership_is_followed_into_other_files() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let dir = TempDir::new("ownership");
+        dir.write(
+            "src/pool.zig",
+            "pub fn drop(gpa: Allocator, p: []u8) void {\n    gpa.free(p);\n}\n",
+        );
+        let body = "const pool = @import(\"pool.zig\");\n\
+             pub fn f(gpa: Allocator, p: []u8) void {\n    pool.drop(gpa, p);\n";
+        let lint = |last: &str| {
+            dir.write("src/a.zig", &format!("{body}{last}}}\n"));
+            lint_file(&registry, dir.path(), "src/a.zig")
+        };
+        let has_fault = |file: &FileFindings| {
+            let mut findings = file.findings.iter();
+            findings.any(|finding| (finding.id, finding.line) == ("S31", 4))
+        };
+        assert!(has_fault(&lint("    gpa.free(p);\n")));
+        assert!(!has_fault(&lint(
+            "    gpa.free(p); // S31 exception: the pool only counts it.\n"
+        )));
+        let labelled = lint("    s: switch (p[0]) { 0 => continue :s 1, else => {} }\n");
+        assert_eq!(labelled.unfollowed, ["f"]);
     }
 }

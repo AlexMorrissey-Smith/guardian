@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 /// What `zig build --verbose` puts before each command.
 const MARK: &str = "info(verbose): ";
 /// Makes a test binary talk to the build in place of the terminal.
-const LISTEN: &str = "--listen=-";
+pub const LISTEN: &str = "--listen=-";
 const SEED: &str = "--seed=";
 /// Compiler commands that only make files. Their failure is a compile error, so they notice a
 /// mutant only by not compiling.
@@ -572,7 +572,7 @@ fn files(root: &Path, argv: &[String]) -> Option<BTreeSet<String>> {
     Some(files)
 }
 
-fn is_zig(path: &str) -> bool {
+pub fn is_zig(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|end| end == "zig")
 }
 

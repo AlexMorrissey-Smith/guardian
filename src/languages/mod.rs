@@ -3,6 +3,8 @@
 
 mod zig;
 
+pub use zig::ownership::Followed;
+pub use zig::programs::Program;
 pub use zig::{combine, imports, probe, source_paths, units};
 
 use crate::finding::{Exceptions, Finding};
@@ -79,15 +81,16 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
     })
 }
 
-/// Builds the LLVM IR of the project's test build into `directory`, for the call graph, and
-/// returns the `.ll` files: one per root file.
-pub fn emit_ir(
-    language: Language,
-    root: &std::path::Path,
-    directory: &std::path::Path,
-) -> Result<Vec<std::path::PathBuf>, String> {
+/// What following ownership through functions and across files says about each of `paths`, by
+/// its place there.
+pub fn ownership(root: &std::path::Path, paths: &[String]) -> Vec<zig::ownership::Followed> {
+    zig::ownership::check_files(root, paths)
+}
+
+/// The programs that the project's tests are made from, for the call graph.
+pub fn programs(language: Language, root: &std::path::Path) -> Result<Vec<Program>, String> {
     match language {
-        Language::Zig => zig::emit_ir(root, directory),
+        Language::Zig => zig::programs::programs(root),
     }
 }
 
@@ -559,7 +562,11 @@ mod tests {
             let fixture = generator.pick(&fixtures)?;
             let text = generator.mutate(fixture, &PIECES)?;
             let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::Zig, &text) {
+            let path = ["a.zig".to_owned()];
+            let mut followed = zig::ownership::check(&path, |_| Some(text.clone()));
+            let mut findings = lint(&registry, Language::Zig, &text);
+            findings.append(&mut followed[0].findings);
+            for finding in findings {
                 ensure(
                     (1..=lines).contains(&finding.line) && finding.line_last >= finding.line,
                     || format!("{finding:?} in {text:?}"),
