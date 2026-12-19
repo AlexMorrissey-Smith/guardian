@@ -1,7 +1,9 @@
 //! Rust: comments from a lexer of its own, and the checks guardian makes from syntax on `syn`'s
 //! tree.
 
+pub mod cargo;
 mod checks;
+pub mod clippy;
 mod errors;
 mod expressions;
 mod lexer;
@@ -22,6 +24,35 @@ pub const NESTING_MAX: usize = 512;
 /// Enough for `NESTING_MAX` in a debug build, where a `mod` nested 300 deep runs out of 8 MiB.
 /// It is address space: only what the parse uses is touched.
 const STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most lines one attribute is read over.
+const ATTRIBUTE_LINES_MAX: usize = 32;
+
+/// The reason of each `#[expect(...)]` or `#![expect(...)]`, with the 1-based line the
+/// attribute starts on. Only the attribute's own text is read, not what it applies to.
+pub fn expect_reasons(text: &str) -> Vec<(usize, &str)> {
+    const MARKER: &str = "reason = \"";
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("#[expect(") && !trimmed.starts_with("#![expect(") {
+            continue;
+        }
+        let end = lines.len().min(index + ATTRIBUTE_LINES_MAX);
+        for part in &lines[index..end] {
+            if let Some(at) = part.find(MARKER) {
+                let reason = &part[at + MARKER.len()..];
+                found.push((index + 1, reason.split('"').next().unwrap_or(reason)));
+                break;
+            }
+            if part.contains(")]") {
+                break;
+            }
+        }
+    }
+    found
+}
 
 /// Test code by its file: under `tests/`, or named `tests.rs` or `*_tests.rs`, which by
 /// convention hold a `#[cfg(test)]` module's tests.
@@ -76,6 +107,18 @@ fn check_syntax(registry: &Registry, path: &str, text: &str) -> Result<Vec<Findi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One-line and multi-line attributes give their reasons; one with none gives nothing.
+    #[test]
+    fn expect_reasons_are_read() {
+        let text = "#![expect(\n\tunsafe_code,\n\treason = \"R9 exception: forwards\"\n)]\n\
+                    #[expect(dead_code)]\nfn a() {}\n\
+                    #[expect(clippy::x, reason = \"R7 exception: checked\")]\nfn b() {}\n";
+        assert_eq!(
+            expect_reasons(text),
+            [(1, "R9 exception: forwards"), (7, "R7 exception: checked")]
+        );
+    }
 
     #[test]
     fn test_files_are_recognized_by_path() {

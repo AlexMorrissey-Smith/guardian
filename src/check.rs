@@ -1,9 +1,13 @@
 //! `guardian check`: everything to run before calling work done, and a record that it ran.
 //!
-//! 1. The project's tests, in a debug build and in the safe release build that ships.
+//! 1. The project's tests, in a debug build and in the safe release build that ships. For Rust,
+//!    the doctests, `cargo fmt --check` and Clippy too.
 //! 2. Every rule on every line changed since the base, with no baseline.
 //!
 //! 3. The call graph, mutation testing of what changed, and fuzzing.
+//!
+//! These are for the build at the working directory. Another build that holds changed files in
+//! a language the project wants gets its tests too, after the rest, and Rust's lints.
 //!
 //! It writes `REPORT`: the commit, a fingerprint of the working tree, and each step's result.
 //! The base is the commit of the last check that passed, which a failed or stopped one passes
@@ -11,9 +15,12 @@
 //! The Stop hook reads the report. A check that is stopped writes what it has, marked
 //! `INCOMPLETE`, which is no pass.
 
+mod rust;
+
 use crate::fuzz::{Fuzzed, RUNS_DEFAULT};
 use crate::git::{self, Fingerprint};
 use crate::languages;
+use crate::languages::rust::cargo;
 use crate::lint;
 use crate::progress::{self, Step};
 use crate::project::Project;
@@ -69,14 +76,16 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         last_pass,
     };
     progress::report_to(&project.root.join(REPORT), report.header(&base));
-    let language = crate::languages::language_of_build(&build_root);
+    let language = crate::languages::language_of_build(&build_root, &wanted);
+    let rust =
+        (language == Some(Language::Rust)).then(|| cargo::prepare(&project.root, &build_root));
     let mut tests = String::new();
     let mut fuzzing = String::new();
     let mut steps = String::new();
     // The tests and fuzzing go on beside the rest: each is mostly one wait after another.
     let (tested, fuzzed, linted, graphed, mutated) = std::thread::scope(|scope| {
         let testing = scope.spawn(|| {
-            let tested = run_tests(language, &build_root, &mut tests);
+            let tested = run_tests(language, &project, &build_root, rust.as_ref(), &mut tests);
             progress::finished(0, &tests);
             let fuzzed = {
                 let _step = Step::start("fuzz");
@@ -88,6 +97,12 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         let linted = {
             let _step = Step::start("lint-changed");
             lint_changed(registry, &project, &base, &mut steps)
+        };
+        progress::finished(1, &steps);
+        let rust_linted = match &rust {
+            Some(Ok(build)) => rust::lints(registry, &project, build, "", &mut steps),
+            // The tests said why there is no build.
+            Some(Err(_)) | None => true,
         };
         progress::finished(1, &steps);
         let graphed = {
@@ -110,7 +125,13 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         }
         steps.push_str(&summary);
         progress::finished(1, &steps);
-        (tested, fuzzed, linted, graphed, mutated)
+        (
+            tested,
+            fuzzed,
+            linted.map(|linted| linted && rust_linted),
+            graphed,
+            mutated,
+        )
     });
     let (linted, mutated) = (linted?, mutated?);
     let (mut tested, mut fuzzed) = (tested, fuzzed?);
@@ -118,7 +139,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     if !tested {
         eprintln!("guardian: running the tests again by themselves");
         tests.clear();
-        tested = run_tests(language, &build_root, &mut tests);
+        tested = run_tests(language, &project, &build_root, rust.as_ref(), &mut tests);
     }
     // An input that fails is a bug, even if another run doesn't come across it.
     if fuzzed == Fuzzed::Failed {
@@ -127,9 +148,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         let _step = Step::start("fuzz");
         fuzzed = crate::fuzz::run(&project, &build_root, RUNS_DEFAULT, &mut fuzzing)?;
     }
-    let steps = tests + &steps + &fuzzing;
+    let mut steps = tests + &steps + &fuzzing;
+    let others = other_builds(registry, &project, &wanted, &build_root, &base, &mut steps)?;
 
-    let passed = tested && linted && graphed && mutated && fuzzed == Fuzzed::Passed;
+    let passed = tested && linted && graphed && mutated && fuzzed == Fuzzed::Passed && others;
     report.passed = passed;
     // The commit and fingerprint stay those of the start: an edit made since isn't checked.
     if passed {
@@ -150,42 +172,146 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 
 /// The project's tests in both builds. A project guardian can't build is a failure, not a
 /// skip, unless it has no build at all.
-fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> bool {
-    match language {
-        None => {
+fn run_tests(
+    language: Option<Language>,
+    project: &Project,
+    root: &Path,
+    rust: Option<&Result<cargo::Build, String>>,
+    steps: &mut String,
+) -> bool {
+    match (language, rust) {
+        (None, _) => {
             steps.push_str("test: skipped: no build.zig, src/root.zig or src/main.zig\n");
             true
         }
-        Some(Language::Zig) => run_zig_tests(root, steps),
-        Some(Language::Rust) => {
-            let reason = "guardian doesn't run Rust's yet; run `cargo test`, `cargo fmt --check` \
-                          and `cargo clippy --all-targets`";
-            append(steps, format_args!("test: skipped: {reason}\n"));
-            eprintln!("guardian: test skipped: {reason}");
-            true
+        (Some(Language::Zig), _) => run_zig_tests(root, "", steps),
+        (Some(Language::Rust), Some(Ok(build))) => rust::tests(project, build, "", steps),
+        (Some(Language::Rust), Some(Err(reason))) => {
+            append(steps, format_args!("rust-test-dev: fail: {reason}\n"));
+            eprintln!("guardian: {reason}");
+            false
+        }
+        (Some(Language::Rust), None) => {
+            steps.push_str("rust-test-dev: fail: the Cargo build wasn't read\n");
+            false
         }
     }
 }
 
-fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
+fn run_zig_tests(root: &Path, label: &str, steps: &mut String) -> bool {
+    let debug = step_name("test-debug", label);
     let mut passed = run_step(
         Language::Zig,
         root,
-        "test-debug",
+        &debug,
         &["zig", "build", "test"],
         steps,
     );
+    let safe = step_name("test-safe", label);
     if offers_optimize(root) {
         let argv = ["zig", "build", "test", "-Doptimize=ReleaseSafe"];
-        passed &= run_step(Language::Zig, root, "test-safe", &argv, steps);
+        passed &= run_step(Language::Zig, root, &safe, &argv, steps);
     } else {
         // A build without `-Doptimize` picks its own modes; its test step runs whichever it
         // ships, as guardian's template runs both Debug and ReleaseSafe.
-        steps.push_str(
-            "test-safe: skipped: the build has no -Doptimize option; its test step chooses its own modes\n",
+        append(
+            steps,
+            format_args!(
+                "{safe}: skipped: the build has no -Doptimize option; its test step chooses \
+                 its own modes\n"
+            ),
         );
     }
     passed
+}
+
+/// A step's name, with the build it is for when that isn't the main one.
+fn step_name(name: &str, label: &str) -> String {
+    if label.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name} ({label})")
+    }
+}
+
+/// The name of a step's log file: its name, with what a path can't hold changed to `_`.
+fn log_name(name: &str) -> String {
+    name.chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The builds other than the main one that hold files changed since `base`, in the
+/// project's languages, one after another. Each gets its tests, and Rust's its lints too; the
+/// call graph, mutation testing and fuzzing are for the main build only. Passes when all do.
+fn other_builds(
+    registry: &Registry,
+    project: &Project,
+    wanted: &[Language],
+    main_root: &Path,
+    base: &str,
+    steps: &mut String,
+) -> Result<bool, String> {
+    let changed = git::changed(&project.root, base, &[".".to_owned()])?;
+    let main_language = languages::language_of_build(main_root, wanted);
+    let main = main_language.map(|language| (build_key(main_root, language), language));
+    let mut builds: Vec<(std::path::PathBuf, Language)> = Vec::new();
+    for path in changed.keys() {
+        let Some(language) = languages::detect(path).filter(|found| wanted.contains(found)) else {
+            continue;
+        };
+        let absolute = project.root.join(path);
+        let Some(folder) = absolute.parent() else {
+            continue;
+        };
+        let root = project.build_root(folder, &[language]);
+        if languages::language_of_build(&root, &[language]) != Some(language) {
+            continue;
+        }
+        let key = (build_key(&root, language), language);
+        if main.as_ref() != Some(&key) && !builds.contains(&key) {
+            builds.push(key);
+        }
+    }
+    let mut passed = true;
+    for (root, language) in builds {
+        let label = project
+            .relative(&root)
+            .unwrap_or_else(|| root.display().to_string());
+        passed &= match language {
+            Language::Zig => run_zig_tests(&root, &label, steps),
+            Language::Rust => match cargo::prepare(&project.root, &root) {
+                Ok(build) => {
+                    let tested = rust::tests(project, &build, &label, steps);
+                    rust::lints(registry, project, &build, &label, steps) && tested
+                }
+                Err(reason) => {
+                    append(
+                        steps,
+                        format_args!("rust-test-dev ({label}): fail: {reason}\n"),
+                    );
+                    false
+                }
+            },
+        };
+    }
+    Ok(passed)
+}
+
+/// Where a build is: a Cargo workspace by its root, so its members count once.
+fn build_key(root: &Path, language: Language) -> std::path::PathBuf {
+    match language {
+        Language::Zig => root.to_path_buf(),
+        Language::Rust => {
+            cargo::workspace(root).map_or_else(|_| root.to_path_buf(), |found| found.root)
+        }
+    }
 }
 
 /// True when the build takes `-Doptimize`, as `b.standardOptimizeOption` with no preferred
@@ -223,19 +349,43 @@ fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
     steps: &mut String,
 ) -> bool {
     let shown: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
-    let _step = Step::start(&format!("{name} (`{}`)", shown.join(" ")));
-    let log = Project::containing(root)
-        .root
-        .join(STEP_LOGS)
-        .join(format!("{name}.log"));
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).current_dir(root);
-    let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
+    let project_root = Project::containing(root).root;
+    let shown = shown.join(" ");
+    run_command(
+        language,
+        &project_root,
+        name,
+        &shown,
+        &mut command,
+        passes,
+        steps,
+    )
+}
+
+/// Runs a command as a step named `name`, shown as `shown`, with its output in the project's
+/// step logs.
+fn run_command(
+    language: Language,
+    project_root: &Path,
+    name: &str,
+    shown: &str,
+    command: &mut Command,
+    passes: impl Fn(Option<i32>) -> bool,
+    steps: &mut String,
+) -> bool {
+    let _step = Step::start(&format!("{name} (`{shown}`)"));
+    let log = project_root
+        .join(STEP_LOGS)
+        .join(format!("{}.log", log_name(name)));
+    let ended = crate::process::run_logged(command, &log, crate::process::idle_limit());
+    let program = shown.split(' ').next().unwrap_or(shown);
     let (ok, detail) = match ended {
         crate::process::Ended::Exited(status) if passes(status.code()) => (true, String::new()),
         crate::process::Ended::Exited(_) => (false, failure_detail(language, &log, None)),
         crate::process::Ended::Silent(idle) => (false, failure_detail(language, &log, Some(idle))),
-        crate::process::Ended::NotRun(error) => (false, format!("    {}: {error}\n", shown[0])),
+        crate::process::Ended::NotRun(error) => (false, format!("    {program}: {error}\n")),
     };
     append(
         steps,

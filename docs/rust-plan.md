@@ -334,7 +334,7 @@ Each phase leaves every Zig test, fixture and message as it is. **The common che
 - The `dyn` in `zig/ownership.rs` is gone, so it needs no R9 exception.
 - Left for phase 2, as nothing in Zig needs them: `target` in `GENERATED_DIRECTORIES`, a list from `language_of_build`, and a path for `lint` and `mutants`.
 
-**Phase 2 is written** (20 December 2026), uncommitted on `rust-phase-1`. Against its "done when":
+**Phase 2 is done** (20 December 2026), merged to `main` as `a73f11c`. Against its "done when":
 
 - **Fixtures:** all 109 old ones give their findings, through `rust_fixtures_give_their_findings`. Six new ones (`columns`, `r4_long_function`, `s1_near_limit`, `r10_expect_reason`, `r11_long_line`, `exception_above_attribute`) check columns as `line:column ID`, counted in characters.
 - **Corpus:** the 4,495 `.rs` files in the cargo registry and std's source (2.17 M lines) lint with no crash in 5.0 s on one thread. syn can't read 3 of them, which get the note. `Alter`'s 4,494 files give 43,110 rule findings and 1 note.
@@ -350,6 +350,23 @@ What the next phases need to know:
 - **Cargo's `target`** is left out only beside a `Cargo.toml`, both in the walk and in what git lists, so `src/target/mod.rs` is still linted.
 - **Steps not built for Rust say so.** `check`'s test step says to run `cargo test`, `cargo fmt --check` and `cargo clippy --all-targets`. `callgraph`, `mutate` and `fuzz` stop with "isn't built for Rust yet", and `init rust` says there is no template. `rules/rust.md` says the same, and replaces the core text that promises mutants.
 - **Left for later:** a Rust metamorphic test beside `src/languages/zig/metamorphic.rs` (section 5 put it in phase 2; not written), and `#[expect]` reasons in the approved-exceptions list (phase 3).
+
+**Phase 3 is done** (20 December 2026), on `rust-phase-3`, merged to `main`. Against its "done when":
+
+- **CLI tests:** 25 pass. Of the six old Rust ones, five came back adapted (`check_runs_a_rust_project`, `rust_steps_leave_the_project_build_alone`, `check_keeps_going_past_a_failing_package`, `check_fails_on_clippy_rule_findings`, `init_rust_passes_its_own_check`); their mutation and fuzzing parts wait for phase 6. `check_finds_rust_recursion_across_modules` needs the call graph, so it returns with phase 5. The new ones: `check_runs_both_languages`, `rust_check_leaves_no_lock_file`, `own_lints_win_in_a_workspace` and `init_rust_beside_zig_names_both`.
+- **`git status` is clean after `check`**, with and without a `Cargo.lock` (`rust_steps_leave_the_project_build_alone`, `rust_check_leaves_no_lock_file`, `init_rust_passes_its_own_check`).
+- **Zig:** gui's `lint --advice .` is byte-identical, `callgraph` is the same without instance numbers, `mutate`'s verdicts and report are identical, and so is the report of a whole `check --base=HEAD` against phase 2's binary. Linting one file takes 127.43 M instructions against 127.27 M (+0.13%). The pre-commit hook `init zig` writes is byte-identical, from the shared template.
+
+What the next phases need to know:
+
+- **Steps:** `rust-test-dev`, `rust-test-release-safe`, `rust-doctest`, `rust-fmt` and `rust-clippy`, in `src/check/rust.rs`. Another build's steps carry its folder: `rust-test-dev (tools/demo)`. Zig's names are as they were.
+- **Where things run** (`src/languages/rust/cargo.rs`): with a `Cargo.lock`, in the project with `--locked`, the tests in its own target and Clippy in `.guardian/rust/target`. With none, everything runs in a copy in `.guardian/rust/copy/<folder>`, made from what git lists, which keeps the `Cargo.lock` cargo writes there. `cargo fmt`'s diffs then name the copy's paths.
+- **Clippy** (`src/languages/rust/clippy.rs`) runs once for packages with their own `[lints]` and once, with guardian's flags and `clippy.toml`, for the rest, each naming its packages with `-p` unless it covers the whole workspace.
+- **Which build is the main one** now comes from the project's languages (`language_of_build(root, wanted)`), Zig first. Before, a `Cargo.toml` made a Zig-only project's build Rust's.
+- **Another build** that holds changed files gets its tests, and Rust's its lints; the call graph, mutation testing and fuzzing stay for the main build.
+- **`#[expect]` reasons** are exceptions for the approved list (`languages::attribute_exceptions`); none goes stale there, as rustc reports an expectation that is no longer met.
+- **`init rust`** writes the old template, with one pre-commit template for both languages. In a project with guardian's Zig AGENTS.md it keeps that and writes `guardian.toml` with both languages. `guardian agents zig rust`, one AGENTS.md for both, isn't built.
+- **Not verified:** how long Clippy's first build in `.guardian/rust/target` takes on a workspace the size of `Alter`.
 
 Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) should be set from phase 6's timings, not promised now.
 

@@ -103,8 +103,8 @@ impl Project {
     }
 
     /// The source files under each root-relative pathspec, in the project's languages and not in
-    /// Cargo's output, and each file that a pathspec names, in any. In a git repository that is tracked and untracked
-    /// files, minus ignored ones; elsewhere, a walk of the tree.
+    /// Cargo's output, and each file that a pathspec names, in any. In a git repository that is
+    /// tracked and untracked files, minus ignored ones; elsewhere, a walk of the tree.
     pub fn sources(&self, pathspecs: &[String]) -> Result<Vec<String>, String> {
         let wanted = self.languages()?;
         let mut paths = Vec::new();

@@ -716,3 +716,363 @@ fn fuzz_fails_on_a_failing_input_and_keeps_it() {
         "{report}"
     );
 }
+
+/// Whether a tool runs here; a test that needs one that doesn't is skipped, and says so.
+fn has(tool: &str) -> bool {
+    let found = Command::new(tool).arg("--version").output().is_ok();
+    if !found {
+        eprintln!("{tool} isn't installed; skipping");
+    }
+    found
+}
+
+/// A Cargo package that says it is checked in Rust, with the build and guardian's folder
+/// ignored.
+fn cargo_repo(name: &str, library: &str) -> Repo {
+    let repo = Repo::new(name);
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    // The machine's own rustfmt settings would apply otherwise.
+    repo.write("rustfmt.toml", "hard_tabs = false\n");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("src/lib.rs", library);
+    repo
+}
+
+fn check_report(repo: &Repo) -> String {
+    std::fs::read_to_string(repo.file(".guardian/check-report.txt")).expect("check writes a report")
+}
+
+fn git_status(repo: &Repo) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(&repo.path)
+        .args(["status", "--porcelain"])
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// `check` on a Cargo package runs its tests in `dev` and `release-safe`, its doctests,
+/// `cargo fmt --check` and Clippy, holds changed lines to the shared rules, and says which
+/// steps aren't built for Rust yet.
+#[test]
+fn check_runs_a_rust_project() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "rust",
+        "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        \
+         assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [profile.release-safe]\ninherits = \"release\"\noverflow-checks = true\n",
+    );
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        "// TODO: halve too\n/// ```\n/// assert_eq!(demo::double(2), 4);\n/// ```\n\
+         pub fn double(x: u32) -> u32 {\n    x + x\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        \
+         assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    for step in [
+        "rust-test-dev: pass",
+        "rust-test-release-safe: pass",
+        "rust-doctest: pass",
+        "rust-fmt: pass",
+        "rust-clippy: pass (0 rule violation(s); guardian's levels)",
+        "src/lib.rs:1:4: R20 TODO comment",
+        "callgraph: skipped: the call graph isn't built for Rust yet",
+        "mutate: skipped: mutation testing isn't built for Rust yet",
+        "fuzz: skipped: fuzzing isn't built for Rust yet",
+    ] {
+        assert!(report.contains(step), "{step}\n{report}");
+    }
+}
+
+/// With a `Cargo.lock`, the tests run in the project's own target and Clippy in guardian's,
+/// even when the project keeps its build in a folder of its own: afterwards the project's
+/// `cargo test` has nothing to compile.
+#[test]
+fn rust_steps_leave_the_project_build_alone() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "rust-build",
+        "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        \
+         assert_eq!(super::double(2), 4);\n    }\n}\n",
+    );
+    repo.write(".cargo/config.toml", "[build]\ntarget-dir = \"out\"\n");
+    repo.write(".gitignore", "out/\n.guardian/\n");
+    let cargo = |arguments: &[&str]| {
+        Command::new("cargo")
+            .args(arguments)
+            .current_dir(&repo.path)
+            .output()
+            .expect("cargo runs")
+    };
+    assert!(cargo(&["generate-lockfile", "--offline"]).status.success());
+    repo.commit();
+    let warm = cargo(&["test", "--all-targets"]);
+    assert!(warm.status.success(), "{}", stderr(&warm));
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    assert!(repo.file(".guardian/rust/target").is_dir(), "{report}");
+    assert!(!repo.file(".guardian/rust/copy").exists(), "{report}");
+    let after = cargo(&["test", "--all-targets"]);
+    assert!(after.status.success(), "{}", stderr(&after));
+    assert!(
+        !stderr(&after).contains("Compiling demo"),
+        "the project's build was changed:\n{}",
+        stderr(&after)
+    );
+    assert_eq!(git_status(&repo), "");
+}
+
+/// With no `Cargo.lock`, everything runs in a copy, so the project is left without one and
+/// `git status` is clean.
+#[test]
+fn rust_check_leaves_no_lock_file() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo("rust-unlocked", "pub fn one() -> u32 {\n    1\n}\n");
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    assert!(report.contains("rust-test-dev: pass"), "{report}");
+    assert!(!repo.file("Cargo.lock").exists());
+    assert!(!repo.file("target").exists());
+    assert_eq!(git_status(&repo), "");
+}
+
+/// In a workspace where one package's tests already fail, `check` still runs every package's
+/// tests and names the failing test.
+#[test]
+fn check_keeps_going_past_a_failing_package() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("rust-workspace");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    // The machine's own rustfmt settings would apply otherwise.
+    repo.write("rustfmt.toml", "hard_tabs = false\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"good\", \"bad\"]\nresolver = \"3\"\n",
+    );
+    for name in ["good", "bad"] {
+        repo.write(
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+    }
+    repo.write(
+        "good/src/lib.rs",
+        "pub fn big(x: u32) -> bool {\n    x > 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn edges() {\n        \
+         assert!(super::big(11));\n        assert!(!super::big(10));\n    }\n}\n",
+    );
+    repo.write(
+        "bad/src/lib.rs",
+        "pub fn small(x: u32) -> bool {\n    x < 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn wrong() {\n        \
+         assert!(super::small(10));\n    }\n}\n",
+    );
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(report.contains("rust-test-dev: fail"), "{report}");
+    assert!(report.contains("failed tests (1):"), "{report}");
+    assert!(report.contains("test tests::wrong ... FAILED"), "{report}");
+    assert!(report.contains("full output: "), "{report}");
+    assert!(repo.file(".guardian/steps/rust-test-dev.log").is_file());
+}
+
+/// Clippy's findings fail `check` with the rule each lint maps to: `unwrap` is R7.
+#[test]
+fn check_fails_on_clippy_rule_findings() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "clippy",
+        "pub fn parse(text: &str) -> u32 {\n    text.parse().unwrap()\n}\n",
+    );
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("rust-clippy: fail (1 rule violation(s); guardian's levels)"),
+        "{report}"
+    );
+    assert!(
+        report.contains("src/lib.rs:2:5: R7 used `unwrap()`"),
+        "{report}"
+    );
+}
+
+/// A package with its own `[lints]` keeps its levels; the others get guardian's. So the same
+/// `unwrap` fails only where guardian's levels apply.
+#[test]
+fn own_lints_win_in_a_workspace() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("rust-own-lints");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    // The machine's own rustfmt settings would apply otherwise.
+    repo.write("rustfmt.toml", "hard_tabs = false\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"own\", \"plain\"]\nresolver = \"3\"\n",
+    );
+    let unwrap = "pub fn parse(text: &str) -> u32 {\n    text.parse().unwrap()\n}\n";
+    repo.write(
+        "own/Cargo.toml",
+        "[package]\nname = \"own\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [lints.clippy]\nall = \"warn\"\n",
+    );
+    repo.write(
+        "plain/Cargo.toml",
+        "[package]\nname = \"plain\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("own/src/lib.rs", unwrap);
+    repo.write("plain/src/lib.rs", unwrap);
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains(
+            "rust-clippy: fail (1 rule violation(s); the project's own levels where it has \
+             `[lints]`, guardian's elsewhere)"
+        ),
+        "{report}"
+    );
+    assert!(report.contains("plain/src/lib.rs:2:5: R7"), "{report}");
+    assert!(!report.contains("own/src/lib.rs:2:5"), "{report}");
+}
+
+/// A repository with both languages checks the main build, then the other build that holds
+/// changed files, with each step named by its language and the other build's folder.
+#[test]
+fn check_runs_both_languages() {
+    if !has("cargo") || !has("zig") {
+        return;
+    }
+    let repo = Repo::new("both");
+    repo.write("guardian.toml", "languages = [\"zig\", \"rust\"]\n");
+    repo.write(".gitignore", ".zig-cache/\nzig-out/\ntarget/\n.guardian/\n");
+    repo.write("tools/demo/rustfmt.toml", "hard_tabs = false\n");
+    repo.write(
+        "build.zig",
+        "const std = @import(\"std\");\n\
+         pub fn build(b: *std.Build) void {\n\
+         \x20   const tests = b.addTest(.{ .root_module = b.createModule(.{\n\
+         \x20       .root_source_file = b.path(\"src/root.zig\"),\n\
+         \x20       .target = b.standardTargetOptions(.{}),\n\
+         \x20       .optimize = b.standardOptimizeOption(.{}),\n\
+         \x20   }) });\n\
+         \x20   b.step(\"test\", \"Run the tests\").dependOn(&b.addRunArtifact(tests).step);\n\
+         }\n",
+    );
+    repo.write(
+        "src/root.zig",
+        "const std = @import(\"std\");\n\npub fn one() u32 {\n    return 1;\n}\n\n\
+         test \"one\" {\n    try std.testing.expect(one() == 1);\n}\n",
+    );
+    repo.write(
+        "tools/demo/Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write("tools/demo/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
+    repo.commit();
+    repo.write(
+        "tools/demo/src/lib.rs",
+        "pub fn one() -> u32 {\n    2 - 1\n}\n",
+    );
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    for step in [
+        "test-debug: pass",
+        "rust-test-dev (tools/demo): pass",
+        "rust-clippy (tools/demo): pass",
+    ] {
+        assert!(report.contains(step), "{step}\n{report}");
+    }
+    assert!(!repo.file("tools/demo/Cargo.lock").exists());
+}
+
+/// `init rust` writes a project whose own check passes.
+#[test]
+fn init_rust_passes_its_own_check() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("init-rust");
+    let init = repo.guardian(&["init", "rust", ".", "--no-check", "--no-git"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    for file in [
+        "Cargo.toml",
+        "clippy.toml",
+        "rustfmt.toml",
+        "src/main.rs",
+        "src/lib.rs",
+        "tests/no_alloc.rs",
+        "AGENTS.md",
+        "CLAUDE.md",
+        ".gitignore",
+        ".githooks/pre-commit",
+    ] {
+        assert!(repo.file(file).exists(), "{file}");
+    }
+    let hook = std::fs::read_to_string(repo.file(".githooks/pre-commit")).expect("a hook");
+    assert!(hook.contains("cargo fmt --check\n"), "{hook}");
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert_eq!(check.status.code(), Some(0), "{report}");
+    assert!(report.contains("rust-test-release-safe: pass"), "{report}");
+    assert!(report.contains("rust-clippy: pass"), "{report}");
+    assert_eq!(git_status(&repo), "");
+}
+
+/// `init rust` in a project with guardian's rules for Zig keeps its AGENTS.md, and writes a
+/// `guardian.toml` that names both languages, so the Rust is checked too.
+#[test]
+fn init_rust_beside_zig_names_both() {
+    let repo = Repo::opted_in("init-rust-beside-zig");
+    let init = repo.guardian(&["init", "rust", ".", "--no-check", "--no-git"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    assert!(
+        stderr(&init).contains("kept your AGENTS.md"),
+        "{}",
+        stderr(&init)
+    );
+    let config = std::fs::read_to_string(repo.file("guardian.toml")).expect("written");
+    assert!(
+        config.contains("languages = [\"zig\", \"rust\"]"),
+        "{config}"
+    );
+}

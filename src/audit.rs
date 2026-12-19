@@ -112,6 +112,13 @@ pub fn audit_file(
             .iter()
             .any(|(finding, comment)| finding.id == exception.id && *comment == exception.line);
     }
+    // The compiler's own exceptions, such as Rust's `#[expect]`, need approving as much. The
+    // compiler says when one stops being needed, so none goes stale here.
+    let attributes = languages::attribute_exceptions(language, &text);
+    for mut exception in exception_comments(registry, language, path, &text, &attributes) {
+        exception.can_go_stale = false;
+        exceptions.push(exception);
+    }
     if let Some(approved) = approved {
         file.findings.extend(approved.check(&exceptions));
         file.findings

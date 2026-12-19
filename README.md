@@ -4,7 +4,7 @@ Power of Ten rules for Zig and Rust, with one analyser that runs on any source t
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the edit hook, the baseline, `report` and `agents rust` work; `check` doesn't yet run Rust's tests or Clippy, and the call graph, mutation testing, fuzzing and `init rust` aren't built for it yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
+**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. The call graph, mutation testing and fuzzing aren't built for Rust yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
 
 ## Layout
 
@@ -18,7 +18,7 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 | `docs/AGENTS.rust.md`      | The same for Rust                                                           |
 | `docs/power-of-ten-zig.md` | An explainer: how each of the ten rules maps to Zig                         |
 | `src/`                     | guardian itself, in Rust                                                    |
-| `templates/zig/`           | What `guardian init zig` writes                                             |
+| `templates/`               | What `guardian init` writes: `zig/`, `rust/`, and the files both get        |
 | `tests/fixtures/zig/`      | Sources with the findings each must give; keep them byte-exact, unformatted |
 | `tests/fixtures/rust/`     | The same for Rust; `line:column ID` where the column is checked             |
 
@@ -30,7 +30,7 @@ cargo install --path .
 
 | Command                                                                | What it does                                                                                                                                                                                                                                                                                                                                                                                      |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian init zig [dir] [--no-check] [--no-git]`                      | A new Zig project, or guardian added to one: AGENTS.md, build.zig, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                                                                                                                                  |
+| `guardian init <zig\|rust> [dir] [--no-check] [--no-git]`              | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                                                                                                                                |
 | `guardian hooks [--install]`                                           | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                                                                                                                                                |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`                 | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                                                                                                                             |
 | `guardian baseline [path...]`                                          | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                                                                                                                                        |
@@ -138,6 +138,20 @@ guardian init zig my-app
 ```
 
 This runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig`, a starter `src/main.zig`, CLAUDE.md, a `.gitignore` and a git pre-commit hook. The hook runs `zig fmt --check` and `guardian lint --changed` on every commit.
+
+```bash
+guardian init rust my-app
+```
+
+This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy levels in `[lints]`, `clippy.toml`, `rustfmt.toml`, a starter `src/main.rs` and `src/lib.rs`, `tests/no_alloc.rs`, and the same shared files; the hook runs `cargo fmt --check`. Existing files are kept. In a project that already has guardian's AGENTS.md for Zig, it keeps that and writes a `guardian.toml` that names both languages.
+
+### `guardian check` on Rust
+
+The tests run with `--all-targets --no-fail-fast`, in `dev` and in `release-safe` if `Cargo.toml` defines it, then `cargo test --doc`, `cargo fmt --check` and Clippy, all across the workspace. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
+
+Nothing of the project's changes. Clippy builds in `.guardian/rust/target`. With a `Cargo.lock`, every command passes `--locked` and the tests use the project's own target; with none, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
+
+In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
 
 ### Opting a project in
 

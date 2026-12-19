@@ -1,11 +1,17 @@
-//! `guardian init zig [<dir>]`: a new Zig project with guardian's rules, or guardian's rules
+//! `guardian init <zig|rust> [<dir>]`: a new project with guardian's rules, or guardian's rules
 //! added to an existing one. It writes AGENTS.md (which also opts the project in to the
-//! hooks), CLAUDE.md, a .gitignore, the git pre-commit hook, a drop-in build.zig and a
-//! starter src/main.zig.
+//! hooks), CLAUDE.md, a .gitignore and the git pre-commit hook, and:
 //!
-//! An existing file is never overwritten: it is kept, and said so.
+//! - Zig: a drop-in build.zig and a starter src/main.zig.
+//! - Rust: Cargo.toml with the `release-safe` profile and the registry's lints, clippy.toml,
+//!   rustfmt.toml, a starter `src/main.rs` and `src/lib.rs`, and `tests/no_alloc.rs`.
+//!
+//! An existing file is never overwritten: it is kept, and said so. A project that already has
+//! guardian's rules for another language keeps its AGENTS.md, and `guardian.toml` names both.
 
 use crate::agents;
+use crate::languages::rust::clippy;
+use crate::project::Project;
 use crate::registry::{Language, Registry};
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -13,8 +19,16 @@ use std::process::{Command, ExitCode};
 const ZIG_BUILD: &str = include_str!("../templates/zig/build.zig");
 const ZIG_MAIN: &str = include_str!("../templates/zig/src/main.zig");
 const ZIG_GITIGNORE: &str = include_str!("../templates/zig/gitignore");
-const ZIG_PRE_COMMIT: &str = include_str!("../templates/zig/githooks/pre-commit");
-const CLAUDE: &str = include_str!("../templates/zig/CLAUDE.md");
+const RUST_MANIFEST: &str = include_str!("../templates/rust/Cargo.toml");
+const RUST_MAIN: &str = include_str!("../templates/rust/src/main.rs");
+const RUST_LIB: &str = include_str!("../templates/rust/src/lib.rs");
+const RUST_NO_ALLOC: &str = include_str!("../templates/rust/tests/no_alloc.rs");
+const RUST_FMT: &str = include_str!("../templates/rust/rustfmt.toml");
+const RUST_GITIGNORE: &str = include_str!("../templates/rust/gitignore");
+/// One hook for every language, with its formatter on the `FORMAT` line.
+const PRE_COMMIT: &str = include_str!("../templates/githooks/pre-commit");
+const CLAUDE: &str = include_str!("../templates/CLAUDE.md");
+const ZIG_FORMAT: &str = "zig fmt --check src build.zig build.zig.zon";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
@@ -23,11 +37,8 @@ struct Options {
     git: bool,
 }
 
-const NO_RUST_TEMPLATE: &str = "there is no template for Rust yet; run \
-                                `guardian agents rust > AGENTS.md` in your project";
-
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
-    let usage = "usage: guardian init zig [<dir>] [--no-check] [--no-git]";
+    let usage = "usage: guardian init <zig|rust> [<dir>] [--no-check] [--no-git]";
     let Some((language_name, rest)) = arguments.split_first() else {
         return Err(usage.to_owned());
     };
@@ -40,7 +51,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let name = match language {
         Language::Zig => scaffold_zig(registry, directory)?,
-        Language::Rust => return Err(NO_RUST_TEMPLATE.to_owned()),
+        Language::Rust => scaffold_rust(registry, directory)?,
     };
     if options.git {
         set_up_git(language, directory)?;
@@ -57,7 +68,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     if options.check {
         let argv: Vec<&str> = match language {
             Language::Zig => vec!["zig", "build", "test"],
-            Language::Rust => vec!["cargo", "test"],
+            Language::Rust => vec!["cargo", "test", "--quiet"],
         };
         let shown = argv.join(" ");
         eprintln!("guardian: {shown}");
@@ -130,25 +141,131 @@ fn scaffold_zig(registry: &Registry, directory: &Path) -> Result<String, String>
         Language::Zig,
         directory,
         ZIG_GITIGNORE,
-        ZIG_PRE_COMMIT,
+        ZIG_FORMAT,
     )?;
     Ok(name)
 }
 
-/// The files every project gets: the rules, CLAUDE.md, .gitignore and the pre-commit hook.
+/// Writes the Rust template into `directory`, keeping every file already there. Returns the
+/// package's name: the existing Cargo.toml's, else one made from the directory's name.
+fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String> {
+    let lints = registry
+        .language(Language::Rust)
+        .lints
+        .as_ref()
+        .ok_or("the registry has no lint settings for Rust")?;
+    let manifest_path = directory.join("Cargo.toml");
+    let (name, is_workspace) = if manifest_path.exists() {
+        let manifest = std::fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("Cargo.toml: {error}"))?;
+        eprintln!("guardian: kept your Cargo.toml");
+        if !manifest.contains("[profile.release-safe]") {
+            eprintln!(
+                "guardian: it has no `release-safe` profile, so `guardian check` tests in dev only"
+            );
+        }
+        let table: toml::Table = manifest
+            .parse()
+            .map_err(|error| format!("Cargo.toml: {error}"))?;
+        let name = package_name(&table)
+            .or_else(|| {
+                table
+                    .contains_key("workspace")
+                    .then(|| "workspace".to_owned())
+            })
+            .ok_or("couldn't read [package] name from Cargo.toml")?;
+        (name, table.contains_key("workspace"))
+    } else {
+        let name = crate_name(directory)?;
+        let manifest = RUST_MANIFEST
+            .replace("PROJECT_NAME", &name)
+            .replace("LINTS\n", &clippy::cargo_lints(lints));
+        write(directory, "Cargo.toml", &manifest, false)?;
+        write(directory, "tests/no_alloc.rs", RUST_NO_ALLOC, false)?;
+        (name, false)
+    };
+    // A project that already has a crate root, or is a workspace, keeps its code as it is.
+    let has_root = ["src/main.rs", "src/lib.rs"]
+        .iter()
+        .any(|path| directory.join(path).exists());
+    if !has_root && !is_workspace {
+        write(directory, "src/main.rs", RUST_MAIN, false)?;
+        write(directory, "src/lib.rs", RUST_LIB, false)?;
+    }
+    write(
+        directory,
+        "clippy.toml",
+        &clippy::config_text(lints)?,
+        false,
+    )?;
+    write(directory, "rustfmt.toml", RUST_FMT, false)?;
+    let format = if is_workspace {
+        "cargo fmt --all --check"
+    } else {
+        "cargo fmt --check"
+    };
+    write_shared(registry, Language::Rust, directory, RUST_GITIGNORE, format)?;
+    Ok(name)
+}
+
+/// Makes sure the project is checked in `language`. Its AGENTS.md may name only another
+/// language guardian has rules for; then `guardian.toml` names both.
+fn opt_in(language: Language, directory: &Path) -> Result<(), String> {
+    let wanted = Project::containing(directory).languages()?;
+    if wanted.contains(&language) {
+        return Ok(());
+    }
+    let name = language.name();
+    if directory.join(crate::config::FILE).exists() {
+        eprintln!(
+            "guardian: add \"{name}\" to `languages` in your {}, so guardian checks it",
+            crate::config::FILE
+        );
+        return Ok(());
+    }
+    let mut names: Vec<String> = wanted
+        .iter()
+        .map(|found| format!("\"{}\"", found.name()))
+        .collect();
+    names.push(format!("\"{name}\""));
+    let text = format!(
+        "# The languages guardian checks here. AGENTS.md has the rules for the first only.\n\
+         languages = [{}]\n",
+        names.join(", ")
+    );
+    write(directory, crate::config::FILE, &text, false)?;
+    eprintln!(
+        "guardian: wrote {} so guardian checks {} too",
+        crate::config::FILE,
+        language.name()
+    );
+    Ok(())
+}
+
+/// The files every project gets: the rules, CLAUDE.md, .gitignore and the pre-commit hook,
+/// which runs `format`. A hook that is there already is kept; if it lacks `format`, guardian
+/// says to add it.
 fn write_shared(
     registry: &Registry,
     language: Language,
     directory: &Path,
     gitignore: &str,
-    pre_commit: &str,
+    format: &str,
 ) -> Result<(), String> {
     let rules = agents::render(registry, language).map_err(|error| error.to_string())?;
     write(directory, "AGENTS.md", &rules, false)?;
+    opt_in(language, directory)?;
     write(directory, "CLAUDE.md", CLAUDE, false)?;
     add_ignores(directory, gitignore)?;
-    write(directory, ".githooks/pre-commit", pre_commit, false)?;
-    make_executable(&directory.join(".githooks/pre-commit"))
+    let hook = directory.join(".githooks/pre-commit");
+    if let Ok(existing) = std::fs::read_to_string(&hook)
+        && !existing.contains(format)
+    {
+        eprintln!("guardian: add `{format}` to your .githooks/pre-commit");
+    }
+    let pre_commit = PRE_COMMIT.replace("FORMAT\n", &format!("{format}\n"));
+    write(directory, ".githooks/pre-commit", &pre_commit, false)?;
+    make_executable(&hook)
 }
 
 /// Writes `.gitignore`, or adds to an existing one the template's lines it lacks, so build
@@ -193,6 +310,38 @@ fn project_name(manifest: &str) -> Option<String> {
         .and_then(|rest| rest.strip_suffix('"'))
         .or_else(|| value.strip_prefix('.'))?;
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// `[package] name` from a Cargo.toml.
+fn package_name(manifest: &toml::Table) -> Option<String> {
+    let name = manifest.get("package")?.get("name")?.as_str()?;
+    Some(name.to_owned())
+}
+
+/// A package name from the directory's name, as `cargo init` makes one: ASCII letters,
+/// digits, `-` and `_`, with anything else turned into `-`, and not starting with a digit.
+fn crate_name(directory: &Path) -> Result<String, String> {
+    let absolute = directory
+        .canonicalize()
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    let base = absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("the directory has no name to call the package")?;
+    let mut name: String = base
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '-' {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if name.is_empty() || name.starts_with(|character: char| character.is_ascii_digit()) {
+        name.insert_str(0, "app-");
+    }
+    Ok(name)
 }
 
 /// Writes a file unless it exists, or always with `replace` (zig init's own build.zig).
@@ -278,6 +427,64 @@ mod tests {
             text
         );
         std::fs::remove_dir_all(&directory).expect("temp directory");
+    }
+
+    #[test]
+    fn crate_names_come_from_the_directory() {
+        let root = std::env::temp_dir().join(format!("guardian-init-{}", std::process::id()));
+        for (base, expected) in [
+            ("My App", "my-app"),
+            ("2048", "app-2048"),
+            ("kv_store", "kv_store"),
+        ] {
+            let directory = root.join(base);
+            std::fs::create_dir_all(&directory).expect("temp directory");
+            assert_eq!(crate_name(&directory).as_deref(), Ok(expected));
+        }
+        std::fs::remove_dir_all(&root).expect("temp directory");
+    }
+
+    #[test]
+    fn rust_manifest_lints_come_from_the_registry() {
+        let registry = crate::registry::load().expect("registry");
+        let lints = registry
+            .language(Language::Rust)
+            .lints
+            .as_ref()
+            .expect("Rust lints");
+        let manifest = RUST_MANIFEST
+            .replace("PROJECT_NAME", "demo")
+            .replace("LINTS\n", &clippy::cargo_lints(lints));
+        let table: toml::Table = manifest.parse().expect("the manifest parses");
+        let clippy = &table["lints"]["clippy"];
+        assert_eq!(clippy["pedantic"]["priority"].as_integer(), Some(-1));
+        assert_eq!(clippy["unwrap_used"].as_str(), Some("warn"));
+        assert_eq!(clippy["too_many_lines"].as_str(), Some("allow"));
+        assert_eq!(table["lints"]["rust"]["unsafe_code"].as_str(), Some("deny"));
+        assert!(
+            clippy.get("print_stdout").is_none(),
+            "advice lints stay out"
+        );
+    }
+
+    /// The Rust template's tabs are as wide as R11 counts them.
+    #[test]
+    fn rustfmt_tabs_match_the_registry() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let settings: toml::Table = RUST_FMT.parse().expect("rustfmt.toml parses");
+        assert_eq!(settings["hard_tabs"].as_bool(), Some(true));
+        let width = settings["tab_spaces"].as_integer();
+        assert_eq!(width, Some(i64::from(registry.limits.tab_columns)));
+    }
+
+    /// Zig's hook is what it was before the template was shared.
+    #[test]
+    fn the_zig_hook_formats_with_zig() {
+        let hook = PRE_COMMIT.replace("FORMAT\n", &format!("{ZIG_FORMAT}\n"));
+        assert!(hook.ends_with(
+            "zig fmt --check src build.zig build.zig.zon\nguardian lint --changed=HEAD\n"
+        ));
+        assert!(!PRE_COMMIT.replace("FORMAT\n", "").contains("FORMAT"));
     }
 
     #[test]

@@ -8,5 +8,5 @@ if ! command -v guardian >/dev/null 2>&1; then
     echo "pre-commit: guardian isn't on PATH; install it with cargo install --path <guardian>" >&2
     exit 1
 fi
-zig fmt --check src build.zig build.zig.zon
+FORMAT
 guardian lint --changed=HEAD

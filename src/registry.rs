@@ -130,6 +130,25 @@ pub struct LanguageInfo {
     /// The effort a fix takes in this language, where it differs from the entry's.
     #[serde(default)]
     pub effort: std::collections::BTreeMap<String, Effort>,
+    /// The compiler linter `guardian check` runs, for a language that has one.
+    #[serde(default)]
+    pub lints: Option<LintSettings>,
+}
+
+/// A compiler linter's settings, such as Clippy's: the lint levels guardian passes, its
+/// configuration file, and the rule each lint checks.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LintSettings {
+    pub warn: Vec<String>,
+    pub deny: Vec<String>,
+    pub allow: Vec<String>,
+    /// Lints whose findings are suggestions: they never fail the check.
+    pub advice: Vec<String>,
+    /// The rule or suggestion each lint checks. A lint missing here counts as R10.
+    pub ids: std::collections::BTreeMap<String, String>,
+    /// The linter's configuration file, unless the project has its own.
+    pub config: toml::Table,
 }
 
 #[derive(Debug, Deserialize)]
@@ -207,6 +226,8 @@ pub enum RegistryError {
     ProtectsUnknownRule { id: String, protected: String },
     LimitOrder(&'static str),
     UnknownEffortId { language: String, id: String },
+    UnknownLintId { lint: String, id: String },
+    AdviceNotSuggestion(String),
 }
 
 impl fmt::Display for RegistryError {
@@ -235,6 +256,18 @@ impl fmt::Display for RegistryError {
                 )
             }
             RegistryError::LimitOrder(what) => write!(formatter, "registry limits: {what}"),
+            RegistryError::UnknownLintId { lint, id } => {
+                write!(
+                    formatter,
+                    "registry: lint {lint} maps to {id}, which isn't an entry"
+                )
+            }
+            RegistryError::AdviceNotSuggestion(lint) => {
+                write!(
+                    formatter,
+                    "registry: advice lint {lint} doesn't map to a suggestion"
+                )
+            }
             RegistryError::UnknownEffortId { language, id } => {
                 write!(
                     formatter,
@@ -253,6 +286,9 @@ pub fn load() -> Result<Registry, RegistryError> {
     validate_limits(&registry.limits)?;
     for language in Language::ALL {
         let info = registry.language(language);
+        if let Some(lints) = &info.lints {
+            validate_lints(&registry.entries, lints)?;
+        }
         for id in info.effort.keys() {
             if registry.find(id).is_none() {
                 return Err(RegistryError::UnknownEffortId {
@@ -329,6 +365,25 @@ fn validate(entries: &[Entry]) -> Result<(), RegistryError> {
                     protected,
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Each lint's ID is a registry entry, and each advice lint is a suggestion.
+fn validate_lints(entries: &[Entry], lints: &LintSettings) -> Result<(), RegistryError> {
+    for (lint, id) in &lints.ids {
+        if !entries.iter().any(|entry| entry.id == *id) {
+            return Err(RegistryError::UnknownLintId {
+                lint: lint.clone(),
+                id: id.clone(),
+            });
+        }
+    }
+    for lint in &lints.advice {
+        let id = lints.ids.get(lint).map(String::as_str);
+        if id.and_then(id_kind) != Some(Kind::Suggestion) {
+            return Err(RegistryError::AdviceNotSuggestion(lint.clone()));
         }
     }
     Ok(())

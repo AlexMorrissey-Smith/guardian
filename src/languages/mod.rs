@@ -88,17 +88,19 @@ pub fn is_build_root(dir: &std::path::Path, language: Language) -> bool {
     }
 }
 
-/// The language a build root builds: Zig when it has a `build.zig`, or a test root, since
-/// `zig test src/root.zig` needs no build file; else Rust when it has a `Cargo.toml`.
-pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
+/// The language a build root builds, of those in `wanted`: Zig when it has a `build.zig`, or a
+/// test root, since `zig test src/root.zig` needs no build file; else Rust when it has a
+/// `Cargo.toml`.
+pub fn language_of_build(root: &std::path::Path, wanted: &[Language]) -> Option<Language> {
     Language::ALL.into_iter().find(|&language| {
-        is_build_root(root, language)
+        let is_root = is_build_root(root, language)
             || match language {
                 Language::Zig => zig::TEST_ROOTS
                     .iter()
                     .any(|entry| root.join(entry).is_file()),
                 Language::Rust => false,
-            }
+            };
+        wanted.contains(&language) && is_root
     })
 }
 
@@ -118,7 +120,7 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
         Step::Mutation => "mutation testing",
         Step::Fuzzing => "fuzzing",
     };
-    match language_of_build(build_root) {
+    match language_of_build(build_root, &Language::ALL) {
         Some(Language::Zig) => Ok(Language::Zig),
         Some(Language::Rust) => Err(format!("{name} isn't built for Rust yet")),
         None => Err(format!(
@@ -400,6 +402,22 @@ pub struct Comment<'a> {
     pub line: usize,
     pub column: usize,
     pub text: &'a str,
+}
+
+/// The reasons of the compiler's own exceptions, as comments the exception reader can take:
+/// for Rust, each `#[expect(..., reason = "...")]`, at the line the attribute starts on.
+pub fn attribute_exceptions(language: Language, text: &str) -> Vec<Comment<'_>> {
+    match language {
+        Language::Zig => Vec::new(),
+        Language::Rust => rust::expect_reasons(text)
+            .into_iter()
+            .map(|(line, reason)| Comment {
+                line,
+                column: 1,
+                text: reason,
+            })
+            .collect(),
+    }
 }
 
 /// The build's files in `language`, relative to its root: the files guardian lints, so

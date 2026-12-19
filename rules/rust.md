@@ -11,7 +11,7 @@
 <!-- replace -->
 
 - Run `{{check}}`. It MUST pass. If you can't run it, say so; never claim it passed.
-- `{{check}}` doesn't run Rust's tests or Clippy yet: run `{{unit}}`, `cargo clippy --all-targets` and `cargo fmt --check` yourself, and they MUST pass too.
+- `{{check}}` runs the tests, the doctests, `cargo fmt --check` and Clippy. It doesn't test mutants for Rust yet: make each test able to fail on a wrong answer.
 - Act on the suggestions `{{advice}}` shows in code you changed, where the fix is cheap.
 - Go through the [checklist](#10-before-you-finish) and write the [summary](#summary-format).
 
@@ -151,7 +151,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ### R10
 
-- **`{{check}}` doesn't run Rust's tests or Clippy yet.** Run them yourself before you finish: `cargo test`, then the profile that ships if the project has one (such as `cargo test --profile release-safe`: optimized, with overflow checks and debug assertions on), `cargo clippy --all-targets` and `cargo fmt --check`.
+- `{{check}}` runs the tests in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then the doctests, `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is.
 - Dead code is a warning, so it fails: every public item is used by a test.
 - **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input. Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory (it needs a nightly toolchain).
 - **No allocation:** each hot path runs in the counting-allocator test after setup, if the project has one (R3).
@@ -215,14 +215,14 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | Command                    | What it does                                                                                       |
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`  | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`           | Changed lines, and whether the project is as clean as its baseline. Not Rust's tests or Clippy yet |
+| `guardian check`           | Tests in `dev` and `release-safe`, doctests, `cargo fmt --check`, Clippy, changed lines            |
 | `guardian report`          | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
 | `guardian baseline`        | Records today's counts in `guardian-baseline.txt`                                                  |
 | `cargo test`               | The project's tests: the fast loop while you work                                                  |
 | `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
 | `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
 
-guardian doesn't build a call graph, test mutants or fuzz for Rust yet: those commands say so and stop. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
+guardian doesn't build a call graph, test mutants or fuzz for Rust yet: those commands say so and stop. It builds Clippy in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
 
 ## Rust notes
 
@@ -242,7 +242,7 @@ For the code you changed:
 - [ ] Outside input is checked with errors; every error is handled; every proof says what was checked.
 - [ ] Every resource has one owner; a failure partway leaves nothing behind.
 - [ ] Tests cover valid input, invalid input, each limit and each failure path.
-- [ ] `{{check}}`, `{{unit}}` and `cargo clippy --all-targets` pass, run by you after your last change.
+- [ ] `{{check}}` passes, run by you after your last change.
 - [ ] No new baseline counts, dependencies, TODOs or stubs; no skipped hooks.
 
 ### Summary format
@@ -252,7 +252,7 @@ For the code you changed:
 ```markdown
 **Changed:** <what and why, one line per file or area>
 **Verified:** <commands you ran and their result>
-**Check report:** <the result of `{{check}}`, `{{unit}}` and `cargo clippy --all-targets`>
+**Check report:** <the result of `{{check}}`, and each step that failed and what you did>
 **Exceptions added:** <ID, file:line, reason>, or "none"
 **Suggestions left:** <ID, file:line, why>, or "none"
 **Existing rule breaks left alone:** <ID, file:line>, or "none"
