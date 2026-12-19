@@ -377,8 +377,12 @@ fn mutate_reports_untested_boundaries() {
     let output = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let report = stdout(&output);
+    let progress = stderr(&output);
+    assert!(progress.contains("2 mutant(s) in one build"), "{progress}");
+    // Only the survivor is built again by itself, to be sure of it.
+    assert!(progress.contains("1 mutant(s) one by one"), "{progress}");
     assert!(
-        report.contains("mutate src/root.zig: 0 of 1 caught"),
+        report.contains("mutate src/root.zig: 1 of 2 caught"),
         "{report}"
     );
     assert!(
@@ -388,6 +392,21 @@ fn mutate_reports_untested_boundaries() {
     assert!(
         !repo.file(".guardian/mutate").exists(),
         "the copies are cleaned up"
+    );
+    // Accepted with a reason, it isn't reported; an entry for a caught mutant is.
+    repo.write(
+        "accepted-mutants.txt",
+        "# Ten is clamped to itself either way.\n\
+         src/root.zig clamp: if (x > 10) return 10; => if (x >= 10) return 10;\n\
+         src/root.zig clamp: if (x > 10) return 10; => (gone)\n",
+    );
+    let accepted = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
+    let summary = stdout(&accepted);
+    assert!(summary.contains("1 of 2 caught; 1 accepted"), "{summary}");
+    assert!(!summary.contains("S15"), "{summary}");
+    assert!(
+        summary.contains("now caught, so take it out of accepted-mutants.txt: src/root.zig clamp: if (x > 10) return 10; => (gone)"),
+        "{summary}"
     );
 }
 

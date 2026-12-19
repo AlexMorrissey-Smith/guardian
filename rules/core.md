@@ -30,7 +30,7 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 ### Before you say you're done
 
 - Run `{{check}}`. It MUST pass. If you can't run it, say so; never claim it passed.
-- Cover each surviving mutant in its report with a test or an assertion, or name it as equivalent (S15).
+- Cover each surviving mutant in its report with a test or an assertion. If no test can notice it, list it in `accepted-mutants.txt` with the reason (S15).
 - Act on the suggestions `{{advice}}` shows in code you changed, where the fix is cheap.
 - Go through the [checklist](#10-before-you-finish) and write the [summary](#summary-format).
 

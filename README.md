@@ -34,10 +34,23 @@ cargo install --path .
 | `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/` |
 | `guardian report [--refresh] [--json]`                      | Everything guardian found, ranked as a plan of work: findings grouped by cause and ordered by what they break and what fixing them takes, plus hotspots, surviving mutants by function, weak and stale exceptions, baseline progress, and what changed since the last report. Writes `.guardian/report.md` and a snapshot in `.guardian/history/`. It never fails; `--refresh` runs `check` first |
 | `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                                                       |
-| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing in parallel copies of the project; `--changed` keeps only functions changed since `ref`                                                                                                                                                          |
+| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported |
 | `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                           |
 | `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                       |
 | `guardian agents zig`                                       | Prints the Zig AGENTS.md                                                                                                                                                                                                                                          |
+
+### Mutation testing
+
+- **One build.** Each function with mutants becomes one copy of itself per mutant, and `GUARDIAN_MUTANT` picks the copy at run time, so the project compiles once. A mutant that can't go in that build (outside a function, in one that returns a type), or that the build's tests don't notice, runs again by itself, so every survivor is seen in the plain code.
+- **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, and statements taken out: assignments, calls and early `if (...) return`.
+- **The test command.** `zig test src/root.zig` when its imports reach the files being mutated, else `zig build test`. A project whose test step also lints or checks formatting names one that only runs the tests in `guardian.toml`:
+
+  ```toml
+  [mutate]
+  test = ["zig", "build", "unit"]
+  ```
+
+- **Accepted mutants.** A change no test can see goes in `accepted-mutants.txt` at the project root, under a `#` line giving the reason. The entry is the line the report prints: file, function, and the line before and after, so it survives edits elsewhere. An entry whose mutant is now caught is reported, to be taken out.
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
 

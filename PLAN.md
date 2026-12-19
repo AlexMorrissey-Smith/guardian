@@ -31,12 +31,13 @@ The details are in the git history.
 
 - **Per-file checks** on tree-sitter-zig, matching the legacy zig-guardrails on all 28 fixtures and all 32,824 findings in Zig 0.17's std.
 - **The LLVM IR call graph:** R1 across files, R3 and S14 stack arrays, and the deepest chain.
-- **Mutation testing** in parallel copies with warm caches, and **fuzzing** through `zig build test --fuzz`.
+- **Mutation testing** from one build for most mutants, with the rest in parallel copies with warm caches, and a list of accepted mutants. Also **fuzzing** through `zig build test --fuzz`.
 - **`guardian init zig`** and the Claude Code hooks.
 - **`guardian report`:** findings grouped by cause and ranked by tier and effort, hotspots, survivors by function, the exception audit, baseline progress, snapshots in `.guardian/history/` and `--json`.
 
 ## Next
 
+- **More R2, R9 and R10 checks,** from gui's linter: files no test reaches, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety`, `@constCast`, `@fieldParentPtr`, and a `while` that nothing bounds.
 - **Report suggestions:** fuzz tests for parsers, heap tests, repeated patterns.
 - **A format step in `check`:** `zig fmt --check`, so R11 layout findings come back as one `auto` item, as the report already supports.
 

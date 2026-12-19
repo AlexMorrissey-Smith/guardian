@@ -1,6 +1,7 @@
 //! Zig: comments from a small lexer, and everything else from tree-sitter-zig's syntax tree.
 
 mod checks;
+pub mod combine;
 mod errors;
 mod lexer;
 mod mutants;
@@ -75,11 +76,14 @@ pub fn check(registry: &Registry, text: &str, comments: &[Comment<'_>]) -> Vec<F
 
 /// `zig test` on the root file first: it skips the build runner, so it is faster. Then the
 /// project's own `zig build test`, which can see modules only `build.zig` provides.
-pub fn test_commands(root: &Path) -> Vec<Vec<String>> {
+pub fn test_commands(root: &Path, files: &[String]) -> Vec<Vec<String>> {
     let mut commands = Vec::new();
+    // `zig test` on the root runs only the tests of files it imports: one it doesn't reach
+    // would never see its mutants.
     if let Some(entry) = TEST_ROOTS
         .into_iter()
         .find(|entry| root.join(entry).is_file())
+        && reaches(root, entry, files)
     {
         commands.push(vec!["zig".to_owned(), "test".to_owned(), entry.to_owned()]);
     }
@@ -91,6 +95,73 @@ pub fn test_commands(root: &Path) -> Vec<Vec<String>> {
         ]);
     }
     commands
+}
+
+/// The dependencies `build.zig.zon` names by a path outside the build root, such as
+/// `.path = "../mac-zig"`, as written.
+pub fn outside_dependencies(root: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(root.join("build.zig.zon")) else {
+        return Vec::new();
+    };
+    text.split(".path")
+        .skip(1)
+        .filter_map(|rest| {
+            let rest = rest
+                .trim_start()
+                .strip_prefix('=')?
+                .trim_start()
+                .strip_prefix('"')?;
+            let (path, _) = rest.split_once('"')?;
+            path.starts_with("..").then(|| path.to_owned())
+        })
+        .collect()
+}
+
+/// More files than this reached from a test root, and the search stops.
+const IMPORTS_MAX: usize = 10_000;
+
+/// Whether every file (relative to `root`, with `/`) is reached from `entry` by imports of
+/// relative `.zig` paths. Imports of modules by name, which only `build.zig` provides, aren't
+/// followed: `zig test` on the root can't build those.
+fn reaches(root: &Path, entry: &str, files: &[String]) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut waiting = vec![entry.to_owned()];
+    for _ in 0..IMPORTS_MAX {
+        let Some(path) = waiting.pop() else {
+            break;
+        };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(&path)) else {
+            continue;
+        };
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        for import in text.split("@import(\"").skip(1) {
+            let Some((name, _)) = import.split_once('"') else {
+                continue;
+            };
+            if Path::new(name).extension().is_some_and(|end| end == "zig") {
+                waiting.push(normalize(folder, name));
+            }
+        }
+    }
+    files.iter().all(|file| seen.contains(file))
+}
+
+/// `folder/name` with `.` and `..` resolved.
+fn normalize(folder: &str, name: &str) -> String {
+    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    for part in name.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
 }
 
 /// True when the output has a compiler diagnostic, `<file>.zig:<line>:<column>: error:`.

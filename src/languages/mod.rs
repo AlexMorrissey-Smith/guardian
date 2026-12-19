@@ -3,6 +3,8 @@
 
 mod zig;
 
+pub use zig::combine;
+
 use crate::finding::{Exceptions, Finding};
 use crate::registry::{Language, Registry};
 
@@ -112,6 +114,14 @@ pub fn cache_directories(
     }
 }
 
+/// The dependencies a build names by a relative path that leaves the build root. A project
+/// copy sits deeper, so each needs a link where that path leads from the copy.
+pub fn outside_dependencies(language: Language, build_root: &std::path::Path) -> Vec<String> {
+    match language {
+        Language::Zig => zig::outside_dependencies(build_root),
+    }
+}
+
 /// What makes a build in a project copy use the copy's own cache, from
 /// [`cache_directories`], even when the project moved its cache elsewhere: then every copy
 /// would build into the project's, and its mutants would change the project's build.
@@ -133,9 +143,13 @@ pub fn is_failure_line(line: &str) -> bool {
 
 /// The commands that run a project's tests, fastest first. Mutation testing uses the first
 /// that passes on the unchanged project.
-pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Vec<String>> {
+pub fn test_commands(
+    language: Language,
+    build_root: &std::path::Path,
+    files: &[String],
+) -> Vec<Vec<String>> {
     match language {
-        Language::Zig => zig::test_commands(build_root),
+        Language::Zig => zig::test_commands(build_root, files),
     }
 }
 
@@ -504,11 +518,14 @@ mod tests {
                     "GUARDIAN_SEED={seed}: {finding:?}"
                 );
             }
+            // What a mutant says it changes is in what it changes: the same, or for a removed
+            // statement, its line.
             for mutant in mutants(Language::Zig, &text) {
-                assert_eq!(
-                    text.get(mutant.start..mutant.end),
-                    Some(mutant.original.as_str()),
-                    "GUARDIAN_SEED={seed}"
+                let changed = text.get(mutant.start..mutant.end);
+                assert!(
+                    changed.is_some_and(|changed| changed == mutant.original
+                        || (mutant.replacement.is_empty() && changed.contains(&mutant.original))),
+                    "GUARDIAN_SEED={seed}: {mutant:?}"
                 );
             }
         }

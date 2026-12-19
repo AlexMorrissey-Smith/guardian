@@ -233,7 +233,11 @@ fn mutate_changed(
         steps.push_str("mutate: nothing changed to mutate\n");
         return Ok(true);
     }
-    if crate::languages::test_commands(language, build_root).is_empty() {
+    let files: Vec<String> = targets.iter().map(|target| target.path.clone()).collect();
+    let configured = crate::mutate::configured_command(build_root)?;
+    if configured.is_none()
+        && crate::languages::test_commands(language, build_root, &files).is_empty()
+    {
         let reason = match language {
             Language::Zig => {
                 "no src/root.zig, src/main.zig or build.zig, so there are no tests to run"
@@ -252,8 +256,16 @@ fn mutate_changed(
             return Ok(false);
         }
     };
-    let (summary, files) = crate::mutate::summarize(project, build_root, &tallies);
-    let rendered = report::render(registry, &files, Show::Suggestions, None);
+    let (summary, reported) =
+        match crate::mutate::summarize(project, build_root, &targets, &tallies) {
+            Ok(summarized) => summarized,
+            Err(reason) => {
+                append(steps, format_args!("mutate: fail: {reason}\n"));
+                eprintln!("guardian: mutate: {reason}");
+                return Ok(false);
+            }
+        };
+    let rendered = report::render(registry, &reported, Show::Suggestions, None);
     // Survivors are suggestions: they inform, and the step passes.
     append(
         steps,
