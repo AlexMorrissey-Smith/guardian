@@ -5,7 +5,9 @@ pub mod combine;
 mod errors;
 mod lexer;
 mod mutants;
+pub mod probe;
 mod syntax;
+pub mod units;
 
 use super::Comment;
 use crate::finding::Finding;
@@ -14,6 +16,7 @@ use crate::registry::{Language, Registry};
 pub use lexer::comments;
 pub use mutants::mutants;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -34,11 +37,11 @@ pub fn emit_ir(root: &Path, directory: &Path) -> Result<Vec<std::path::PathBuf>,
         .find(|entry| root.join(entry).is_file())
         .ok_or_else(|| "no src/root.zig or src/main.zig to build the call graph from".to_owned())?;
     let emit = format!("-femit-llvm-ir={}", output.display());
-    let result = Command::new("zig")
+    let mut command = Command::new("zig");
+    command
         .args(["test", entry, &emit, "-fno-emit-bin"])
-        .current_dir(root)
-        .output()
-        .map_err(|error| format!("zig: {error}"))?;
+        .current_dir(root);
+    let result = crate::process::output(&mut command).map_err(|error| format!("zig: {error}"))?;
     if result.status.success() {
         return Ok(vec![output]);
     }
@@ -172,6 +175,122 @@ fn quoted_paths(text: &str) -> impl Iterator<Item = (&str, &str)> {
         })
 }
 
+/// The files that only tests use: those with tests and nothing `pub`, and those that every
+/// `@import` of comes from test code (a test, or a declaration named `test*` such as
+/// `pub const testing = @import("samples.zig")`) or from another such file. A file named in a
+/// `build.zig`, a module's root in `roots`, or a file that nothing imports, counts as used.
+/// `files` holds every `.zig` file of the build, by its path from the build root, with its text.
+pub fn test_support(files: &[(String, String)], roots: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut support = BTreeSet::new();
+    // For each file, who imports it, and whether from test code. None stands for the build.
+    let mut importers: BTreeMap<String, Vec<(Option<&str>, bool)>> = BTreeMap::new();
+    for root in roots {
+        importers
+            .entry(root.clone())
+            .or_default()
+            .push((None, false));
+    }
+    for (path, text) in files {
+        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+        if path.rsplit('/').next() == Some("build.zig") {
+            for name in source_paths(text).unwrap_or_default() {
+                let named = importers.entry(normalize(folder, &name)).or_default();
+                named.push((None, false));
+            }
+            continue;
+        }
+        let Some(tree) = syntax::parse(text) else {
+            continue;
+        };
+        let syntax = syntax::Syntax::new(&tree, text);
+        if syntax.test_only_file {
+            support.insert(path.clone());
+        }
+        for (at, _) in text.match_indices("@import(\"") {
+            let rest = &text[at + "@import(\"".len()..];
+            let Some(name) = rest.split_once('"').map(|(name, _)| name) else {
+                continue;
+            };
+            let token = syntax.tokens.partition_point(|token| token.start < at);
+            let is_code = syntax
+                .tokens
+                .get(token)
+                .is_some_and(|token| token.start == at);
+            if !is_code || Path::new(name).extension().is_none_or(|end| end != "zig") {
+                continue; // In a comment or a string, or a module.
+            }
+            let imported = importers.entry(normalize(folder, name)).or_default();
+            imported.push((Some(path.as_str()), syntax.in_test(token)));
+        }
+    }
+    for _ in 0..files.len() {
+        let before = support.len();
+        for (path, _) in files {
+            let Some(found) = importers.get(path) else {
+                continue; // Nothing imports it.
+            };
+            let only_tests = found.iter().all(|&(importer, in_test)| {
+                in_test || importer.is_some_and(|importer| support.contains(importer))
+            });
+            if only_tests {
+                support.insert(path.clone());
+            }
+        }
+        if support.len() == before {
+            break;
+        }
+    }
+    support
+}
+
+/// What a statement such as `try list.ensureTotalCapacity(gpa, n);` calls: the path before its
+/// arguments, here `list.ensureTotalCapacity`.
+pub fn callee(statement: &str) -> Option<String> {
+    let call = statement.trim();
+    let call = call.strip_prefix("try ").unwrap_or(call).trim_start();
+    let (path, _) = call.split_once('(')?;
+    let path = path.trim_end();
+    let is_keyword = matches!(path, "if" | "while" | "for" | "switch" | "return");
+    let is_path = !path.is_empty()
+        && !is_keyword
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'.');
+    is_path.then(|| path.to_owned())
+}
+
+/// Whether each text passes Zig's first pass, `zig ast-check`, which rejects unused names and
+/// the like without compiling. None where Zig couldn't be run. The checks run side by side.
+pub fn first_pass(texts: &[String]) -> Vec<Option<bool>> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(vec![None; texts.len()]);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.min(texts.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(text) = texts.get(index) else {
+                        break;
+                    };
+                    let mut zig = Command::new("zig");
+                    zig.args(["ast-check", "--color", "off"]);
+                    let passed = crate::process::status_with_input(&mut zig, text.as_bytes())
+                        .ok()
+                        .map(|status| status.success());
+                    let mut results = results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    results[index] = passed;
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// `folder/name` with `.` and `..` resolved.
 fn normalize(folder: &str, name: &str) -> String {
     let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
@@ -206,24 +325,103 @@ pub fn is_compile_error(output: &str) -> bool {
     })
 }
 
-/// `zig build test --fuzz=<runs>`, when any source has a `std.testing.fuzz` test.
-pub fn fuzz_command(sources: &[String], runs: u64) -> Option<Vec<String>> {
-    sources
-        .iter()
-        .any(|text| text.contains("testing.fuzz("))
-        .then(|| {
-            vec![
-                "zig".to_owned(),
-                "build".to_owned(),
-                "test".to_owned(),
-                format!("--fuzz={runs}"),
-            ]
-        })
+/// `zig build test --fuzz=<runs>`, or the project's own command with that flag, when any source
+/// has a `std.testing.fuzz` test.
+pub fn fuzz_command(
+    configured: Option<Vec<String>>,
+    sources: &[String],
+    runs: u64,
+) -> Option<Vec<String>> {
+    let has_tests = sources.iter().any(|text| text.contains("testing.fuzz("));
+    has_tests.then(|| {
+        let usual = || ["zig", "build", "test"].map(str::to_owned).to_vec();
+        let mut command = configured.unwrap_or_else(usual);
+        command.push(format!("--fuzz={runs}"));
+        command
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_statement_names_what_it_calls() {
+        assert_eq!(
+            callee("try list.ensureTotalCapacity(gpa, n);").as_deref(),
+            Some("list.ensureTotalCapacity")
+        );
+        assert_eq!(
+            callee("std.log.debug(\"{d}\", .{n});").as_deref(),
+            Some("std.log.debug")
+        );
+        assert_eq!(callee("x = f(1);"), None);
+        assert_eq!(callee("if (a) return;"), None);
+    }
+
+    /// Tests, what only tests import, and what only those import are test support; a root of
+    /// the build, and what code outside tests imports, aren't.
+    #[test]
+    fn files_only_tests_use_are_found() {
+        let file = |path: &str, text: &str| (path.to_owned(), text.to_owned());
+        let files = [
+            file(
+                "build.zig",
+                "const root = b.path(\"src/root.zig\");\nconst c = b.path(\"tools/check.zig\");\n",
+            ),
+            file(
+                "src/root.zig",
+                "pub const a = @import(\"a.zig\");\npub const testing = @import(\"samples.zig\");\n\
+                 test {\n    _ = @import(\"tests.zig\");\n    _ = @import(\"model.zig\");\n}\n",
+            ),
+            file("src/a.zig", "pub fn f() u32 {\n    return 1;\n}\n"),
+            file(
+                "src/samples.zig",
+                "const h = @import(\"helper.zig\");\npub fn g() void {}\n",
+            ),
+            file("src/helper.zig", "pub fn h() void {}\n"),
+            file(
+                "src/tests.zig",
+                "const a = @import(\"a.zig\");\ntest \"t\" {}\n",
+            ),
+            file("src/model.zig", "pub fn m() void {}\ntest \"m\" {}\n"),
+            file(
+                "tools/check.zig",
+                "const s = @import(\"../src/samples.zig\");\npub fn main() void {}\n",
+            ),
+            file(
+                "src/lone.zig",
+                "// @import(\"a.zig\")\npub fn l() void {}\n",
+            ),
+            // Only a test imports the root of a module by its path: it is still the module's.
+            file(
+                "src/lone_tests.zig",
+                "const l = @import(\"lone.zig\");\ntest \"l\" {}\n",
+            ),
+        ];
+        let roots = BTreeSet::from(["src/lone.zig".to_owned()]);
+        let found: Vec<String> = test_support(&files, &roots).into_iter().collect();
+        assert_eq!(
+            found,
+            ["src/lone_tests.zig", "src/model.zig", "src/tests.zig"]
+        );
+        let without_tool: Vec<(String, String)> = files
+            .iter()
+            .filter(|(path, _)| !path.starts_with("tools"))
+            .cloned()
+            .collect();
+        let without: Vec<String> = test_support(&without_tool, &roots).into_iter().collect();
+        assert_eq!(
+            without,
+            [
+                "src/helper.zig",
+                "src/lone_tests.zig",
+                "src/model.zig",
+                "src/samples.zig",
+                "src/tests.zig"
+            ]
+        );
+    }
 
     #[test]
     fn compile_errors_are_told_apart_from_test_failures() {

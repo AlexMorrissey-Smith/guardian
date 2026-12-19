@@ -59,8 +59,35 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
 
 ### Mutation testing
 
-- **One build.** Each function with mutants becomes one copy of itself per mutant, and `GUARDIAN_MUTANT` picks the copy at run time, so the project compiles once. A mutant that can't go in that build (outside a function, in one that returns a type), or that the build's tests don't notice, runs again by itself, so every survivor is seen in the plain code.
-- **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, and statements taken out: assignments, calls and early `if (...) return`.
+- **One build.** Each function with mutants becomes one copy of itself per mutant, and `GUARDIAN_MUTANT` picks the copy at run time, so the project compiles once. A mutant that can't go in that build (outside a function, in one that returns a type) runs by itself, and so does one the build's tests don't notice, unless that build proves the plain code would do the same.
+- **Only the tests that matter.** guardian runs the build's test binaries itself, with the folder, arguments and environment the build gives them. For each mutant it runs the tests that call the changed function, quickest first, and stops at the first failure. A mutant survives only once every binary that calls it has passed. Where a binary can't be run this way, guardian says why and runs the whole test command.
+- **Hangs.** A test that takes 10 times as long as it does unchanged, and at least 3 seconds, counts as hung, which catches the mutant. Where something compiles first, the limit is at least a minute.
+- **Random tests.** A run picks one seed for all mutants, and tries a mutant that it doesn't catch with a second. A test of random inputs can still miss a mutant that another run catches.
+- **Kept results.** Each result goes in `.guardian/mutants.txt` as it comes, with a hash of the files its test binaries are made from. The next run uses those that still hold, whether the last one finished or not. Another Zig, guardian or test command drops them all.
+- **Which survivors run again.** A survivor that the one build proves isn't compiled again by itself: it ran in every binary that calls it, in a function that nothing runs while compiling. In gui that was 500 to 540 of 5,038 mutants and more than half of the time, and running them again changed no result. To run every survivor again in the plain code, as guardian once did:
+
+    ```toml
+    [mutate]
+    recheck = "all"
+    ```
+
+- **Only product code.** `check` and `mutate --changed` leave out files that only tests use: files with tests and nothing `pub`, and files that are only imported from test code (a test, or a declaration named `test*`, such as `pub const testing = @import("samples.zig")`). The root of a module the build compiles always counts as product code. A file named on the command line is mutated whatever it is.
+- **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, and statements taken out: assignments, calls and early `if (...) return`. Also:
+    - a function's body replaced with a plain value of its return type: `return 0;` and `return 1;`, `true` and `false`, `null`, `&.{}` for a slice, nothing for `void`, and `error.GuardianMutant` for an inferred error set;
+    - what `orelse` or `catch` does replaced with `unreachable`, and what an `errdefer` does taken out;
+    - a number compared with moved by one, the way that swapping `<` for `<=` doesn't cover;
+    - one more turn of a `for` over one range, unless the loop can leave early, which makes the range a bound;
+    - a one-line `switch` prong taken out, when an `else` that isn't `unreachable` would get its values.
+
+    Each survivor says what the tests are likely missing, such as "no test uses the exact boundary value".
+- **What can't compile is left out.** A mutant that can leave a name unused is first put through `zig ast-check`, which rejects unused names without building. Those that fail are counted as `left out: wouldn't compile`. What it said is kept in `.guardian/first-pass.txt`.
+- **Calls that change nothing a test sees** aren't taken out: `ensureTotalCapacity`, `ensureTotalCapacityPrecise`, `ensureUnusedCapacity`, `log.debug`, `log.info`, `log.warn`, `log.err` and `debug.print`. A name with a dot matches the end of the call, one without its last part. Mutants inside their arguments stay.
+
+    ```toml
+    [mutate]
+    skip_calls = ["prefetch"]     # added to those
+    skip_calls_defaults = false   # leaves those out
+    ```
 - **The test command.** `zig test src/root.zig` when its imports reach the files being mutated, else `zig build test`. A project whose test step also lints or checks formatting names one that only runs the tests in `guardian.toml`:
 
     ```toml
@@ -72,6 +99,19 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
 - **Accepted mutants.** A change no test can see goes in `accepted-mutants.txt` at the project root, under a `#` line giving the reason. The entry is the line the report prints: file, function, and the line before and after, so it survives edits elsewhere. An entry whose mutant is now caught is reported, to be taken out.
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
+
+### Progress
+
+`guardian check` and `guardian mutate` print each step's name when it starts and its time when it ends. During mutation testing a line at least every 10 seconds gives the mutants done, caught, survived and timed out, the time so far and an estimate of the time left. `.guardian/progress.txt` holds the same, replaced in one step, and each survivor is printed as it is found.
+
+Ctrl-C, SIGTERM and SIGHUP stop everything guardian started, remove its copies, and leave a report marked `INCOMPLETE`, which never counts as a pass. After a SIGKILL the next run stops what was left, but only processes that carry guardian's own mark. A signal that was ignored when guardian started, as under `nohup`, stays ignored.
+
+The tests and fuzzing run beside the other steps of `check`. One that fails there runs again by itself before it counts. A project whose `zig build test` does more than run tests can name a step with only its fuzz tests, since `--fuzz` runs the whole step again:
+
+```toml
+[fuzz]
+test = ["zig", "build", "fuzz"]
+```
 
 `check` and `fuzz` run every step to the end, so one failure hides no other. A step that prints nothing for 15 minutes is stopped as hung, with everything it started; `GUARDIAN_IDLE_MINUTES` changes the limit.
 

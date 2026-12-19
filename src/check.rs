@@ -3,15 +3,19 @@
 //! 1. The project's tests, in a debug build and in the safe release build that ships.
 //! 2. Every rule on every line changed since the base, with no baseline.
 //!
-//! The call graph, mutation testing and fuzzing join in later phases (see PLAN.md).
+//! 3. The call graph, mutation testing of what changed, and fuzzing.
 //!
 //! It writes `REPORT`: the commit, a fingerprint of the working tree, and each step's result.
-//! The base is the commit of the last passing report, else the first commit, so each run
-//! covers what changed since the last one that passed. The Stop hook reads the report.
+//! The base is the commit of the last check that passed, which a failed or stopped one passes
+//! on, else the first commit. So each run covers what changed since the last one that passed.
+//! The Stop hook reads the report. A check that is stopped writes what it has, marked
+//! `INCOMPLETE`, which is no pass.
 
+use crate::fuzz::RUNS_DEFAULT;
 use crate::git::{self, Fingerprint};
 use crate::languages;
 use crate::lint;
+use crate::progress::{self, Step};
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
@@ -32,6 +36,8 @@ pub struct Report {
     pub commit: String,
     pub fingerprint: String,
     pub passed: bool,
+    /// The commit of the last check that passed, this one's if it did.
+    pub last_pass: Option<String>,
 }
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
@@ -52,24 +58,86 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     };
     eprintln!("guardian: checking changes since {base}");
     let build_root = project.build_root(&cwd);
-    let mut steps = String::new();
-    let language = crate::languages::language_of_build(&build_root);
-    let tested = run_tests(language, &build_root, &mut steps);
-    let linted = lint_changed(registry, &project, &base, &mut steps)?;
-    let graphed = callgraph(registry, &project, &build_root, &mut steps);
-    let mutated = mutate_changed(registry, &project, &build_root, &base, &mut steps)?;
-    let fuzzed = crate::fuzz::run(&project, &build_root, crate::fuzz::RUNS_DEFAULT, &mut steps)?;
-
-    let passed = tested && linted && graphed && mutated && fuzzed;
-    let report = Report {
+    let last_pass = read_report(&project.root).and_then(|report| report.last_pass);
+    let started = std::time::Instant::now();
+    let _watch = progress::Watch::begin(&project.root)?;
+    let mut report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
         fingerprint: fingerprint(&project.root),
-        passed,
+        passed: false,
+        last_pass,
     };
+    progress::report_to(&project.root.join(REPORT), report.header(&base));
+    let language = crate::languages::language_of_build(&build_root);
+    let mut tests = String::new();
+    let mut fuzzing = String::new();
+    let mut steps = String::new();
+    // The tests and fuzzing go on beside the rest: each is mostly one wait after another.
+    let (tested, fuzzed, linted, graphed, mutated) = std::thread::scope(|scope| {
+        let testing = scope.spawn(|| {
+            let tested = run_tests(language, &build_root, &mut tests);
+            progress::finished(0, &tests);
+            let fuzzed = {
+                let _step = Step::start("fuzz");
+                crate::fuzz::run(&project, &build_root, RUNS_DEFAULT, &mut fuzzing)
+            };
+            progress::finished(0, &format!("{tests}{fuzzing}"));
+            (tested, fuzzed)
+        });
+        let linted = {
+            let _step = Step::start("lint-changed");
+            lint_changed(registry, &project, &base, &mut steps)
+        };
+        progress::finished(1, &steps);
+        let graphed = {
+            let _step = Step::start("callgraph");
+            callgraph(registry, &project, &build_root, &mut steps)
+        };
+        progress::finished(1, &steps);
+        let mutate = |found: &mut String| {
+            let _step = Step::start("mutate");
+            mutate_changed(registry, &project, &build_root, &base, found)
+        };
+        let mut summary = String::new();
+        let mut mutated = mutate(&mut summary);
+        let (tested, fuzzed) = testing.join().expect("the test steps don't panic");
+        if matches!(mutated, Ok(false)) && tested {
+            // Its first test run is in the same folder as the others, and can get in their way.
+            eprintln!("guardian: the tests failed beside other steps; trying again by themselves");
+            summary.clear();
+            mutated = mutate(&mut summary);
+        }
+        steps.push_str(&summary);
+        progress::finished(1, &steps);
+        (tested, fuzzed, linted, graphed, mutated)
+    });
+    let (linted, mutated) = (linted?, mutated?);
+    let (mut tested, mut fuzzed) = (tested, fuzzed?);
+    // A failure counts once nothing else runs that the tests could have got in the way of.
+    if !tested {
+        eprintln!("guardian: running the tests again by themselves");
+        tests.clear();
+        tested = run_tests(language, &build_root, &mut tests);
+    }
+    if !fuzzed {
+        eprintln!("guardian: fuzzing again by itself");
+        fuzzing.clear();
+        let _step = Step::start("fuzz");
+        fuzzed = crate::fuzz::run(&project, &build_root, RUNS_DEFAULT, &mut fuzzing)?;
+    }
+    let steps = tests + &steps + &fuzzing;
+
+    let passed = tested && linted && graphed && mutated && fuzzed;
+    report.passed = passed;
+    // The commit and fingerprint stay those of the start: an edit made since isn't checked.
+    if passed {
+        report.last_pass = Some(report.commit.clone());
+    }
     write_report(&project.root, &report, &base, &steps)?;
     eprintln!(
-        "guardian: check {}; report in {REPORT}",
-        if passed { "passed" } else { "FAILED" }
+        "guardian: check {} in {}; report in {REPORT}",
+        if passed { "passed" } else { "FAILED" },
+        progress::shown(started.elapsed())
     );
     Ok(if passed {
         ExitCode::SUCCESS
@@ -108,10 +176,8 @@ fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
 /// True when the build takes `-Doptimize`, as `b.standardOptimizeOption` with no preferred
 /// mode gives it.
 fn offers_optimize(root: &Path) -> bool {
-    let help = Command::new("zig")
-        .args(["build", "-h"])
-        .current_dir(root)
-        .output();
+    let mut help = Command::new("zig");
+    let help = crate::process::output(help.args(["build", "-h"]).current_dir(root));
     help.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("-Doptimize="))
 }
 
@@ -128,7 +194,7 @@ fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
     steps: &mut String,
 ) -> bool {
     let shown: Vec<&str> = argv.iter().map(AsRef::as_ref).collect();
-    eprintln!("guardian: {}", shown.join(" "));
+    let _step = Step::start(&format!("{name} (`{}`)", shown.join(" ")));
     let log = Project::containing(root)
         .root
         .join(STEP_LOGS)
@@ -182,7 +248,6 @@ fn callgraph(
     build_root: &Path,
     steps: &mut String,
 ) -> bool {
-    eprintln!("guardian: callgraph");
     let outcome = match crate::callgraph::run(registry, project, build_root) {
         Ok(outcome) => outcome,
         Err(reason) => {
@@ -228,7 +293,7 @@ fn mutate_changed(
         };
     let changed = crate::git::changed(&project.root, base, &[".".to_owned()])?;
     let paths: Vec<String> = changed.keys().cloned().collect();
-    let targets = crate::mutate::targets(project, build_root, language, &paths, Some(&changed));
+    let targets = crate::mutate::targets(project, build_root, language, &paths, Some(&changed))?;
     if targets.iter().all(|target| target.mutants.is_empty()) {
         steps.push_str("mutate: nothing changed to mutate\n");
         return Ok(true);
@@ -248,7 +313,7 @@ fn mutate_changed(
         return Ok(true);
     }
     let workers = crate::mutate::default_workers();
-    let tallies = match crate::mutate::run(language, build_root, &targets, workers) {
+    let tallies = match crate::mutate::run(language, build_root, &targets, workers, false) {
         Ok(tallies) => tallies,
         Err(reason) => {
             append(steps, format_args!("mutate: fail: {reason}\n"));
@@ -346,16 +411,12 @@ fn tail(output: &str) -> String {
     text
 }
 
-/// The commit of the last passing report, else the first commit, else the empty tree.
+/// The commit of the last check that passed, else the first commit, else the empty tree.
 pub fn default_base(root: &Path) -> String {
-    if let Some(report) = read_report(root) {
-        let exists = git::run(
-            root,
-            &["cat-file", "-e", &format!("{}^{{commit}}", report.commit)],
-        )
-        .is_ok();
-        if report.passed && exists {
-            return report.commit;
+    if let Some(commit) = read_report(root).and_then(|report| report.last_pass) {
+        let name = format!("{commit}^{{commit}}");
+        if git::run(root, &["cat-file", "-e", &name]).is_ok() {
+            return commit;
         }
     }
     let roots = git::run(root, &["rev-list", "--max-parents=0", "HEAD"]).unwrap_or_default();
@@ -365,18 +426,26 @@ pub fn default_base(root: &Path) -> String {
         .map_or_else(|| git::EMPTY_TREE.to_owned(), str::to_owned)
 }
 
+impl Report {
+    /// The lines above the result.
+    fn header(&self, base: &str) -> String {
+        let mut text = format!(
+            "# guardian check: what ran, and what it found. Regenerate with `guardian check`.\n\
+             commit: {}\nfingerprint: {}\nbase: {base}\n",
+            self.commit, self.fingerprint,
+        );
+        if let Some(commit) = &self.last_pass {
+            append(&mut text, format_args!("last pass: {commit}\n"));
+        }
+        text
+    }
+}
+
 fn write_report(root: &Path, report: &Report, base: &str, steps: &str) -> Result<(), String> {
-    let text = format!(
-        "# guardian check: what ran, and what it found. Regenerate with `guardian check`.\n\
-         commit: {}\nfingerprint: {}\nbase: {base}\nresult: {}\n{steps}",
-        report.commit,
-        report.fingerprint,
-        if report.passed { "pass" } else { "fail" },
-    );
+    let result = if report.passed { "pass" } else { "fail" };
+    let text = format!("{}result: {result}\n{steps}", report.header(base));
     let path = root.join(REPORT);
-    let parent = path.parent().expect("the report is inside .guardian");
-    std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
-    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))
+    crate::mutate::replace(&path, &text).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub fn read_report(root: &Path) -> Option<Report> {
@@ -389,10 +458,14 @@ fn parse_report(text: &str) -> Option<Report> {
             .find_map(|line| line.strip_prefix(name))
             .map(str::to_owned)
     };
+    let commit = field("commit: ")?;
+    let passed = field("result: ")? == "pass";
     Some(Report {
-        commit: field("commit: ")?,
         fingerprint: field("fingerprint: ")?,
-        passed: text.lines().any(|line| line == "result: pass"),
+        passed,
+        // Reports from before this field: a pass speaks for itself.
+        last_pass: field("last pass: ").or_else(|| passed.then(|| commit.clone())),
+        commit,
     })
 }
 
@@ -461,7 +534,8 @@ mod tests {
             Report {
                 commit: "abc123".to_owned(),
                 fingerprint: "f00d".to_owned(),
-                passed: true
+                passed: true,
+                last_pass: Some("abc123".to_owned()),
             }
         );
         assert!(
@@ -470,6 +544,12 @@ mod tests {
                 .passed
         );
         assert!(parse_report("result: pass\n").is_none());
+        // A stopped check is no pass, and keeps the last commit that had one.
+        let stopped = "commit: b\nfingerprint: c\nlast pass: a\nresult: INCOMPLETE\n\
+                       test-debug: pass\n";
+        let stopped = parse_report(stopped).expect("parses");
+        assert!(!stopped.passed);
+        assert_eq!(stopped.last_pass.as_deref(), Some("a"));
     }
 
     /// The fingerprint changes when a source file changes, tracked or not, and not when

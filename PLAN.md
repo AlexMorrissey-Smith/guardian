@@ -10,6 +10,7 @@
 - **Every run ends with results.** A hung test is stopped after a silence (`GUARDIAN_IDLE_MINUTES`, 15 by default), one failing test hides no other's results, and each step's whole output is kept in `.guardian/steps/`.
 - **guardian never changes the project's own build.** A step that compiles for its own ends does it in `.guardian/` or in a copy. The call graph builds in Zig's own cache, which is content-addressed, so it only adds to it. Mutation testing's copies start as copy-on-write clones of `.guardian/cache`, which holds one build of the tests; a clone of the project's whole cache was 6 GB per worker in gui.
 - **New dependencies are agreed first.**
+- **Exceptions to guardian's own rules.** `src/process.rs` has the only `unsafe` code: the system calls `signal` and `kill`, which Rust's standard library has no safe form of. `src/process.rs` and `src/progress.rs` each hold global state, the last signal and the progress so far, since a signal can come at any point.
 
 ## Speed budgets
 
@@ -20,7 +21,8 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 | Each edit (hook, editor on save) | One file: parse, every per-file rule         | < 50 ms         |
 | Each shell command or commit     | Changed files, in parallel                   | < 500 ms        |
 | On demand: `guardian callgraph`  | Recursion across files and stack arrays      | seconds         |
-| `guardian check`, before done    | Tests, call graph, mutation testing, fuzzing | seconds–minutes |
+| `guardian check`, one function   | Tests, call graph, mutation testing, fuzzing | 30 s            |
+| `guardian check`, all of gui     | The same, for about 5,000 mutants            | 5 minutes       |
 
 - Each finding gives `file:line:col`, ID, title and the registry's hint. The hook puts rule findings first and caps the count.
 - Anything slower than a parse (a compiler, a test run) stays out of the edit hook and goes in `check`.
@@ -32,7 +34,7 @@ The details are in the git history.
 - **Per-file checks** on tree-sitter-zig, matching the legacy zig-guardrails on all 28 fixtures and all 32,824 findings in Zig 0.17's std when they were ported. Since then, checks from gui's linter: more of R1, R3 and R7–R10, S26 and S27, and R4 counting a generic type without its functions.
 - **Checks across files:** source the build doesn't reach (R10), and exceptions missing from the project's approved list.
 - **The LLVM IR call graph:** R1 across files, R3 and S14 stack arrays, and the deepest chain.
-- **Mutation testing** from one build for most mutants, with the rest in parallel copies with warm caches, and a list of accepted mutants. Also **fuzzing** through `zig build test --fuzz`.
+- **Mutation testing** from one build for most mutants, with the rest in parallel copies with warm caches, only the tests that call each, results kept between runs, and a list of accepted mutants. The kinds from zentinel and cargo-mutants in `docs/mutation-ideas.md`, a first pass through `zig ast-check`, and a hint on each survivor. Also **fuzzing** through `zig build test --fuzz`.
 - **`guardian init zig`** and the Claude Code hooks.
 - **`guardian report`:** findings grouped by cause and ranked by tier and effort, hotspots, survivors by function, the exception audit, baseline progress, snapshots in `.guardian/history/` and `--json`.
 

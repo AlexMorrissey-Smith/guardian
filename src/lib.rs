@@ -20,6 +20,7 @@ pub mod languages;
 pub mod lint;
 pub mod mutate;
 pub mod process;
+pub mod progress;
 pub mod project;
 pub mod reach;
 pub mod registry;

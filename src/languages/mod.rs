@@ -3,7 +3,7 @@
 
 mod zig;
 
-pub use zig::{combine, imports, source_paths};
+pub use zig::{combine, imports, probe, source_paths, units};
 
 use crate::finding::{Exceptions, Finding};
 use crate::registry::{Language, Registry};
@@ -91,7 +91,47 @@ pub fn emit_ir(
     }
 }
 
-/// The one-token changes mutation testing tries in a file.
+/// The files of a build that only its tests use, from every source file of the build, by its
+/// path from the build root, with its text, and the roots of its modules.
+pub fn test_support(
+    language: Language,
+    files: &[(String, String)],
+    roots: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
+    match language {
+        Language::Zig => zig::test_support(files, roots),
+    }
+}
+
+/// Whether each text passes the compiler's checks that need no types, as far as they can be run
+/// without compiling. None where they couldn't be run.
+pub fn first_pass(language: Language, texts: &[String]) -> Vec<Option<bool>> {
+    match language {
+        Language::Zig => zig::first_pass(texts),
+    }
+}
+
+/// What a statement calls, such as `std.log.debug`, when all it does is call.
+pub fn callee(language: Language, statement: &str) -> Option<String> {
+    match language {
+        Language::Zig => zig::callee(statement),
+    }
+}
+
+/// The compiler's version, which what `first_pass` says depends on.
+pub fn compiler_version(language: Language) -> String {
+    match language {
+        Language::Zig => {
+            let mut zig = std::process::Command::new("zig");
+            crate::process::output(zig.arg("version")).map_or_else(
+                |_| String::new(),
+                |output| String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            )
+        }
+    }
+}
+
+/// The changes mutation testing tries in a file.
 pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
@@ -179,15 +219,16 @@ pub struct FuzzCommand {
 }
 
 /// The fuzz runs for a build whose sources are `files`, each trying `runs` inputs; empty when
-/// it has no fuzz tests.
+/// it has no fuzz tests. `configured` is the project's own command for them, if it has one.
 pub fn fuzz_commands(
     language: Language,
+    configured: Option<Vec<String>>,
     files: &[(std::path::PathBuf, String)],
     runs: u64,
 ) -> Vec<FuzzCommand> {
     let sources: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
     match language {
-        Language::Zig => zig::fuzz_command(&sources, runs)
+        Language::Zig => zig::fuzz_command(configured, &sources, runs)
             .map(|argv| FuzzCommand { argv })
             .into_iter()
             .collect(),

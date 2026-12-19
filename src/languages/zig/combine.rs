@@ -8,7 +8,7 @@
 //! ```zig
 //! fn add(a: u32) u32 {
 //!     if (@inComptime()) return add__0(a);
-//!     return switch (guardian_mutant()) {
+//!     return switch (guardian_mutant(0, 7)) {
 //!         7 => add__7(a),
 //!         else => add__0(a),
 //!     };
@@ -26,34 +26,65 @@ use tree_sitter::Node;
 
 /// The environment variable that picks the mutant. 0, or unset, runs the original.
 pub const VARIABLE: &str = "GUARDIAN_MUTANT";
-/// A value of `VARIABLE` that makes every mutated function panic. A test binary that passes
-/// with it never runs mutated code, so its cached pass holds for every mutant.
+/// A value of `VARIABLE` that ends the test as soon as a mutated function is called. A test
+/// binary that passes with it never runs mutated code, so its cached pass holds for every mutant.
 pub const TRAP: &str = "trap";
+/// A value of `VARIABLE` that runs the original, and prints `REACHED` and the number of the
+/// function's first mutant when a function with mutants is first called.
+pub const REACH: &str = "reach";
+const REACHED: &str = "guardian-reach:";
 
 /// Reads `VARIABLE` once, from the test runner's environment. Outside a test build it is 0.
 /// Every name starts with `guardian_`: a local can't share one with the file's declarations.
+/// `COUNT` stands for the number of functions with mutants in the file.
 const CHOOSER: &str = r#"
 const guardian_mutant_unknown: u32 = 0xffff_ffff;
+const guardian_mutant_reach: u32 = 0xffff_fffe;
 var guardian_mutant_chosen: @import("std").atomic.Value(u32) = .init(guardian_mutant_unknown);
-fn guardian_mutant() u32 {
+var guardian_mutant_seen: [COUNT]@import("std").atomic.Value(bool) = @splat(.init(false));
+fn guardian_mutant(guardian_place: u32, guardian_first: u32) u32 {
     if (!@import("builtin").is_test) return 0;
     const guardian_known = guardian_mutant_chosen.load(.monotonic);
-    if (guardian_known != guardian_mutant_unknown) return guardian_known;
-    var guardian_number: u32 = 0;
-    const guardian_block = @import("std").testing.environ.block;
-    if (@hasField(@TypeOf(guardian_block), "slice")) {
-        const guardian_prefix = "GUARDIAN_MUTANT=";
-        for (guardian_block.slice) |guardian_entry| {
-            const guardian_text = @import("std").mem.span(guardian_entry orelse break);
-            if (!@import("std").mem.startsWith(u8, guardian_text, guardian_prefix)) continue;
-            if (@import("std").mem.eql(u8, guardian_text[guardian_prefix.len..], "trap")) @panic("guardian: mutated code ran");
-            for (guardian_text[guardian_prefix.len..]) |guardian_digit| guardian_number = guardian_number * 10 + (guardian_digit - '0');
+    if (guardian_known < guardian_mutant_reach) return guardian_known;
+    return guardian_mutant_ask(guardian_place, guardian_first, guardian_known);
+}
+fn guardian_mutant_ask(guardian_place: u32, guardian_first: u32, guardian_known: u32) u32 {
+    var guardian_number: u32 = guardian_known;
+    if (guardian_known == guardian_mutant_unknown) {
+        guardian_number = 0;
+        const guardian_block = @import("std").testing.environ.block;
+        if (@hasField(@TypeOf(guardian_block), "slice")) {
+            const guardian_prefix = "GUARDIAN_MUTANT=";
+            for (guardian_block.slice) |guardian_entry| {
+                const guardian_text = @import("std").mem.span(guardian_entry orelse break);
+                if (!@import("std").mem.startsWith(u8, guardian_text, guardian_prefix)) continue;
+                const guardian_value = guardian_text[guardian_prefix.len..];
+                if (@import("std").mem.eql(u8, guardian_value, "trap")) @import("std").process.exit(99);
+                if (@import("std").mem.eql(u8, guardian_value, "reach")) {
+                    guardian_number = guardian_mutant_reach;
+                } else for (guardian_value) |guardian_digit| {
+                    guardian_number = guardian_number * 10 + (guardian_digit - '0');
+                }
+            }
         }
+        guardian_mutant_chosen.store(guardian_number, .monotonic);
     }
-    guardian_mutant_chosen.store(guardian_number, .monotonic);
-    return guardian_number;
+    if (guardian_number != guardian_mutant_reach) return guardian_number;
+    if (!guardian_mutant_seen[guardian_place].swap(true, .monotonic)) {
+        @import("std").debug.print("guardian-reach:{d};", .{guardian_first});
+    }
+    return 0;
 }
 "#;
+
+/// The numbers that a run with [`REACH`] printed: the first mutant of each function it called.
+pub fn reached(output: &str) -> std::collections::BTreeSet<u32> {
+    output
+        .split(REACHED)
+        .skip(1)
+        .filter_map(|rest| rest.split_once(';')?.0.parse().ok())
+        .collect()
+}
 
 /// A function that can be copied, by byte offsets into its file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,13 +106,13 @@ pub struct Copyable {
 }
 
 /// One mutant to compile in: its number, the function it is in, and its change.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Choice {
     pub number: u32,
     pub function: usize,
     pub start: usize,
     pub end: usize,
-    pub replacement: &'static str,
+    pub replacement: String,
 }
 
 /// What a line of an expanded file is, for reading compile errors.
@@ -216,11 +247,15 @@ pub fn expand(text: &str, copyables: &[Copyable], chosen: &[Choice]) -> Expanded
     functions.sort_by_key(|&function| copyables[function].start);
     functions.dedup();
     let mut at = 0;
-    for index in functions {
+    let count = functions.len();
+    for (place, index) in functions.into_iter().enumerate() {
         let function = &copyables[index];
         expanded.push(&text[at..function.start], Line::Plain);
         let numbers: Vec<&Choice> = chosen.iter().filter(|c| c.function == index).collect();
-        expanded.push(&chooser(text, function, &numbers), Line::Chooser(index));
+        expanded.push(
+            &chooser(text, function, &numbers, place),
+            Line::Chooser(index),
+        );
         let original = copy(text, function, 0, None);
         expanded.push(&original, Line::Chooser(index));
         for choice in numbers {
@@ -235,12 +270,19 @@ pub fn expand(text: &str, copyables: &[Copyable], chosen: &[Choice]) -> Expanded
     if !text.ends_with('\n') {
         expanded.push("\n", Line::Plain);
     }
-    expanded.push(CHOOSER, Line::Plain);
+    expanded.push(&CHOOSER.replace("COUNT", &count.to_string()), Line::Plain);
     expanded
 }
 
+/// What [`REACH`] prints for the function that holds these mutants.
+fn first_number(chosen: &[&Choice]) -> u32 {
+    let numbers = chosen.iter().map(|choice| choice.number);
+    numbers.min().expect("the function has a mutant")
+}
+
 /// The function of the old name, which calls the chosen copy.
-fn chooser(text: &str, function: &Copyable, chosen: &[&Choice]) -> String {
+fn chooser(text: &str, function: &Copyable, chosen: &[&Choice], ordinal: usize) -> String {
+    let first = first_number(chosen);
     let mut signature = String::new();
     let mut at = function.start;
     for (place, name) in &function.renames {
@@ -255,7 +297,7 @@ fn chooser(text: &str, function: &Copyable, chosen: &[&Choice]) -> String {
     let mut out = format!("{signature}{{\n");
     let lines = [
         format!("    if (@inComptime()) return {name}__0({values});"),
-        "    return switch (guardian_mutant()) {".to_owned(),
+        format!("    return switch (guardian_mutant({ordinal}, {first})) {{"),
     ];
     for line in lines {
         writeln!(out, "{indent}{line}").expect("writing to a String doesn't fail");
@@ -417,14 +459,14 @@ export fn c() void {}
                 function: add,
                 start: plus,
                 end: plus + 1,
-                replacement: "-",
+                replacement: "-".to_owned(),
             },
             Choice {
                 number: 4,
                 function: add,
                 start: one,
                 end: one + 1,
-                replacement: "0",
+                replacement: "0".to_owned(),
             },
         ];
         let expanded = expand(SOURCE, &found, &chosen);
@@ -447,7 +489,7 @@ export fn c() void {}
         );
         assert!(text.contains("return a + 0;"), "{text}");
         assert!(!text.contains("pub fn add__"), "{text}");
-        assert!(text.contains("fn guardian_mutant() u32"));
+        assert!(text.contains("fn guardian_mutant("));
         assert_eq!(expanded.lines.len(), text.split('\n').count());
         let line_of = |needle: &str| {
             let at = text.find(needle).expect("the text holds it");
@@ -476,7 +518,7 @@ export fn c() void {}
             function: add,
             start: plus,
             end: plus + 1,
-            replacement: "-",
+            replacement: "-".to_owned(),
         }];
         let expanded = expand(SOURCE, &found, &chosen);
         let Ok(mut zig) = Command::new("zig")
@@ -532,7 +574,7 @@ export fn c() void {}
             function: 0,
             start: plus,
             end: plus + 1,
-            replacement: "-",
+            replacement: "-".to_owned(),
         }];
         let expanded = expand(&source, &found, &chosen);
 

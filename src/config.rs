@@ -14,3 +14,39 @@ pub fn read(directory: &Path) -> Result<toml::Table, String> {
     };
     text.parse().map_err(|error| format!("{FILE}: {error}"))
 }
+
+/// What the nearest `guardian.toml` at or above `build_root` has under `[section]` with this name.
+pub fn nearest(
+    build_root: &Path,
+    section: &str,
+    name: &str,
+) -> Result<Option<toml::Value>, String> {
+    let Some(folder) = build_root
+        .ancestors()
+        .find(|folder| folder.join(FILE).is_file())
+    else {
+        return Ok(None);
+    };
+    let table = read(folder)?;
+    let settings = table.get(section);
+    Ok(settings.and_then(|settings| settings.get(name)).cloned())
+}
+
+/// The build command under `[section]`, such as `test = ["zig", "build", "unit"]`.
+pub fn test_command(build_root: &Path, section: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(words) = nearest(build_root, section, "test")? else {
+        return Ok(None);
+    };
+    let command: Option<Vec<String>> = words.as_array().and_then(|parts| {
+        parts
+            .iter()
+            .map(|part| part.as_str().map(str::to_owned))
+            .collect()
+    });
+    match command {
+        Some(command) if !command.is_empty() => Ok(Some(command)),
+        _ => Err(format!(
+            "{FILE}: `[{section}] test` must be a list of words, such as [\"zig\", \"build\", \"unit\"]"
+        )),
+    }
+}

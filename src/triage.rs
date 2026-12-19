@@ -31,7 +31,7 @@ const SUMMARY_ITEMS_MAX: usize = 8;
 const FILES_SHOWN_MAX: usize = 10;
 const SITES_SHOWN_MAX: usize = 5;
 /// The header fields of `check`'s report, which aren't steps.
-const HEADER_FIELDS: [&str; 4] = ["commit", "fingerprint", "base", "result"];
+const HEADER_FIELDS: [&str; 5] = ["commit", "fingerprint", "base", "last pass", "result"];
 /// `check`'s step for changed lines: the fresh lint covers every line.
 const LINT_CHANGED_STEP: &str = "lint-changed";
 const LINT_SOURCE: &str = "lint";
@@ -51,7 +51,7 @@ const SURVIVED_IN: &str = "changes no test notices, in";
 /// The cause of every finding the formatter fixes itself.
 const FORMATTER_LAYOUT: &str = "layout the formatter fixes";
 /// The words a step's line starts its result with.
-const STATUSES: [&str; 5] = ["pass", "fail", "skipped", "none", "nothing"];
+const STATUSES: [&str; 6] = ["pass", "fail", "skipped", "none", "nothing", "INCOMPLETE"];
 
 /// One place a finding was made.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

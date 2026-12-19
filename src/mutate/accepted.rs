@@ -128,7 +128,8 @@ mod tests {
             start: swapped,
             end: swapped + 1,
             original: "<".to_owned(),
-            replacement: "<=",
+            replacement: "<=".to_owned(),
+            kind: crate::mutate::Kind::Comparison,
             function: Some((1, 4)),
             owner: "f".to_owned(),
         };
@@ -141,7 +142,8 @@ mod tests {
             start: removed,
             end: removed + "    x = 1;\n".len(),
             original: "x = 1;".to_owned(),
-            replacement: "",
+            replacement: String::new(),
+            kind: crate::mutate::Kind::Statement,
             ..swap
         };
         assert_eq!(

@@ -372,17 +372,19 @@ fn mutate_reports_untested_boundaries() {
         "src/root.zig",
         "const std = @import(\"std\");\n\n\
          pub fn clamp(x: u32) u32 {\n    if (x > 10) return 10;\n    return x;\n}\n\n\
-         test \"clamp\" {\n    try std.testing.expect(clamp(20) == 10);\n    try std.testing.expect(clamp(3) == 3);\n}\n",
+         test \"clamp\" {\n    try std.testing.expect(clamp(20) == 10);\n    \
+         try std.testing.expect(clamp(11) == 10);\n    try std.testing.expect(clamp(3) == 3);\n}\n",
     );
     let output = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let report = stdout(&output);
     let progress = stderr(&output);
-    assert!(progress.contains("2 mutant(s) in one build"), "{progress}");
+    // `>`, the statement, 10 -> 11, and the body as `return 0;` and `return 1;`.
+    assert!(progress.contains("5 mutant(s) in one build"), "{progress}");
     // Only the survivor is built again by itself, to be sure of it.
     assert!(progress.contains("1 mutant(s) one by one"), "{progress}");
     assert!(
-        report.contains("mutate src/root.zig: 1 of 2 caught"),
+        report.contains("mutate src/root.zig: 4 of 5 caught"),
         "{report}"
     );
     assert!(
@@ -402,12 +404,167 @@ fn mutate_reports_untested_boundaries() {
     );
     let accepted = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
     let summary = stdout(&accepted);
-    assert!(summary.contains("1 of 2 caught; 1 accepted"), "{summary}");
+    assert!(summary.contains("4 of 5 caught; 1 accepted"), "{summary}");
     assert!(!summary.contains("S15"), "{summary}");
     assert!(
         summary.contains("now caught, so take it out of accepted-mutants.txt: src/root.zig clamp: if (x > 10) return 10; => (gone)"),
         "{summary}"
     );
+}
+
+/// A project with two test binaries: `upper` is built from `base` and tests it better. Each
+/// `count` has a mutant that never ends.
+fn layered(name: &str) -> Repo {
+    let repo = Repo::new(name);
+    repo.write(
+        "build.zig",
+        "const std = @import(\"std\");\n\n\
+         pub fn build(b: *std.Build) void {\n    \
+         const step = b.step(\"test\", \"Run the tests\");\n    \
+         const base = b.createModule(.{\n        \
+         .root_source_file = b.path(\"src/base.zig\"),\n        \
+         .target = b.graph.host,\n    });\n    \
+         const upper = b.createModule(.{\n        \
+         .root_source_file = b.path(\"src/upper.zig\"),\n        \
+         .target = b.graph.host,\n    });\n    \
+         upper.addImport(\"base\", base);\n    \
+         const base_tests = b.addTest(.{ .name = \"base\", .root_module = base });\n    \
+         const upper_tests = b.addTest(.{ .name = \"upper\", .root_module = upper });\n    \
+         step.dependOn(&b.addRunArtifact(base_tests).step);\n    \
+         step.dependOn(&b.addRunArtifact(upper_tests).step);\n}\n",
+    );
+    let mut base = "const std = @import(\"std\");\n\n\
+                    pub fn clamp(x: u32) u32 {\n    if (x > 10) return 11;\n    return x;\n}\n"
+        .to_owned();
+    for number in 1..=3 {
+        let count = format!(
+            "\npub fn count{number}(n: u32) u32 {{\n    var i: u32 = 0;\n    \
+             while (i < n) {{\n        i += 1;\n    }}\n    return i;\n}}\n\n\
+             test \"count{number}\" {{\n    \
+             try std.testing.expectEqual(3, count{number}(3));\n}}\n"
+        );
+        base.push_str(&count);
+    }
+    base.push_str("\ntest \"clamp\" {\n    try std.testing.expectEqual(3, clamp(3));\n}\n");
+    repo.write("src/base.zig", &base);
+    repo.write(
+        "src/upper.zig",
+        "const std = @import(\"std\");\nconst base = @import(\"base\");\n\n\
+         test \"clamp\" {\n    try std.testing.expectEqual(10, base.clamp(10));\n    \
+         try std.testing.expectEqual(11, base.clamp(20));\n}\n",
+    );
+    repo
+}
+
+/// A mutant counts as a survivor only once every binary that calls it has passed, the first that
+/// fails decides, and one that never ends is caught.
+#[test]
+fn mutants_run_in_every_binary_that_calls_them() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = layered("layers");
+    let output = repo.guardian(&["mutate", "--workers", "2", "src/base.zig"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let log = std::fs::read_to_string(repo.file(".guardian/steps/mutate.log")).expect("a log");
+    let has = |line: &str| assert!(log.contains(line), "{line}\n{log}");
+    has("src/base.zig:4:11: `>` -> `>=`: caught by upper");
+    has("`if (x > 10) return 11;` taken out: caught by upper");
+    has("src/base.zig:11:14: `1` -> `0`: caught (timed out) by base");
+    has("`+=` -> `-=`: caught by base");
+    // Counting from 1 gives the same result, so nothing can notice.
+    has("src/base.zig:9:18: `0` -> `1`: SURVIVED");
+    // No test clamps 11.
+    has("src/base.zig:4:13: `10` -> `11`: SURVIVED");
+    // Both binaries catch it: the quicker decides.
+    has("body of `clamp` -> `return 0;`: caught by ");
+    assert_eq!(log.matches("SURVIVED").count(), 4, "{log}");
+}
+
+/// The processes whose environment or command names this folder.
+#[cfg(unix)]
+fn processes_of(folder: &Path) -> Vec<String> {
+    let output = Command::new("ps")
+        .args(["axwwe", "-o", "pid=,command="])
+        .output()
+        .expect("ps runs");
+    let folder = folder.to_string_lossy().into_owned();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(&folder))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Starts mutation testing and, once there are some results, sends it this signal.
+#[cfg(unix)]
+fn stopped_by(repo: &Repo, signal: &str) -> std::process::ExitStatus {
+    const WAITS_MAX: usize = 6_000;
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_guardian"))
+        .args(["mutate", "--workers", "1", "src/base.zig"])
+        .current_dir(&repo.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("guardian runs");
+    let results = repo.file(".guardian/steps/mutate.log");
+    let has_results = (0..WAITS_MAX).any(|_| {
+        std::thread::sleep(WAIT);
+        std::fs::read_to_string(&results).is_ok_and(|log| log.contains("caught"))
+    });
+    assert!(has_results, "no result came");
+    let sent = Command::new("kill")
+        .args([format!("-{signal}"), child.id().to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(sent.success(), "guardian ended before it was stopped");
+    child.wait().expect("guardian ends")
+}
+
+/// A run that is asked to stop leaves no process and no copy. One that is killed outright does,
+/// and the next run stops what is left, keeps its results, and finds the same.
+#[cfg(unix)]
+#[test]
+fn a_stopped_run_leaves_nothing_and_is_picked_up() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = layered("stopped");
+    let status = stopped_by(&repo, "TERM");
+    assert_eq!(status.code(), Some(128 + 15));
+    assert_eq!(processes_of(&repo.path), [""; 0]);
+    assert!(!repo.file(".guardian/mutate").exists(), "copies are left");
+    let kept = std::fs::read_to_string(repo.file(".guardian/mutants.txt")).expect("results");
+    assert!(kept.lines().count() > 1, "{kept}");
+
+    stopped_by(&repo, "KILL");
+    let output = repo.guardian(&["mutate", "--workers", "2", "src/base.zig"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(processes_of(&repo.path), [""; 0]);
+    assert!(!repo.file(".guardian/mutate").exists(), "copies are left");
+    let log = std::fs::read_to_string(repo.file(".guardian/steps/mutate.log")).expect("a log");
+    assert!(log.contains("(kept)"), "{log}");
+    // Where two binaries catch a mutant, which one decides depends on their times.
+    let outcome = |line: &str| {
+        let line = line.replace(" (kept)", "");
+        line.split_once(" by ")
+            .map_or(line.clone(), |(outcome, _)| outcome.to_owned())
+    };
+    let mut resumed: Vec<String> = log.lines().map(outcome).collect();
+
+    let whole = layered("whole");
+    let ran = whole.guardian(&["mutate", "--workers", "2", "src/base.zig"]);
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let results = std::fs::read_to_string(whole.file(".guardian/steps/mutate.log"));
+    let results = results.expect("a log");
+    let mut expected: Vec<String> = results.lines().map(outcome).collect();
+    resumed.sort();
+    expected.sort();
+    assert_eq!(resumed, expected);
 }
 
 /// A project from `guardian init zig` is lint clean and its tests pass.

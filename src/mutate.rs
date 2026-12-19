@@ -11,24 +11,42 @@
 //! - Mutants the project accepts as invisible, with a reason, aren't reported (`accepted`).
 //! - The fastest test command that works is used (`zig test src/root.zig` before
 //!   `zig build test`).
+//! - Test binaries are run directly, not through `zig build`, and only those that could notice
+//!   the mutant, quickest first, up to the first that fails (`languages::units`, `direct`).
 //! - A run counts as hung after a multiple of the baseline test time, not a fixed 10 minutes,
 //!   and the whole process group is killed, so no test process lingers.
+//! - Each result is kept as soon as it is known, for the next run (`saved`).
 //!
 //! A mutant that doesn't compile is reported as such and left out of the score: it says
 //! nothing about the tests.
 
 mod accepted;
 mod combined;
+mod direct;
+mod first_pass;
+mod probes;
+mod saved;
+mod session;
+
+pub use saved::replace;
 
 use crate::config;
 use crate::finding::Finding;
 use crate::git::{self, ChangedLines};
 use crate::languages;
+use crate::languages::units::{self, History, Log, Unit, Units};
+use crate::progress;
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{FileFindings, Show, append};
+use direct::{End, Limits};
+use probes::Needed;
+use saved::{Depends, Saved};
+use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,10 +62,14 @@ const CACHE_BYTES_MAX: u64 = 1024 * 1024 * 1024;
 /// A worker's cache gains a build of the tests with each mutant, so after this many it
 /// starts again from the clone.
 const MUTANTS_PER_CACHE: usize = 8;
+/// What the project's build has run with `CACHE`, kept inside it.
+const HISTORY: &str = ".guardian/cache/guardian-history.txt";
+/// Every mutant's result, as it came.
+const RESULTS_LOG: &str = ".guardian/steps/mutate.log";
 /// The unchanged project's test run, kept for when it fails.
 const BASELINE_LOG: &str = ".guardian/steps/mutate-baseline.log";
-/// A test run this many times slower than the baseline is taken to be a hang the mutant
-/// caused, and counts as caught.
+/// A whole test command this many times slower than the baseline is taken to be a hang the
+/// mutant caused, and counts as caught. A test binary by itself has `direct::Limits`.
 const TIMEOUT_FACTOR: u32 = 20;
 /// The shortest hang timeout: a mutant recompiles, which the baseline run may not have.
 const TIMEOUT_MIN: Duration = Duration::from_secs(60);
@@ -57,6 +79,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// and the compiler uses threads of its own: on 12 cores, 8 workers ran 7.7 times faster
 /// than 1, and 12 only a little faster again.
 const WORKERS_DEFAULT_MAX: usize = 8;
+/// How often removing a folder is tried.
+const REMOVES_MAX: usize = 20;
 /// More files than this in one project copy means the copy started in the wrong place.
 const COPY_FILES_MAX: usize = 100_000;
 
@@ -65,15 +89,83 @@ const COPY_FILES_MAX: usize = 100_000;
 pub struct Mutant {
     pub line: usize,
     pub column: usize,
-    /// Byte range of the original token.
+    /// Byte range of what it changes.
     pub start: usize,
     pub end: usize,
     pub original: String,
-    pub replacement: &'static str,
+    pub replacement: String,
+    pub kind: Kind,
     /// The first and last line of the function it is in, if any.
     pub function: Option<(usize, usize)>,
     /// The name of the function it is in, or `file`.
     pub owner: String,
+}
+
+/// What sort of change a mutant makes, for the hint on a survivor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    /// `<`, `<=`, `>` or `>=` swapped.
+    Comparison,
+    /// `==` and `!=` swapped.
+    Equality,
+    /// `and` and `or` swapped.
+    Logic,
+    /// An arithmetic operator, `+=` and `-=`, or `@max` and `@min` swapped.
+    Arithmetic,
+    /// `0` and `1`, or `true` and `false`, swapped.
+    Constant,
+    /// A `!` taken out of a condition.
+    Negation,
+    /// A statement taken out.
+    Statement,
+    /// A function's body replaced with a plain value of its return type.
+    DefaultReturn,
+    /// What `orelse` or `catch` does replaced with `unreachable`.
+    Unreachable,
+    /// What an `errdefer` does taken out.
+    Errdefer,
+    /// A number compared with moved by one.
+    Boundary,
+    /// One more turn of a loop over a range.
+    RangeEnd,
+    /// A `switch` prong taken out, so that `else` handles its values.
+    Prong,
+}
+
+impl Kind {
+    /// What a survivor of this kind says is missing from the tests.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Kind::Comparison | Kind::Boundary => "no test uses the exact boundary value",
+            Kind::Equality => "no test separates the two cases",
+            Kind::Logic => "no test has one condition true and the other false",
+            Kind::Arithmetic => {
+                "no test uses values where the result differs (try non-zero, non-one)"
+            }
+            Kind::Constant => "no test checks this starting value",
+            Kind::Negation => "no test has this condition both true and false",
+            Kind::Statement => "no test sees this line's effect",
+            Kind::DefaultReturn => "no test checks this function's result or effect",
+            Kind::Unreachable => "no test reaches the null or error path",
+            Kind::Errdefer => {
+                "no test fails after allocating here, or the allocator doesn't check leaks"
+            }
+            Kind::RangeEnd => "no test checks how many times the loop runs",
+            Kind::Prong => "no test reaches this prong with a value `else` handles differently",
+        }
+    }
+
+    /// Whether the change can leave a name unused, which Zig rejects before it compiles.
+    pub fn can_orphan(self) -> bool {
+        matches!(
+            self,
+            Kind::Statement
+                | Kind::DefaultReturn
+                | Kind::Unreachable
+                | Kind::Errdefer
+                | Kind::Prong
+        )
+    }
 }
 
 /// A file to mutate: its path relative to the build root, its text, and its mutants.
@@ -84,6 +176,16 @@ pub struct Target {
     pub mutants: Vec<Mutant>,
 }
 
+impl Target {
+    fn copy(&self) -> Target {
+        Target {
+            path: self.path.clone(),
+            text: self.text.clone(),
+            mutants: self.mutants.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Caught,
@@ -92,12 +194,27 @@ enum Outcome {
     TimedOut,
 }
 
+/// What became of a mutant, and which test binary decided it, when one did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    outcome: Outcome,
+    by: Option<String>,
+}
+
+impl Verdict {
+    fn of(outcome: Outcome) -> Verdict {
+        Verdict { outcome, by: None }
+    }
+}
+
 /// What mutation testing found in one file.
 #[derive(Debug, Default)]
 pub struct Tally {
     pub path: String,
     pub caught: usize,
     pub no_compile: usize,
+    /// Mutants dropped before building, since the compiler's first pass rejects them.
+    pub left_out: usize,
     pub survivors: Vec<Mutant>,
     /// The caught mutants, to find entries of the accepted list that are now caught.
     pub caught_mutants: Vec<Mutant>,
@@ -116,6 +233,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
     let build_root = project.build_root(&cwd);
+    let _watch = progress::Watch::begin(&project.root)?;
+    let _step = progress::Step::start("mutate");
     let changed = match &options.changed {
         Some(base) => Some(git::changed(&project.root, base, &[".".to_owned()])?),
         None => None,
@@ -141,12 +260,13 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         paths = changed.keys().cloned().collect();
     }
     let language = languages::language_for(&build_root, languages::Step::Mutation)?;
-    let targets = targets(&project, &build_root, language, &paths, changed.as_ref());
+    let targets = targets(&project, &build_root, language, &paths, changed.as_ref())?;
     let tallies = run(
         language,
         &build_root,
         &targets,
         options.workers.unwrap_or_else(default_workers),
+        !options.paths.is_empty(),
     )?;
     let (summary, files) = summarize(&project, &build_root, &targets, &tallies)?;
     let rendered = crate::report::render(registry, &files, Show::Suggestions, None);
@@ -196,7 +316,8 @@ pub fn targets(
     language: Language,
     paths: &[String],
     changed: Option<&std::collections::BTreeMap<String, ChangedLines>>,
-) -> Vec<Target> {
+) -> Result<Vec<Target>, String> {
+    let skipped = skipped_calls(build_root)?;
     let mut targets = Vec::new();
     for path in paths {
         // Only the build's own language: its tests can't notice changes to other files.
@@ -211,6 +332,11 @@ pub fn targets(
             continue; // Deleted since the base.
         };
         let mut mutants = languages::mutants(language, &text);
+        mutants.retain(|mutant| {
+            mutant.kind != Kind::Statement
+                || !languages::callee(language, &mutant.original)
+                    .is_some_and(|callee| skipped.iter().any(|name| is_call_to(&callee, name)))
+        });
         if let Some(lines) = changed.and_then(|changed| changed.get(path)) {
             mutants.retain(|mutant| touches_change(mutant, lines));
         }
@@ -225,7 +351,110 @@ pub fn targets(
             mutants,
         });
     }
-    targets
+    Ok(targets)
+}
+
+/// Calls that only make things faster or say what happens: no test can see one taken out.
+const SKIP_CALLS_DEFAULT: [&str; 8] = [
+    "ensureTotalCapacity",
+    "ensureTotalCapacityPrecise",
+    "ensureUnusedCapacity",
+    "log.debug",
+    "log.info",
+    "log.warn",
+    "log.err",
+    "debug.print",
+];
+
+/// The calls that aren't taken out: the defaults, unless `[mutate] skip_calls_defaults =
+/// false`, and those in `[mutate] skip_calls`.
+fn skipped_calls(build_root: &Path) -> Result<Vec<String>, String> {
+    let wrong =
+        |name: &str, what: &str| format!("{}: `[mutate] {name}` must be {what}", config::FILE);
+    let defaults = match config::nearest(build_root, "mutate", "skip_calls_defaults")? {
+        None => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| wrong("skip_calls_defaults", "true or false"))?,
+    };
+    let mut names: Vec<String> = if defaults {
+        SKIP_CALLS_DEFAULT
+            .iter()
+            .map(|&name| name.to_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(value) = config::nearest(build_root, "mutate", "skip_calls")? {
+        let listed: Option<Vec<String>> = value.as_array().and_then(|entries| {
+            entries
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        });
+        names.extend(listed.ok_or_else(|| wrong("skip_calls", "a list of names"))?);
+    }
+    Ok(names)
+}
+
+/// Whether a call to `callee`, such as `std.log.debug`, is one that `name` names: by its last
+/// part when `name` has no dot, and by its last parts when it has, as `log.debug` does.
+fn is_call_to(callee: &str, name: &str) -> bool {
+    if name.contains('.') {
+        callee == name || callee.ends_with(&format!(".{name}"))
+    } else {
+        callee.rsplit('.').next() == Some(name)
+    }
+}
+
+/// The targets with no mutants left in the files that only tests use: a change there tests the
+/// tests, not the product. Which files those are needs the build's module roots, which `zig
+/// build` names in its compile commands; without them every file is kept.
+fn without_tests(
+    language: Language,
+    build_root: &Path,
+    targets: &[Target],
+    chosen: &Chosen,
+) -> Result<Vec<Target>, String> {
+    let Ok(units) = &chosen.units else {
+        return Ok(targets.iter().map(Target::copy).collect());
+    };
+    let project = Project::containing(build_root);
+    let prefix = project
+        .relative(build_root)
+        .unwrap_or_else(|| ".".to_owned());
+    let files: Vec<(String, String)> = project
+        .sources(&[prefix])?
+        .iter()
+        .filter_map(|path| {
+            let absolute = project.root.join(path);
+            let relative = absolute.strip_prefix(build_root).ok()?;
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            Some((relative, std::fs::read_to_string(&absolute).ok()?))
+        })
+        .collect();
+    let roots = units.module_roots(build_root);
+    let support = languages::test_support(language, &files, &roots);
+    let mut left = Vec::new();
+    let kept = targets
+        .iter()
+        .map(|target| {
+            let mut kept = target.copy();
+            if support.contains(&target.path) && !target.mutants.is_empty() {
+                left.push(target.path.as_str());
+                kept.mutants.clear();
+            }
+            kept
+        })
+        .collect();
+    if !left.is_empty() {
+        eprintln!(
+            "guardian: only tests use {}, so {} not mutated",
+            left.join(", "),
+            if left.len() == 1 { "it is" } else { "they are" }
+        );
+    }
+    Ok(kept)
 }
 
 /// A mutant counts as changed code when its function overlaps a changed line, or, outside
@@ -246,55 +475,121 @@ fn touches_change(mutant: &Mutant, lines: &ChangedLines) -> bool {
 pub fn run(
     language: Language,
     build_root: &Path,
-    targets: &[Target],
+    given: &[Target],
     workers: usize,
+    keeps_tests: bool,
 ) -> Result<Vec<Tally>, String> {
-    let mut tallies: Vec<Tally> = targets
+    let mut tallies: Vec<Tally> = given
         .iter()
         .map(|target| Tally {
             path: target.path.clone(),
             ..Tally::default()
         })
         .collect();
-    if targets.iter().all(|target| target.mutants.is_empty()) {
+    if given.iter().all(|target| target.mutants.is_empty()) {
         return Ok(tallies);
     }
-    let files: Vec<String> = targets
+    let files: Vec<String> = given
         .iter()
         .filter(|target| !target.mutants.is_empty())
         .map(|target| target.path.clone())
         .collect();
     let lock = lock(build_root)?
         .ok_or_else(|| format!("another mutation run is using {}", build_root.display()))?;
+    if build_root.join(WORK_ROOT).is_dir() {
+        stop_in_copies(build_root);
+    }
     remove_copies(build_root);
+    progress::copies_in(Some(build_root.join(WORK_ROOT)));
     let cache = build_root.join(CACHE);
-    if is_larger(&cache, CACHE_BYTES_MAX) {
+    // Without its history, a pass in the cache would hide a test binary.
+    if is_larger(&cache, CACHE_BYTES_MAX) || !build_root.join(HISTORY).is_file() {
         remove_directory(&cache);
     }
+    progress::phase("running the unchanged tests", 0.0);
     let chosen = choose_command(language, build_root, &files)?;
-    let mut results = combined::run(language, build_root, targets, &chosen, workers);
+    let mut owned = if keeps_tests {
+        given.iter().map(Target::copy).collect()
+    } else {
+        without_tests(language, build_root, given, &chosen)?
+    };
+    progress::phase("leaving out mutants that can't compile", 0.0);
+    let left_out = first_pass::drop_failing(language, build_root, &mut owned);
+    for (tally, count) in tallies.iter_mut().zip(left_out) {
+        tally.left_out = count;
+    }
+    let targets = owned.as_slice();
+    // Counted once the files that only tests use, and what can't compile, are left out.
+    progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
+    let depends = match &chosen.units {
+        Ok(units) => {
+            if let Some(other) = units.others.first() {
+                eprintln!(
+                    "guardian: the test command also runs `{other}`, so survivors are checked \
+                     with the whole command"
+                );
+            }
+            Depends::On(units.clone())
+        }
+        Err(reason) => {
+            eprintln!("guardian: each mutant runs the whole test command: {reason}");
+            Depends::Everything(hash_everything(language, build_root))
+        }
+    };
+    let saved = Saved::open(build_root, &saved::identity(&chosen.command), depends);
+    let recorder = Recorder::new(build_root, &saved);
+    let mut results: combined::Results = targets
+        .iter()
+        .map(|target| {
+            let known = |mutant| saved.get(&target.path, mutant);
+            target.mutants.iter().map(known).collect()
+        })
+        .collect();
+    for (target, verdicts) in targets.iter().zip(&results) {
+        for (mutant, verdict) in target.mutants.iter().zip(verdicts) {
+            if let Some(verdict) = verdict {
+                recorder.reused(target, mutant, verdict);
+            }
+        }
+    }
+    let ran = combined::run(
+        language,
+        build_root,
+        targets,
+        &chosen,
+        workers,
+        &recorder,
+        &mut results,
+    );
     let jobs: Vec<(usize, usize)> = results
         .iter()
         .enumerate()
-        .flat_map(|(file, outcomes)| {
-            outcomes
+        .flat_map(|(file, verdicts)| {
+            verdicts
                 .iter()
                 .enumerate()
-                .filter(|(_, outcome)| outcome.is_none())
+                .filter(|(_, verdict)| verdict.is_none())
                 .map(move |(mutant, _)| (file, mutant))
         })
         .collect();
     if !jobs.is_empty() {
-        for (index, outcome) in run_alone(language, build_root, targets, &jobs, &chosen, workers)? {
+        let alone = Alone {
+            language,
+            build_root,
+            chosen: &chosen,
+            limits: ran.limits,
+            unnoticed: ran.unnoticed,
+        };
+        for (index, verdict) in alone.run(targets, &jobs, workers, &recorder)? {
             let (file, mutant) = jobs[index];
-            results[file][mutant] = Some(outcome);
+            results[file][mutant] = Some(verdict);
         }
     }
-    for (file, outcomes) in results.iter().enumerate() {
+    for (file, verdicts) in results.iter().enumerate() {
         let tally = &mut tallies[file];
-        for (mutant, outcome) in outcomes.iter().enumerate() {
+        for (mutant, verdict) in verdicts.iter().enumerate() {
             let mutant = targets[file].mutants[mutant].clone();
-            match outcome.expect("every mutant ran") {
+            match verdict.as_ref().expect("every mutant ran").outcome {
                 Outcome::Caught | Outcome::TimedOut => {
                     tally.caught += 1;
                     tally.caught_mutants.push(mutant);
@@ -305,8 +600,78 @@ pub fn run(
         }
     }
     remove_copies(build_root);
+    progress::copies_in(None);
     drop(lock);
     Ok(tallies)
+}
+
+/// A hash of every file that could change a result when the tests can only be run whole: the
+/// project's, and those of the dependencies beside it.
+fn hash_everything(language: Language, build_root: &Path) -> String {
+    let mut hash = units::hash_folder(build_root);
+    for path in languages::outside_dependencies(language, build_root) {
+        hash.push_str(&units::hash_folder(&build_root.join(path)));
+    }
+    hash
+}
+
+/// Where results go as they come: the kept ones, the log, and the progress.
+struct Recorder<'a> {
+    saved: &'a Saved,
+    log: Option<Mutex<std::fs::File>>,
+}
+
+impl Recorder<'_> {
+    fn new<'a>(build_root: &Path, saved: &'a Saved) -> Recorder<'a> {
+        let path = build_root.join(RESULTS_LOG);
+        let parent = path.parent().expect("the log is in a folder");
+        let log = std::fs::create_dir_all(parent).and_then(|()| std::fs::File::create(&path));
+        if let Err(error) = &log {
+            eprintln!("guardian: {}: {error}", path.display());
+        }
+        Recorder {
+            saved,
+            log: log.ok().map(Mutex::new),
+        }
+    }
+
+    /// A final result, just found.
+    fn found(&self, target: &Target, mutant: &Mutant, verdict: &Verdict) {
+        self.saved.put(&target.path, mutant, verdict);
+        self.note(target, mutant, verdict, false);
+    }
+
+    /// One kept from an earlier run.
+    fn reused(&self, target: &Target, mutant: &Mutant, verdict: &Verdict) {
+        self.note(target, mutant, verdict, true);
+    }
+
+    fn note(&self, target: &Target, mutant: &Mutant, verdict: &Verdict, is_reused: bool) {
+        let shown = format!("{}:{}: {}", target.path, mutant.line, describe(mutant));
+        if let Some(log) = &self.log {
+            let by = verdict.by.as_deref().unwrap_or("-");
+            let kept = if is_reused { " (kept)" } else { "" };
+            let line = format!(
+                "{}:{}:{}: {}: {} by {by}{kept}\n",
+                target.path,
+                mutant.line,
+                mutant.column,
+                describe(mutant),
+                label(verdict.outcome)
+            );
+            let mut log = log.lock().expect("no writer panics");
+            if let Err(error) = log.write_all(line.as_bytes()) {
+                eprintln!("guardian: {RESULTS_LOG}: {error}");
+            }
+        }
+        let kind = match verdict.outcome {
+            Outcome::Caught => progress::Kind::Caught,
+            Outcome::Survived => progress::Kind::Survived,
+            Outcome::NoCompile => progress::Kind::NoCompile,
+            Outcome::TimedOut => progress::Kind::TimedOut,
+        };
+        progress::result(kind, &shown, is_reused);
+    }
 }
 
 /// The lock on `WORK_ROOT`, or None when another run holds it.
@@ -327,12 +692,26 @@ fn lock(build_root: &Path) -> Result<Option<std::fs::File>, String> {
 /// Removes the copies of a run that was killed before it could. Cheap when there are none, so
 /// the hooks call it.
 pub fn remove_leftovers(build_root: &Path) {
+    crate::process::stop_leftovers(&Project::containing(build_root).root);
     if !build_root.join(WORK_ROOT).is_dir() {
         return;
     }
     // Without the lock, a run may be using them; the next call tries again.
     if let Ok(Some(_lock)) = lock(build_root) {
+        stop_in_copies(build_root);
         remove_copies(build_root);
+    }
+}
+
+/// Stops what still builds or tests in copies that no run holds. Their cache is inside
+/// `WORK_ROOT`, where only guardian puts one, so whoever has it in the environment is guardian's.
+fn stop_in_copies(build_root: &Path) {
+    let cache = build_root.join(WORK_ROOT).join("");
+    for (name, place) in languages::cache_environment(Language::Zig, &cache) {
+        let killed = crate::process::kill_marked(&format!(" {name}={}", place.display()));
+        if killed > 0 {
+            eprintln!("guardian: stopped {killed} process(es) that a killed run left behind");
+        }
     }
 }
 
@@ -358,81 +737,268 @@ fn is_larger(directory: &Path, bytes: u64) -> bool {
     true // Too many folders to count.
 }
 
-/// Runs each job by itself, each worker in its own copy: writes the mutant, runs the tests
-/// and puts the file back. Returns each job's place in `jobs` with its outcome.
-fn run_alone(
+/// Mutants that run by themselves, in the plain code.
+struct Alone<'a> {
     language: Language,
-    build_root: &Path,
-    targets: &[Target],
-    jobs: &[(usize, usize)],
-    (command, timeout): &Chosen,
-    workers: usize,
-) -> Result<Vec<(usize, Outcome)>, String> {
-    let workers = workers.clamp(1, jobs.len());
-    let names: Vec<String> = (0..workers).map(|worker| worker.to_string()).collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let copies = make_copies(language, build_root, &names)?;
-    eprintln!(
-        "guardian: {} mutant(s) one by one, {workers} worker(s)",
-        jobs.len()
-    );
-    let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    let outcomes = std::thread::scope(|scope| {
-        let handles: Vec<_> = copies
-            .iter()
-            .map(|copy| {
-                scope.spawn(|| {
-                    let mut finished: Vec<(usize, Outcome)> = Vec::new();
-                    for _ in 0..jobs.len() {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(file, mutant)) = jobs.get(index) else {
-                            break;
-                        };
-                        if !finished.is_empty() && finished.len().is_multiple_of(MUTANTS_PER_CACHE)
-                        {
-                            let cache = languages::copy_cache(language, copy);
-                            remove_directory(&cache);
-                            clone_cache(&build_root.join(CACHE), &cache);
-                        }
-                        let target = &targets[file];
-                        let mutant = &target.mutants[mutant];
-                        let outcome = run_mutant(language, copy, target, mutant, command, *timeout);
-                        let count = done.fetch_add(1, Ordering::Relaxed) + 1;
-                        eprintln!(
-                            "[{count}/{}] {}:{}: {}: {}",
-                            jobs.len(),
-                            target.path,
-                            mutant.line,
-                            describe(mutant),
-                            label(outcome)
-                        );
-                        finished.push((index, outcome));
-                    }
-                    finished
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("a mutation worker doesn't panic"))
-            .collect::<Vec<_>>()
-    });
-    assert_eq!(outcomes.len(), jobs.len());
-    Ok(outcomes)
+    build_root: &'a Path,
+    chosen: &'a Chosen,
+    /// How long each test binary may take, for those whose unchanged run was timed.
+    limits: BTreeMap<String, Limits>,
+    unnoticed: combined::Unnoticed,
 }
 
-/// The change, as `a` -> `b`, or the statement taken out.
-fn describe(mutant: &Mutant) -> String {
-    if mutant.replacement.is_empty() {
-        format!("`{}` taken out", mutant.original)
-    } else {
-        format!("`{}` -> `{}`", mutant.original, mutant.replacement)
+impl Alone<'_> {
+    /// Runs each job by itself, each worker in its own copy: writes the mutant, runs the tests
+    /// and puts the file back. Returns each job's place in `jobs` with its verdict.
+    fn run(
+        &self,
+        targets: &[Target],
+        jobs: &[(usize, usize)],
+        workers: usize,
+        recorder: &Recorder<'_>,
+    ) -> Result<Vec<(usize, Verdict)>, String> {
+        let workers = workers.clamp(1, jobs.len());
+        eprintln!(
+            "guardian: {} mutant(s) one by one, {workers} worker(s)",
+            jobs.len()
+        );
+        let names: Vec<String> = (0..workers).map(|worker| worker.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let copies = make_copies(self.language, self.build_root, &names)?;
+        progress::phase("finding which test binaries use what is left", 0.0);
+        let needed = match &self.chosen.units {
+            Ok(units) if units.others.is_empty() => {
+                probes::needed(self, units, &copies, targets, jobs)
+            }
+            Ok(_) | Err(_) => vec![Needed::All; jobs.len()],
+        };
+        let proven = needed.iter().filter(|&needed| *needed == Needed::Proven);
+        let proven = proven.count();
+        if proven > 0 {
+            eprintln!(
+                "guardian: {proven} of them survived the combined build and nothing runs them \
+                 while compiling, so they aren't compiled again (`[mutate] recheck`)"
+            );
+        }
+        let work = u32::try_from(jobs.len() - proven).map_or(0.0, f64::from);
+        progress::later(0.0);
+        progress::phase("running the rest one by one", work);
+        let next = AtomicUsize::new(0);
+        let verdicts = std::thread::scope(|scope| {
+            let handles: Vec<_> = copies
+                .iter()
+                .map(|copy| {
+                    scope.spawn(|| {
+                        let mut finished: Vec<(usize, Verdict)> = Vec::new();
+                        for _ in 0..jobs.len() {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(file, mutant)) = jobs.get(index) else {
+                                break;
+                            };
+                            if !finished.is_empty()
+                                && finished.len().is_multiple_of(MUTANTS_PER_CACHE)
+                            {
+                                let cache = languages::copy_cache(self.language, copy);
+                                remove_directory(&cache);
+                                clone_cache(&self.build_root.join(CACHE), &cache);
+                            }
+                            let target = &targets[file];
+                            let mutant = &target.mutants[mutant];
+                            let verdict = self.run_mutant(copy, target, mutant, &needed[index]);
+                            recorder.found(target, mutant, &verdict);
+                            if needed[index] != Needed::Proven {
+                                progress::worked(1.0);
+                            }
+                            finished.push((index, verdict));
+                        }
+                        finished
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("a mutation worker doesn't panic"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(verdicts.len(), jobs.len());
+        Ok(verdicts)
+    }
+
+    /// Writes one mutant into the worker's copy, runs the tests there, and puts the file back.
+    fn run_mutant(
+        &self,
+        copy: &Path,
+        target: &Target,
+        mutant: &Mutant,
+        needed: &Needed,
+    ) -> Verdict {
+        if *needed == Needed::Proven {
+            return Verdict::of(Outcome::Survived);
+        }
+        let path = copy.join(&target.path);
+        let mutated = format!(
+            "{}{}{}",
+            &target.text[..mutant.start],
+            mutant.replacement,
+            &target.text[mutant.end..]
+        );
+        if std::fs::write(&path, mutated).is_err() {
+            return Verdict::of(Outcome::NoCompile);
+        }
+        let verdict = match &self.chosen.units {
+            Ok(units) if units.others.is_empty() => {
+                self.run_units(copy, units, &target.path, needed)
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let verdict = verdict.unwrap_or_else(|| {
+            let errors = copy.with_extension("stderr");
+            let (command, timeout) = (&self.chosen.command, self.chosen.timeout);
+            let (outcome, _) = run_tests(self.language, copy, command, timeout, None, &errors);
+            Verdict::of(outcome)
+        });
+        if let Err(error) = std::fs::write(&path, &target.text) {
+            eprintln!("guardian: couldn't restore {}: {error}", path.display());
+        }
+        verdict
+    }
+
+    /// Compiles and runs what holds the changed file, or of those only the `needed` ones, lowest
+    /// layer first, up to the first that notices. None when one can't be run this way.
+    fn run_units(
+        &self,
+        copy: &Path,
+        units: &Units,
+        path: &str,
+        needed: &Needed,
+    ) -> Option<Verdict> {
+        let mut holding: Vec<&Unit> = units
+            .holding(path)
+            .filter(|unit| match needed {
+                Needed::All => true,
+                Needed::Only(names) => names.contains(&unit.name),
+                Needed::Proven => false,
+            })
+            .collect();
+        holding.sort_by_key(|unit| unit.size());
+        for unit in holding {
+            let binary = copy.with_extension("test");
+            let compile = in_copy(
+                self.language,
+                self.build_root,
+                copy,
+                &unit.compile_to(&binary),
+            );
+            let errors = copy.with_extension("stderr");
+            let timeout = self.chosen.timeout;
+            let mut command = compile.command(copy);
+            let (outcome, _) = run_command(self.language, copy, &mut command, timeout, &errors);
+            match outcome {
+                Outcome::Survived => {}
+                Outcome::NoCompile | Outcome::TimedOut => return Some(Verdict::of(outcome)),
+                Outcome::Caught => return None, // It failed, but not at the project's code.
+            }
+            let limits = self.limits.get(&unit.name).copied();
+            let limits = limits.unwrap_or_else(|| Limits::same(timeout));
+            for run in &unit.runs {
+                let mut run = in_copy(self.language, self.build_root, copy, run);
+                run.argv[0] = binary.to_string_lossy().into_owned();
+                let run = run.direct(self.chosen.seeds[1]);
+                let noticed = match direct::run(&mut run.command(copy), limits, true).end {
+                    End::Passed => continue,
+                    End::Failed => Outcome::Caught,
+                    End::TimedOut => Outcome::TimedOut,
+                    End::NotRun(_) => return None,
+                };
+                return Some(Verdict {
+                    outcome: noticed,
+                    by: Some(unit.name.clone()),
+                });
+            }
+        }
+        Some(Verdict::of(Outcome::Survived))
     }
 }
 
-/// A test command, and how long one run of it may take.
-type Chosen = (Vec<String>, Duration);
+/// A command of the build in `build_root`, with its cache in `CACHE`, as the copy's own build
+/// would run it.
+fn in_copy(
+    language: Language,
+    build_root: &Path,
+    copy: &Path,
+    command: &units::Invocation,
+) -> units::Invocation {
+    let cache = languages::copy_cache(language, copy);
+    let shown = cache.strip_prefix(copy).unwrap_or(&cache);
+    command
+        .moved(&build_root.join(CACHE), &cache)
+        .moved(Path::new(CACHE), shown)
+        .moved(build_root, Path::new("\0")) // So that a copy's own path isn't moved again.
+        .moved(
+            Path::new("\0/.guardian/mutate"),
+            &build_root.join(WORK_ROOT),
+        )
+        .moved(Path::new("\0"), copy)
+}
+
+/// The change, as `a` -> `b`, or what was taken out.
+fn describe(mutant: &Mutant) -> String {
+    match mutant.kind {
+        Kind::DefaultReturn => {
+            // What is left once the parameters are discarded.
+            let value: Vec<&str> = mutant
+                .replacement
+                .split_terminator(';')
+                .map(str::trim)
+                .filter(|statement| !statement.is_empty() && !statement.starts_with("_ ="))
+                .collect();
+            let value = match value.as_slice() {
+                [] => "{}".to_owned(),
+                statements => format!("{};", statements.join("; ")),
+            };
+            format!("body of `{}` -> `{value}`", mutant.owner)
+        }
+        Kind::Unreachable | Kind::Errdefer | Kind::RangeEnd => {
+            let original = mutant.original.lines().next().unwrap_or_default().trim();
+            let more = if mutant.original.contains('\n') {
+                " ..."
+            } else {
+                ""
+            };
+            format!("`{original}{more}` -> `{}`", mutant.replacement)
+        }
+        Kind::Comparison
+        | Kind::Equality
+        | Kind::Logic
+        | Kind::Arithmetic
+        | Kind::Constant
+        | Kind::Negation
+        | Kind::Statement
+        | Kind::Boundary
+        | Kind::Prong => {
+            if mutant.replacement.is_empty() {
+                format!("`{}` taken out", mutant.original)
+            } else {
+                format!("`{}` -> `{}`", mutant.original, mutant.replacement)
+            }
+        }
+    }
+}
+
+/// A test command that passes on the unchanged project.
+struct Chosen {
+    command: Vec<String>,
+    /// How long one run of it may take.
+    timeout: Duration,
+    /// Its test binaries, or why they can't be run without it.
+    units: Result<Units, String>,
+    /// For the tests' random numbers: new each run, as `zig build` has them, and the same for
+    /// every mutant. One that the first doesn't catch is tried with the second, since a test of
+    /// random inputs can miss it by bad luck.
+    seeds: [u32; 2],
+    /// Whether one that `probes::Needed::Proven` describes counts as a survivor as it is.
+    skips_proven: bool,
+}
 
 fn label(outcome: Outcome) -> &'static str {
     match outcome {
@@ -452,6 +1018,7 @@ fn choose_command(
     build_root: &Path,
     files: &[String],
 ) -> Result<Chosen, String> {
+    let skips_proven = skips_proven(build_root)?;
     let mut last_error = String::new();
     let log = build_root.join(BASELINE_LOG);
     let commands = match configured_command(build_root)? {
@@ -460,9 +1027,11 @@ fn choose_command(
     };
     for command in commands {
         let started = Instant::now();
-        let mut process = Command::new(&command[0]);
+        let shown = units::verbose(&command);
+        let mut history = read_history(build_root);
+        let mut process = Command::new(&shown[0]);
         process
-            .args(&command[1..])
+            .args(&shown[1..])
             .envs(languages::cache_environment(
                 language,
                 &build_root.join(CACHE),
@@ -470,10 +1039,24 @@ fn choose_command(
             .current_dir(build_root);
         let ended = crate::process::run_logged(&mut process, &log, crate::process::idle_limit());
         let elapsed = started.elapsed();
-        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let ran = Log::read(&written);
+        history.add(&ran);
+        write_history(build_root, &history);
+        let output = units::without_commands(&written);
         match ended {
             crate::process::Ended::Exited(status) if status.success() => {
-                return Ok((command, (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN)));
+                let units = units::units(build_root, &command, &ran, &history);
+                let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+                let seed = since.subsec_nanos();
+                return Ok(Chosen {
+                    command,
+                    timeout: (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN),
+                    units,
+                    // A test can count up from its seed, so the second is far from the first.
+                    seeds: [seed, seed ^ 0x5555_5555],
+                    skips_proven,
+                });
             }
             crate::process::Ended::Exited(_) => {}
             crate::process::Ended::Silent(_) => {
@@ -501,60 +1084,46 @@ fn choose_command(
     ))
 }
 
+/// What builds with the cache have run. It is taken away until the next build has ended, so
+/// that one that is killed leaves none, and the cache is made anew.
+fn read_history(build_root: &Path) -> History {
+    let path = build_root.join(HISTORY);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Err(error) = std::fs::remove_file(&path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("guardian: {}: {error}", path.display());
+    }
+    History::parse(&text)
+}
+
+fn write_history(build_root: &Path, history: &History) {
+    if let Err(error) = replace(&build_root.join(HISTORY), &history.text()) {
+        eprintln!("guardian: {HISTORY}: {error}");
+    }
+}
+
 /// The test command for mutation testing that the nearest `guardian.toml` names, as
 /// `[mutate] test = ["zig", "build", "unit"]`. A project whose usual test step also lints or
 /// checks formatting names one that only runs the tests: those checks would see mutants.
 pub fn configured_command(build_root: &Path) -> Result<Option<Vec<String>>, String> {
-    let Some(folder) = build_root
-        .ancestors()
-        .find(|folder| folder.join(config::FILE).is_file())
-    else {
-        return Ok(None);
-    };
-    let table = config::read(folder)?;
-    let Some(words) = table.get("mutate").and_then(|mutate| mutate.get("test")) else {
-        return Ok(None);
-    };
-    let command: Option<Vec<String>> = words.as_array().and_then(|parts| {
-        parts
-            .iter()
-            .map(|part| part.as_str().map(str::to_owned))
-            .collect()
-    });
-    match command {
-        Some(command) if !command.is_empty() => Ok(Some(command)),
-        _ => Err(format!(
-            "{}: `[mutate] test` must be a list of words, such as [\"zig\", \"build\", \"unit\"]",
-            config::FILE
-        )),
-    }
+    config::test_command(build_root, "mutate")
 }
 
-/// Writes one mutant into the worker's copy, runs the tests there, and puts the file back.
-fn run_mutant(
-    language: Language,
-    copy: &Path,
-    target: &Target,
-    mutant: &Mutant,
-    command: &[String],
-    timeout: Duration,
-) -> Outcome {
-    let path = copy.join(&target.path);
-    let mutated = format!(
-        "{}{}{}",
-        &target.text[..mutant.start],
-        mutant.replacement,
-        &target.text[mutant.end..]
-    );
-    if std::fs::write(&path, mutated).is_err() {
-        return Outcome::NoCompile;
+/// Which mutants that survived the combined build are run again in plain code, from
+/// `[mutate] recheck`: only the `"unproven"` ones, as when it isn't set, or `"all"` of them.
+fn skips_proven(build_root: &Path) -> Result<bool, String> {
+    match config::nearest(build_root, "mutate", "recheck")? {
+        None => Ok(true),
+        Some(value) => match value.as_str() {
+            Some("all") => Ok(false),
+            Some("unproven") => Ok(true),
+            Some(_) | None => Err(format!(
+                "{}: `[mutate] recheck` must be \"all\" or \"unproven\"",
+                config::FILE
+            )),
+        },
     }
-    let errors = copy.with_extension("stderr");
-    let (outcome, _) = run_tests(language, copy, command, timeout, None, &errors);
-    if let Err(error) = std::fs::write(&path, &target.text) {
-        eprintln!("guardian: couldn't restore {}: {error}", path.display());
-    }
-    outcome
 }
 
 /// Runs the tests with a time limit, and `variable` set if given. Standard error goes to
@@ -568,19 +1137,27 @@ fn run_tests(
     variable: Option<(&str, &str)>,
     errors: &Path,
 ) -> (Outcome, String) {
+    let mut process = Command::new(&command[0]);
+    process.args(&command[1..]).envs(variable).current_dir(copy);
+    run_command(language, copy, &mut process, timeout, errors)
+}
+
+fn run_command(
+    language: Language,
+    copy: &Path,
+    process: &mut Command,
+    timeout: Duration,
+    errors: &Path,
+) -> (Outcome, String) {
     let Ok(stderr_file) = std::fs::File::create(errors) else {
         return (Outcome::NoCompile, String::new());
     };
-    let mut process = Command::new(&command[0]);
     process
-        .args(&command[1..])
         .envs(languages::copy_environment(language, copy))
-        .envs(variable)
-        .current_dir(copy)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_file);
-    crate::process::new_process_group(&mut process);
-    let Ok(mut child) = process.spawn() else {
+    let Ok(mut child) = crate::process::spawn(process) else {
         return (Outcome::NoCompile, String::new());
     };
     let started = Instant::now();
@@ -608,7 +1185,7 @@ fn loop_until_exit(
 ) -> Option<std::process::ExitStatus> {
     let polls = timeout.as_millis() / POLL_INTERVAL.as_millis() + 1;
     for _ in 0..polls {
-        match child.try_wait() {
+        match crate::process::poll(child) {
             Ok(Some(status)) => return Some(status),
             Ok(None) if started.elapsed() < timeout => std::thread::sleep(POLL_INTERVAL),
             Ok(None) | Err(_) => return None,
@@ -698,7 +1275,7 @@ pub fn clone_cache(source: &Path, target: &Path) {
     } else {
         command.args(["-R", "--reflink=auto"]);
     }
-    let cloned = command.arg(source).arg(target).output();
+    let cloned = crate::process::output(command.arg(source).arg(target));
     if !cloned.is_ok_and(|output| output.status.success()) {
         eprintln!(
             "guardian: couldn't clone {}; that worker builds cold",
@@ -748,12 +1325,19 @@ fn remove_copies(build_root: &Path) {
     remove_directory(&build_root.join(WORK_ROOT));
 }
 
-fn remove_directory(directory: &Path) {
-    match std::fs::remove_dir_all(directory) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("guardian: couldn't remove {}: {error}", directory.display());
+/// Removes a folder, again if something was still writing to it.
+pub fn remove_directory(directory: &Path) {
+    let mut failed = None;
+    for _ in 0..REMOVES_MAX {
+        match std::fs::remove_dir_all(directory) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => failed = Some(error),
         }
-        Ok(()) | Err(_) => {}
+        std::thread::sleep(POLL_INTERVAL);
+    }
+    if let Some(error) = failed {
+        eprintln!("guardian: couldn't remove {}: {error}", directory.display());
     }
 }
 
@@ -791,6 +1375,12 @@ pub fn summarize(
                 format_args!("; {} did not compile", tally.no_compile),
             );
         }
+        if tally.left_out > 0 {
+            append(
+                &mut summary,
+                format_args!("; {} left out: wouldn't compile", tally.left_out),
+            );
+        }
         summary.push('\n');
         for mutant in &tally.caught_mutants {
             let entry = key(mutant);
@@ -808,8 +1398,9 @@ pub fn summarize(
             .iter()
             .map(|mutant| {
                 let message = format!(
-                    "{} survived: no test or assertion noticed. If none can, add `{}` to {} with the reason",
+                    "{} survived: {}. If no test can notice it, add `{}` to {} with the reason",
                     describe(mutant),
+                    mutant.kind.hint(),
                     key(mutant),
                     accepted::FILE
                 );
@@ -829,6 +1420,40 @@ pub fn summarize(
 mod tests {
     use super::*;
 
+    /// A name with a dot matches the end of the call's path; one without, its last part.
+    #[test]
+    fn calls_are_matched_by_their_last_parts() {
+        assert!(is_call_to(
+            "list.ensureTotalCapacity",
+            "ensureTotalCapacity"
+        ));
+        assert!(is_call_to("std.log.debug", "log.debug"));
+        assert!(is_call_to("log.debug", "log.debug"));
+        assert!(!is_call_to("catalog.debug", "log.debug"));
+        assert!(!is_call_to("std.log.debugger", "log.debug"));
+        assert!(!is_call_to("self.debug", "log.debug"));
+    }
+
+    /// The defaults apply unless turned off, and the project's names are added.
+    #[test]
+    fn skipped_calls_come_from_the_defaults_and_the_project() {
+        let dir = crate::testing::TempDir::new("skip-calls");
+        assert_eq!(skipped_calls(dir.path()).map(|names| names.len()), Ok(8));
+        dir.write(config::FILE, "[mutate]\nskip_calls = [\"prefetch\"]\n");
+        let names = skipped_calls(dir.path()).expect("the list reads");
+        assert_eq!(
+            (names.len(), names.last().map(String::as_str)),
+            (9, Some("prefetch"))
+        );
+        dir.write(
+            config::FILE,
+            "[mutate]\nskip_calls = [\"prefetch\"]\nskip_calls_defaults = false\n",
+        );
+        assert_eq!(skipped_calls(dir.path()), Ok(vec!["prefetch".to_owned()]));
+        dir.write(config::FILE, "[mutate]\nskip_calls = \"prefetch\"\n");
+        assert!(skipped_calls(dir.path()).is_err());
+    }
+
     fn mutant(line: usize, function: Option<(usize, usize)>) -> Mutant {
         Mutant {
             line,
@@ -836,7 +1461,8 @@ mod tests {
             start: 0,
             end: 1,
             original: "<".to_owned(),
-            replacement: "<=",
+            replacement: "<=".to_owned(),
+            kind: crate::mutate::Kind::Comparison,
             function,
             owner: "f".to_owned(),
         }
@@ -923,6 +1549,19 @@ mod tests {
         drop(held);
         remove_leftovers(dir.path());
         assert!(!copies.exists());
+    }
+
+    /// Survivors the combined build proves aren't run again, unless the project asks for all.
+    #[test]
+    fn recheck_defaults_to_the_unproven() {
+        let dir = crate::testing::TempDir::new("recheck");
+        assert_eq!(skips_proven(dir.path()), Ok(true));
+        dir.write(config::FILE, "[mutate]\nrecheck = \"all\"\n");
+        assert_eq!(skips_proven(dir.path()), Ok(false));
+        dir.write(config::FILE, "[mutate]\nrecheck = \"unproven\"\n");
+        assert_eq!(skips_proven(dir.path()), Ok(true));
+        dir.write(config::FILE, "[mutate]\nrecheck = \"some\"\n");
+        assert!(skips_proven(dir.path()).is_err());
     }
 
     #[test]

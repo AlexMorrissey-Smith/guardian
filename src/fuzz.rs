@@ -21,6 +21,7 @@ pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
+    let _watch = crate::progress::Watch::begin(&project.root)?;
     let mut report = String::new();
     let passed = run(&project, &project.build_root(&cwd), runs, &mut report)?;
     print!("{report}");
@@ -54,7 +55,8 @@ pub fn run(
         .map(|path| project.root.join(path))
         .filter_map(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)))
         .collect();
-    let commands = languages::fuzz_commands(language, &files, runs);
+    let configured = crate::config::test_command(build_root, "fuzz")?;
+    let commands = languages::fuzz_commands(language, configured, &files, runs);
     if commands.is_empty() {
         report.push_str("fuzz: none (no fuzz tests)\n");
         return Ok(true);
