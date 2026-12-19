@@ -13,6 +13,31 @@
 - **New dependencies are agreed first.**
 - **Exceptions to guardian's own rules.** `src/process.rs` has the only `unsafe` code: the system calls `signal` and `kill`, which Rust's standard library has no safe form of. `src/process.rs` and `src/progress.rs` each hold global state, the last signal and the progress so far, since a signal can come at any point. Two functions recurse, against R1: lowering a Zig function to steps (`src/languages/zig/flow.rs`) and reading LLVM types (`src/callgraph/ir.rs`) follow the nesting of their input, and each stops at a fixed depth. Rust's checks recurse too (R1): `syn`'s parser and its `Visit` walk, in `src/languages/rust/visitor.rs` and `errors.rs`, follow the nesting of the source. `lexer::nesting` refuses a file nested more than 512 deep before it is parsed, and the parse runs on a thread with a 64 MiB stack. `visitor.rs` has many small visitor functions with no assertions of their own (R5); the fixtures pin each check.
 
+
+### Approved exceptions
+
+guardian checks its own source, and `guardian.toml` names this list, so each `<ID> exception:` in guardian's code must have a row here. A folder approves every file in it.
+
+| ID  | Where | Why |
+| --- | ----- | --- |
+| R1  | `src/languages/zig/flow.rs`, `src/callgraph/ir.rs` | Lowering a Zig function and reading LLVM types follow the nesting of their input, and each stops at a fixed depth |
+| R1  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs` | `syn`'s `Visit` walk recurses; `lexer::nesting` refuses a file nested more than 512 deep, and the parse has a 64 MiB stack |
+| R2  | `src/process.rs`, `src/progress.rs`, `src/mutate/zig/direct.rs`, `src/mutate/zig/session.rs` | Loops that wait on a child, a deadline or the end of the command; each says what ends it |
+| R2  | `examples/dump.rs` | A walk of a finite syntax tree |
+| R3  | `src/`, `examples/`, `fuzz/fuzz_targets/`, `tests/` | guardian is a short-lived tool: it allocates what each file and command needs, and the system takes it back at exit. One file-wide comment in each file |
+| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs` | Small visitor hooks with no assertions of their own; the fixtures pin each check |
+| R6  | `src/process.rs`, `src/progress.rs` | The last signal, the groups to stop and the progress so far: a signal can come at any point |
+| R6  | `src/testing.rs`, `tests/cli.rs` | A counter, so each parallel test gets a directory of its own |
+| R6  | `fuzz/fuzz_targets/` | libFuzzer calls the target with no state, so the registry is read once into a global |
+| R6  | `templates/rust/tests/no_alloc.rs` | What `init rust` writes: a counting global allocator |
+| R9  | `src/process.rs` | `unsafe` for `signal` and `kill`, and a handler's address for `signal` |
+| R9  | `templates/rust/tests/no_alloc.rs` | `GlobalAlloc` works in raw pointers; it only forwards to `System` |
+| R10 | `src/languages/zig/checks.rs` | Clippy's `similar_names`: caller and callee are the two ends of a call |
+| R15 | `src/languages/zig/syntax.rs` | Clippy's `struct_excessive_bools`: each flag is a separate fact about a signature |
+| R16 | `src/process.rs` | An `as` cast is the only way to a handler's address |
+
+R4 (functions over 60 lines) and R5 (assertion density) are in `guardian-baseline.txt` instead: splitting 29 functions and adding assertions to 64 is work of its own, and the baseline only lets their count fall.
+
 ## Speed budgets
 
 Feedback has to be fast enough that nobody waits for it. Each check runs at the point where it's cheap enough.

@@ -1,5 +1,8 @@
 //! The project being checked: its root, whether it opted in to guardian's hooks, and its
 //! source files. Paths inside guardian are relative to the root, with `/` separators.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::git;
 use crate::languages;
@@ -102,11 +105,20 @@ impl Project {
         })
     }
 
+    /// Whether the root-relative `path` is in a folder `guardian.toml` leaves out.
+    pub fn is_ignored(&self, path: &str) -> Result<bool, String> {
+        let ignored = crate::config::ignored(&self.root)?;
+        Ok(ignored
+            .iter()
+            .any(|folder| path.starts_with(folder.as_str())))
+    }
+
     /// The source files under each root-relative pathspec, in the project's languages and not in
     /// Cargo's output, and each file that a pathspec names, in any. In a git repository that is
     /// tracked and untracked files, minus ignored ones; elsewhere, a walk of the tree.
     pub fn sources(&self, pathspecs: &[String]) -> Result<Vec<String>, String> {
         let wanted = self.languages()?;
+        let ignored = crate::config::ignored(&self.root)?;
         let mut paths = Vec::new();
         for pathspec in pathspecs {
             let mut found = if self.git {
@@ -126,7 +138,11 @@ impl Project {
             languages::detect(path)
                 .is_some_and(|language| wanted.contains(&language) || pathspecs.contains(path))
                 && self.root.join(path).is_file()
-                && (pathspecs.contains(path) || !languages::is_in_cargo_output(&self.root, path))
+                && (pathspecs.contains(path)
+                    || !languages::is_in_cargo_output(&self.root, path)
+                        && !ignored
+                            .iter()
+                            .any(|folder| path.starts_with(folder.as_str())))
         });
         paths.sort();
         paths.dedup();

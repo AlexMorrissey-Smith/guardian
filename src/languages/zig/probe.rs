@@ -6,6 +6,9 @@
 //! field or constant gets the `@compileError` as its value. For a function whose calls at run
 //! time are known already, the condition is `@inComptime()`, which leaves what calls it while
 //! compiling. An error names its probe, so the probes that are used are found round by round.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::syntax;
 use std::collections::BTreeSet;

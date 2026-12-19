@@ -1,6 +1,6 @@
-//! `guardian check`'s steps for a Cargo build: the tests in `dev` and in `release-safe`, the
-//! doctests, `cargo fmt --check` and Clippy. Each step's name starts `rust-`, so a repository
-//! with both languages keeps Zig's names as they were.
+//! `guardian check`'s steps for a Cargo build: the tests, doctests included, in `dev` and in
+//! `release-safe`, then `cargo fmt --check` and Clippy. Each step's name starts `rust-`, so a
+//! repository with both languages keeps Zig's names as they were.
 //!
 //! R3 exception: a short-lived tool, which allocates what each step needs.
 
@@ -11,12 +11,14 @@ use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
 
-/// The tests, in `dev`, in `release-safe` if the project defines it, and the doctests, which
-/// `--all-targets` leaves out. `--no-fail-fast` runs every package's tests, so one failing
-/// package hides no other's results. `label` names a build other than the main one.
+/// The tests, in `dev` and in `release-safe` if the project defines it: `cargo test` with no
+/// target named, which runs the doctests too, and keeps out targets marked `test = false`.
+/// `--all-targets` would run those, as it did cargo-fuzz's targets, each a fuzzer that never
+/// ends. `--no-fail-fast` runs every package's tests, so one failing package hides no other's
+/// results. `label` names a build other than the main one.
 pub fn tests(project: &Project, build: &Build, label: &str, steps: &mut String) -> bool {
     let workspace = &build.workspace;
-    let mut dev = vec!["test", "--all-targets", "--no-fail-fast"];
+    let mut dev = vec!["test", "--no-fail-fast"];
     dev.extend(workspace.scope());
     dev.extend(workspace.locking());
     let mut passed = cargo_step(project, build, label, "rust-test-dev", &dev, steps);
@@ -36,18 +38,6 @@ pub fn tests(project: &Project, build: &Build, label: &str, steps: &mut String) 
         append(
             steps,
             format_args!("{safe_name}: skipped: Cargo.toml defines no {RELEASE_SAFE} profile\n"),
-        );
-    }
-    if workspace.packages.iter().any(|package| package.has_library) {
-        let mut doc = vec!["test", "--doc", "--no-fail-fast"];
-        doc.extend(workspace.scope());
-        doc.extend(workspace.locking());
-        passed &= cargo_step(project, build, label, "rust-doctest", &doc, steps);
-    } else {
-        let name = step_name("rust-doctest", label);
-        append(
-            steps,
-            format_args!("{name}: skipped: no package has a library\n"),
         );
     }
     passed

@@ -1,5 +1,8 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 pub mod rust;
 pub mod zig;
@@ -298,8 +301,9 @@ pub fn outside_dependencies(language: Language, build_root: &std::path::Path) ->
     }
 }
 
-/// What makes a build in a project copy use the copy's own cache, even when the project moved its cache elsewhere: then every copy
-/// would build into the project's, and its mutants would change the project's build.
+/// What makes a build in a project copy use the copy's own cache, even when the project moved its
+/// cache elsewhere: then every copy would build into the project's, and its mutants would change
+/// the project's build.
 pub fn copy_environment(
     language: Language,
     copy: &std::path::Path,
@@ -544,8 +548,7 @@ fn columns_of(line: &str, tab: usize) -> usize {
     })
 }
 
-/// R20: `TODO`, `FIXME` and `XXX` in comments, as whole words, so `TODOs` and `\uXXXX`
-/// aren't markers.
+/// R20: the debt markers in comments, as whole words, so a plural or a `\u` escape isn't one.
 fn check_debt_markers(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
     for comment in comments {
         for marker in ["TODO", "FIXME", "XXX"] {

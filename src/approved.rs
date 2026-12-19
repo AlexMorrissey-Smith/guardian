@@ -15,6 +15,9 @@
 //! ```
 //!
 //! Adapted from gui's `tools/lint/project.zig`.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::audit::Exception;
 use crate::config;

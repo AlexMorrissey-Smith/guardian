@@ -1,4 +1,7 @@
 //! What single expressions, types and attributes say, for the Rust checks.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use quote::ToTokens;
 use syn::parse::Parser;
@@ -20,6 +23,53 @@ pub fn words(tokens: &impl ToTokens) -> Vec<String> {
                 proc_macro2::TokenTree::Ident(ident) => found.push(ident.to_string()),
                 proc_macro2::TokenTree::Group(group) => pending.push(group.stream()),
                 proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+            }
+        }
+    }
+    found
+}
+
+/// The words in `tokens` that can name a type of this module: the same as [`words`], less
+/// each word after `::` in a path that doesn't start at `self`, as the `Program` in
+/// `zig::programs::Program`, which is another module's.
+pub fn local_words(tokens: &impl ToTokens) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![tokens.to_token_stream()];
+    for _ in 0..TOKEN_GROUPS_MAX {
+        let Some(stream) = pending.pop() else {
+            return found;
+        };
+        // The path's first word, once `::` follows it; None outside a path.
+        let mut path_start: Option<String> = None;
+        let mut colons = 0;
+        let mut previous: Option<String> = None;
+        for tree in stream {
+            match tree {
+                proc_macro2::TokenTree::Ident(ident) => {
+                    let word = ident.to_string();
+                    let is_qualified = colons == 2 && path_start.as_deref() != Some("self");
+                    if colons != 2 {
+                        path_start = None;
+                    }
+                    if !is_qualified {
+                        found.push(word.clone());
+                    }
+                    colons = 0;
+                    previous = Some(word);
+                }
+                proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ':' => {
+                    colons += 1;
+                    if colons == 2 && path_start.is_none() {
+                        path_start = previous.take();
+                    }
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    pending.push(group.stream());
+                    (colons, path_start, previous) = (0, None, None);
+                }
+                proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {
+                    (colons, path_start, previous) = (0, None, None);
+                }
             }
         }
     }

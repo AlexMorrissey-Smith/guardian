@@ -12,6 +12,9 @@
 //! R1 exception: syn's `Visit` walks the syntax tree by recursion. `lexer::nesting` bounds how
 //! deep a file that gets here can nest.
 //! R5 exception: small visitor hooks; the fixtures pin each check.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::checks::{Check, Finding, Place, place_of};
 use std::collections::BTreeSet;
@@ -130,6 +133,19 @@ fn err_pattern(pattern: &Pat) -> Option<bool> {
     is_err.then(|| tuple.elems.iter().all(is_wild))
 }
 
+/// Whether an `Err(...)` pattern takes any error: `_`, `..` or a name, not one kind, as
+/// `Err(RecvTimeoutError::Timeout)`, which an empty arm may well mean to pass over.
+fn takes_any_error(pattern: &Pat) -> bool {
+    let Pat::TupleStruct(tuple) = pattern else {
+        return false;
+    };
+    let is_any = |element: &Pat| {
+        let is_name = matches!(element, Pat::Ident(name) if name.subpat.is_none());
+        is_name || matches!(element, Pat::Wild(_) | Pat::Rest(_))
+    };
+    tuple.elems.iter().all(is_any)
+}
+
 fn is_empty_body(body: &Expr) -> bool {
     if let Expr::Block(block) = body {
         return block.block.stmts.is_empty();
@@ -169,7 +185,7 @@ impl<'ast> Visit<'ast> for ErrorVisitor {
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
         if let Some(is_wild) = err_pattern(&node.pat) {
             let place = place_of(node.pat.span());
-            if is_empty_body(&node.body) {
+            if is_empty_body(&node.body) && takes_any_error(&node.pat) {
                 self.report(
                     place,
                     Check::R7,

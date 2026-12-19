@@ -1,5 +1,8 @@
 //! Directed graphs as adjacency lists: which nodes lie on cycles, for recursion, and the
 //! strongly connected components in callee-first order, for stack-depth estimates.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 /// The strongly connected components, by Tarjan's algorithm, written with an explicit stack
 /// so it doesn't recurse itself. Linear in nodes and edges. A component comes out after

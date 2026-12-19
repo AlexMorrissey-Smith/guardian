@@ -8,6 +8,9 @@
 //! then effort (what fixing them takes), then size.
 //!
 //! It informs and never fails: `check` is the gate.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::audit;
 use crate::check;

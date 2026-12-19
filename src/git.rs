@@ -1,4 +1,7 @@
 //! Git: what changed since a revision, line by line, and a fingerprint of the working tree.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::finding::Finding;
 use std::collections::BTreeMap;
@@ -203,7 +206,8 @@ mod tests {
     #[test]
     fn fuzz_parse_diff() {
         use crate::testing::{check, ensure};
-        const SEED: &str = "--- a.zig\n+++ a.zig\n@@ -1,0 +2,3 @@\n@@ -9 +11,0 @@\n--- /dev/null\n+++ b.zig\n@@ -0,0 +1,2 @@\n";
+        const SEED: &str = "--- a.zig\n+++ a.zig\n@@ -1,0 +2,3 @@\n@@ -9 +11,0 @@\n--- \
+         /dev/null\n+++ b.zig\n@@ -0,0 +1,2 @@\n";
         const PIECES: [&str; 8] = [
             "@@ ",
             "+",
@@ -347,7 +351,8 @@ diff --git fresh.zig fresh.zig
             }
             fingerprint.hex()
         };
-        assert_eq!(print(&["ab", "c"]), print(&["ab", "c"]));
+        let first = print(&["ab", "c"]);
+        assert_eq!(first, print(&["ab", "c"]), "the same parts print the same");
         assert_ne!(print(&["ab", "c"]), print(&["a", "bc"]));
     }
 }

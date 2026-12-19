@@ -1,5 +1,8 @@
 //! Reads one compiled program: its LLVM IR for the functions, their calls and their stack
 //! arrays, and its assembly for how much stack each function really takes.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -540,6 +543,7 @@ impl<'a> Types<'a> {
         })
     }
 
+    // R1 exception: a type's fields nest as the IR does, and `depth` stops it at a fixed depth.
     fn fields(&mut self, text: &'a str, is_packed: bool, depth: usize) -> Option<Layout> {
         let mut whole = Layout {
             bytes: 0,
@@ -725,7 +729,8 @@ define void @caller(ptr %0) {
         assert_eq!(module.taken["first"].offsets, HashSet::from([8, 16]));
         assert_eq!(module.taken["second"].offsets, HashSet::from([16, 24]));
         assert!(module.taken["second"].fits(&calls[0]));
-        assert!(module.taken["passed"].fits(&calls[0]) && module.taken["passed"].anywhere);
+        assert!(module.taken["passed"].fits(&calls[0]));
+        assert!(module.taken["passed"].anywhere);
         assert!(module.taken["first"].fits(&calls[1]));
     }
 

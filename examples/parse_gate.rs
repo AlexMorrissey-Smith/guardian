@@ -1,5 +1,8 @@
 //! Phase 4's gate: does tree-sitter-zig parse real Zig 0.17? Reports every file with a
 //! syntax error, and the first error in each.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use std::path::Path;
 
@@ -8,13 +11,16 @@ fn main() {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_zig::LANGUAGE.into())
-        .expect("the grammar loads");
+        .expect("the grammar built into guardian loads");
     let (mut files, mut failed, mut bytes) = (0, 0, 0);
     let start = std::time::Instant::now();
     let mut pending: Vec<std::path::PathBuf> = roots.iter().map(Into::into).collect();
     while let Some(path) = pending.pop() {
         if path.is_dir() {
-            for entry in std::fs::read_dir(&path).expect("readable").flatten() {
+            for entry in std::fs::read_dir(&path)
+                .expect("each folder named must be readable")
+                .flatten()
+            {
                 pending.push(entry.path());
             }
             continue;
@@ -27,7 +33,9 @@ fn main() {
         };
         files += 1;
         bytes += text.len();
-        let tree = parser.parse(&text, None).expect("parses");
+        let tree = parser
+            .parse(&text, None)
+            .expect("tree-sitter always gives a tree, with no cancel flag set");
         if tree.root_node().has_error() {
             failed += 1;
             report(&path, &text, tree.root_node());

@@ -1,5 +1,8 @@
 //! The project's settings, from `guardian.toml`. The file may be empty: it also marks a project
 //! that follows guardian's rules.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::registry::Language;
 use std::path::Path;
@@ -41,6 +44,26 @@ pub fn languages(directory: &Path) -> Result<Option<Vec<Language>>, String> {
     Ok(Some(languages))
 }
 
+/// The folders the project leaves out of every check, root-relative, as
+/// `ignore = ["tests/fixtures"]`: sources that break the rules on purpose. Each ends in `/`.
+pub fn ignored(directory: &Path) -> Result<Vec<String>, String> {
+    let Some(value) = read(directory)?.remove("ignore") else {
+        return Ok(Vec::new());
+    };
+    let folders: Option<Vec<String>> = value.as_array().and_then(|folders| {
+        folders
+            .iter()
+            .map(|folder| {
+                let folder = folder.as_str()?.trim_matches('/');
+                (!folder.is_empty() && !folder.contains("..")).then(|| format!("{folder}/"))
+            })
+            .collect()
+    });
+    folders.ok_or_else(|| {
+        format!("{FILE}: `ignore` must be a list of folders, such as [\"tests/fixtures\"]")
+    })
+}
+
 /// What the nearest `guardian.toml` at or above `build_root` has under `[section]` with this name.
 pub fn nearest(
     build_root: &Path,
@@ -72,7 +95,8 @@ pub fn test_command(build_root: &Path, section: &str) -> Result<Option<Vec<Strin
     match command {
         Some(command) if !command.is_empty() => Ok(Some(command)),
         _ => Err(format!(
-            "{FILE}: `[{section}] test` must be a list of words, such as [\"zig\", \"build\", \"unit\"]"
+            "{FILE}: `[{section}] test` must be a list of words, such as [\"zig\", \"build\", \
+             \"unit\"]"
         )),
     }
 }

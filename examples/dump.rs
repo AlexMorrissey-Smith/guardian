@@ -1,14 +1,20 @@
 //! Prints tree-sitter-zig's syntax tree for a file: a development aid for writing checks.
 fn main() {
-    let path = std::env::args().nth(1).expect("a path");
-    let text = std::fs::read_to_string(&path).expect("readable");
+    let path = std::env::args()
+        .nth(1)
+        .expect("usage: dump <file.zig>, with one path");
+    let text = std::fs::read_to_string(&path).expect("the file must be readable text");
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_zig::LANGUAGE.into())
-        .expect("the grammar loads");
-    let tree = parser.parse(&text, None).expect("parses");
+        .expect("the grammar built into guardian loads");
+    let tree = parser
+        .parse(&text, None)
+        .expect("tree-sitter always gives a tree, with no cancel flag set");
     let mut cursor = tree.walk();
     let mut depth = 0;
+    // R2 exception: each pass moves the cursor on through a finite tree, and the walk ends at
+    // its root.
     loop {
         let node = cursor.node();
         let field = cursor

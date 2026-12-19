@@ -8,6 +8,9 @@
 //!
 //! An existing file is never overwritten: it is kept, and said so. A project that already has
 //! guardian's rules for another language keeps its AGENTS.md, and `guardian.toml` names both.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::agents;
 use crate::languages::rust::clippy;
@@ -62,7 +65,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     );
     if !crate::hook::installed() {
         eprintln!(
-            "guardian: the Claude Code hooks aren't installed for you yet: run `guardian hooks --install`."
+            "guardian: the Claude Code hooks aren't installed for you yet: run `guardian hooks \
+             --install`."
         );
     }
     if options.check {

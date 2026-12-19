@@ -9,6 +9,9 @@
 //! parameters and returns, as Infer's Pulse does. A caller uses the summary and doesn't look
 //! inside again, so the checks see across files. What a call that can't be resolved is given is
 //! forgotten: nothing more is said about it.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::super::Followed;
 use super::flow::{self, Action, Graph, Place, Release, Step, Value};
@@ -1166,7 +1169,11 @@ fn fill(p: []u8) !void { p[0] = 1; if (p[1] == 2) return error.Bad; }
     /// Random edits of code with every kind of flow: the walk ends, and nothing panics.
     #[test]
     fn fuzz_ownership() {
-        const SEED: &str = "fn f(gpa: Allocator, o: ?u8) ![]u8 {\n    const p = try gpa.alloc(u8, 3);\n    errdefer gpa.free(p);\n    const r = blk: { if (o) |x| break :blk p[0..x]; break :blk p; };\n    while (it.next()) |n| : (i += 1) { if (n) break; defer i += 2; } else return p;\n    const s = g(p) catch |e| switch (e) { error.A => return p, else => |z| return z };\n    return .{ .a = r, .b = s orelse unreachable };\n}\n";
+        const SEED: &str = "fn f(gpa: Allocator, o: ?u8) ![]u8 {\n    const p = try gpa.alloc(u8, \
+         3);\n    errdefer gpa.free(p);\n    const r = blk: { if (o) |x| break :blk p[0..x]; \
+         break :blk p; };\n    while (it.next()) |n| : (i += 1) { if (n) break; defer i += 2; } \
+         else return p;\n    const s = g(p) catch |e| switch (e) { error.A => return p, else => \
+         |z| return z };\n    return .{ .a = r, .b = s orelse unreachable };\n}\n";
         const PIECES: [&str; 12] = [
             "defer ",
             "errdefer ",

@@ -6,9 +6,14 @@
 //! R1 exception: syn's `Visit` walks the syntax tree by recursion. `lexer::nesting` bounds how
 //! deep a file that gets here can nest.
 //! R5 exception: most functions are small visitor hooks; the fixtures pin each check.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::checks::{Check, Finding, Place, Settings, place_of};
-use super::expressions::{expect_names_a_rule, first_string_literal, is_proof, tautology, words};
+use super::expressions::{
+    expect_names_a_rule, first_string_literal, is_proof, local_words, tautology, words,
+};
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::parse::Parser;
@@ -390,7 +395,7 @@ impl Visitor {
     /// a long enough chain overflows the stack. Link values by index into an array instead.
     fn check_recursive_type(&mut self, ident: &syn::Ident, body: &impl ToTokens) {
         let name = ident.to_string();
-        let contains_itself = words(body)
+        let contains_itself = local_words(body)
             .iter()
             .any(|word| *word == name || word == "Self");
         if contains_itself {

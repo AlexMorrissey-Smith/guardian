@@ -9,6 +9,9 @@
 //!   since HEAD, only when that report changed since the last one.
 //! - On stop: block once while source changed since the last passing `guardian check`. A
 //!   second stop in a row is let through, so an agent can stop to ask a question.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::check;
 use crate::languages;
@@ -106,7 +109,11 @@ fn with_hooks(mut settings: serde_json::Value, command: &str) -> Result<serde_js
             continue;
         }
         let mut entry = serde_json::json!({
-            "hooks": [{ "type": "command", "command": format!("{command} hook"), "timeout": HOOK_TIMEOUT_SECONDS }]
+            "hooks": [{
+                "type": "command",
+                "command": format!("{command} hook"),
+                "timeout": HOOK_TIMEOUT_SECONDS
+            }]
         });
         if let Some(matcher) = matcher {
             entry["matcher"] = serde_json::json!(matcher);
@@ -206,10 +213,10 @@ fn after_edit(registry: &Registry, path: &Path) -> ExitCode {
     let Some(language) = languages::detect(&relative) else {
         return ExitCode::SUCCESS;
     };
-    match project.languages() {
-        Ok(wanted) if wanted.contains(&language) => {}
-        Ok(_) => return ExitCode::SUCCESS,
-        Err(error) => return block(&format!("guardian: {error}\n")),
+    match (project.languages(), project.is_ignored(&relative)) {
+        (Ok(wanted), Ok(false)) if wanted.contains(&language) => {}
+        (Ok(_), Ok(_)) => return ExitCode::SUCCESS,
+        (Err(error), _) | (_, Err(error)) => return block(&format!("guardian: {error}\n")),
     }
     let mut edited = lint::lint_file(registry, &project.root, &relative);
     // What uses a new declaration may come with the next edit. Later hooks and `lint` say so.
@@ -301,7 +308,8 @@ fn stop(cwd: &Path) -> ExitCode {
         || check::default_base(&project.root),
         |report| report.commit,
     );
-    let changed = check::changed_sources(&project.root, &since, &wanted);
+    let mut changed = check::changed_sources(&project.root, &since, &wanted);
+    changed.retain(|path| project.is_ignored(path) == Ok(false));
     if changed.is_empty() && !failed {
         return ExitCode::SUCCESS;
     }
@@ -361,7 +369,10 @@ mod tests {
     fn hooks_merge_into_existing_settings() {
         let settings = serde_json::json!({
             "model": "opus",
-            "hooks": { "PostToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "other" }] }] }
+            "hooks": { "PostToolUse": [{
+                "matcher": "Bash",
+                "hooks": [{ "type": "command", "command": "other" }]
+            }] }
         });
         let updated = with_hooks(settings, "/bin/guardian").expect("an object merges");
         assert_eq!(updated["model"], "opus");

@@ -151,7 +151,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ### R10
 
-- `{{check}}` runs the tests in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then the doctests, `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is.
+- `{{check}}` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is.
 - Dead code is a warning, so it fails: every public item is used by a test.
 - **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input. Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory (it needs a nightly toolchain).
 - **No allocation:** each hot path runs in the counting-allocator test after setup, if the project has one (R3).
@@ -215,7 +215,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | Command                    | What it does                                                                                       |
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`  | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`           | Tests in `dev` and `release-safe`, doctests, `cargo fmt --check`, Clippy, changed lines            |
+| `guardian check`           | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines         |
 | `guardian report`          | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
 | `guardian baseline`        | Records today's counts in `guardian-baseline.txt`                                                  |
 | `cargo test`               | The project's tests: the fast loop while you work                                                  |

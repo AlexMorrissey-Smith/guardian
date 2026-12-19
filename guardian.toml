@@ -1,0 +1,7 @@
+languages = ["rust"]
+# Left out of every check: fixtures and seeds break the rules on purpose, and the templates
+# are checked as `guardian init` writes them.
+ignore = ["tests/fixtures", "fuzz/seeds", "templates"]
+
+[exceptions]
+approved = "PLAN.md"

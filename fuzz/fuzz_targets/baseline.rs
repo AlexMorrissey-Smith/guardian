@@ -15,6 +15,6 @@ fuzz_target!(|data: &[u8]| {
     };
     for (id, path) in baseline.keys() {
         assert_eq!(id_kind(id), Some(Kind::Rule), "{id} for {path}");
-        assert!(!path.is_empty());
+        assert_ne!(path, "");
     }
 });

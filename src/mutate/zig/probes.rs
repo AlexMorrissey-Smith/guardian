@@ -2,6 +2,9 @@
 //! layered project are built from a changed file without using what changed in it, and each
 //! costs a compile. So before those mutants run, one build per binary, or a few, finds what it
 //! uses (`languages::zig::probe`), for all of them at once.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::{Alone, LANGUAGE, Outcome, Target, in_copy};
 use crate::languages::zig::probe::{self, Point};

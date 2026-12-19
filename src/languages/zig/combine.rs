@@ -19,6 +19,9 @@
 //! also runs later. A function can't be copied when it returns a type (each copy would return
 //! another), is `export` or `extern`, takes `...`, or holds another function; its mutants are
 //! compiled one by one, as before.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -59,7 +62,8 @@ fn guardian_mutant_ask(guardian_place: u32, guardian_first: u32, guardian_known:
                 const guardian_text = @import("std").mem.span(guardian_entry orelse break);
                 if (!@import("std").mem.startsWith(u8, guardian_text, guardian_prefix)) continue;
                 const guardian_value = guardian_text[guardian_prefix.len..];
-                if (@import("std").mem.eql(u8, guardian_value, "trap")) @import("std").process.exit(99);
+                if (@import("std").mem.eql(u8, guardian_value, "trap"))
+                    @import("std").process.exit(99);
                 if (@import("std").mem.eql(u8, guardian_value, "reach")) {
                     guardian_number = guardian_mutant_reach;
                 } else for (guardian_value) |guardian_digit| {
@@ -661,7 +665,8 @@ export fn c() void {}
                       \x20   put: /zig/lib/std/hash_map.zig:324:45\n\
                       \x20   g__3: a.zig:6:109\n\
                       \x20   test.b: a.zig:7:13\n\
-                      \x20   2 reference(s) hidden; use '-freference-trace=5' to see all references\n\
+                      \x20   2 reference(s) hidden; use '-freference-trace=5' to see all \
+                      references\n\
                       error: 1 compilation errors\n";
         assert_eq!(places(output), [[at("a.zig", 6), at("a.zig", 7)]]);
     }

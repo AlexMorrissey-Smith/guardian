@@ -6,6 +6,9 @@
 //!
 //! The checks themselves aren't mutated: tests, `test*` helpers, fuzz harnesses, `test*` and
 //! `Test*` declarations, `comptime` blocks, and `assert(...)` calls.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::syntax::{self, Function, Range, Syntax};
 use crate::mutate::{Kind, Mutant};
@@ -533,11 +536,11 @@ fn conditions(node: Node<'_>, text: &str) -> Vec<(usize, usize, String, Kind)> {
     } else {
         &["true", "false"]
     };
-    let change = |value: &&str| {
+    let change = |value: &str| {
         let (start, end) = (condition.start_byte(), condition.end_byte());
-        (start, end, (*value).to_owned(), Kind::Condition)
+        (start, end, value.to_owned(), Kind::Condition)
     };
-    values.iter().map(change).collect()
+    values.iter().copied().map(change).collect()
 }
 
 fn is_removable(node: Node<'_>, text: &str) -> bool {
@@ -691,17 +694,23 @@ fn f(self: *S, a: []*u8, b: u32) !u32 {
             [
                 (
                     1,
-                    "\n    var x = a.len * b;\n    x += 1;\n    self.count = x;\n    try g(x);\n    _ = h();\n    if (!ok) return 3;\n    assert(x > 0);\n    return @max(x, b) / 2;\n",
+                    "\n    var x = a.len * b;\n    x += 1;\n    self.count = x;\n    try \
+                     g(x);\n    _ = h();\n    if (!ok) return 3;\n    assert(x > 0);\n    return \
+                     @max(x, b) / 2;\n",
                     " _ = self; _ = a; _ = b; return 0; "
                 ),
                 (
                     1,
-                    "\n    var x = a.len * b;\n    x += 1;\n    self.count = x;\n    try g(x);\n    _ = h();\n    if (!ok) return 3;\n    assert(x > 0);\n    return @max(x, b) / 2;\n",
+                    "\n    var x = a.len * b;\n    x += 1;\n    self.count = x;\n    try \
+                     g(x);\n    _ = h();\n    if (!ok) return 3;\n    assert(x > 0);\n    return \
+                     @max(x, b) / 2;\n",
                     " _ = self; _ = a; _ = b; return 1; "
                 ),
                 (
                     1,
-                    "\n    var x = a.len * b;\n    x += 1;\n    self.count = x;\n    try g(x);\n    _ = h();\n    if (!ok) return 3;\n    assert(x > 0);\n    return @max(x, b) / 2;\n",
+                    "\n    var x = a.len * b;\n    x += 1;\n    self.count = x;\n    try \
+                     g(x);\n    _ = h();\n    if (!ok) return 3;\n    assert(x > 0);\n    return \
+                     @max(x, b) / 2;\n",
                     " _ = self; _ = a; _ = b; return error.GuardianMutant; "
                 ),
                 (2, "*", "/"),

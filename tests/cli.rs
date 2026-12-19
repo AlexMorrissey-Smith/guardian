@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// R6 exception: tests run in parallel threads, and each needs a directory of its own.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// A scratch repository, removed when the test ends.
@@ -328,7 +329,11 @@ fn stop_hook_wants_a_passing_check() {
     let blocked = stdout(&repo.hook(&stop));
     assert!(blocked.contains("\"decision\":\"block\""), "{blocked}");
     assert!(blocked.contains("src/a.zig"));
-    let again = serde_json::json!({ "hook_event_name": "Stop", "cwd": repo.path, "stop_hook_active": true });
+    let again = serde_json::json!({
+        "hook_event_name": "Stop",
+        "cwd": repo.path,
+        "stop_hook_active": true
+    });
     assert_eq!(stdout(&repo.hook(&again)), "");
 
     let check = repo.guardian(&["check"]);
@@ -387,13 +392,15 @@ fn check_finds_recursion_across_files() {
     repo.write(
         "src/root.zig",
         "const std = @import(\"std\");\nconst other = @import(\"other.zig\");\n\n\
-         pub fn even(n: u32) bool {\n    if (n == 0) return true;\n    return other.odd(n - 1);\n}\n\n\
+         pub fn even(n: u32) bool {\n    if (n == 0) return true;\n    return other.odd(n - \
+         1);\n}\n\n\
          test \"even\" {\n    try std.testing.expect(even(4));\n}\n",
     );
     repo.write(
         "src/other.zig",
         "const root = @import(\"root.zig\");\n\n\
-         pub fn odd(n: u32) bool {\n    if (n == 0) return false;\n    return root.even(n - 1);\n}\n",
+         pub fn odd(n: u32) bool {\n    if (n == 0) return false;\n    return root.even(n - \
+         1);\n}\n",
     );
     let check = repo.guardian(&["check"]);
     let report = std::fs::read_to_string(repo.file(".guardian/check-report.txt"))
@@ -405,7 +412,10 @@ fn check_finds_recursion_across_files() {
         "{report}"
     );
     assert!(
-        report.contains("src/other.zig:3:1: R1 other.odd is recursive (a cycle of 2 function(s): other.odd, root.even)"),
+        report.contains(
+            "src/other.zig:3:1: R1 other.odd is recursive (a cycle of 2 function(s): \
+         other.odd, root.even)"
+        ),
         "{report}"
     );
     assert!(report.contains("stack depth is unbounded"), "{report}");
@@ -441,7 +451,8 @@ fn mutate_reports_untested_boundaries() {
     // The seed given is the one the tests ran with, and the summary says so.
     assert!(report.contains("score 83%"), "{report}");
     assert!(report.contains("seeds 0x1234"), "{report}");
-    // `>`, the condition as `true`, the statement, 10 -> 11, and the body as `return 0;` and `return 1;`.
+    // `>`, the condition as `true`, the statement, 10 -> 11, and the body as `return 0;` and
+    // `return 1;`.
     assert!(progress.contains("6 mutant(s) in one build"), "{progress}");
     // Only the survivor is built again by itself, to be sure of it.
     assert!(progress.contains("1 mutant(s) one by one"), "{progress}");
@@ -472,7 +483,10 @@ fn mutate_reports_untested_boundaries() {
     );
     assert!(!summary.contains("S15"), "{summary}");
     assert!(
-        summary.contains("now caught, so take it out of accepted-mutants.txt: src/root.zig clamp: if (x > 10) return 10; => (gone)"),
+        summary.contains(
+            "now caught, so take it out of accepted-mutants.txt: src/root.zig clamp: \
+         if (x > 10) return 10; => (gone)"
+        ),
         "{summary}"
     );
 }
@@ -697,7 +711,8 @@ fn fuzz_fails_on_a_failing_input_and_keeps_it() {
         "const std = @import(\"std\");\n\
          pub fn build(b: *std.Build) void {\n    \
          const tests = b.addTest(.{ .root_module = b.createModule(.{\n        \
-         .root_source_file = b.path(\"src/root.zig\"),\n        .target = b.graph.host,\n    }) });\n    \
+         .root_source_file = b.path(\"src/root.zig\"),\n        .target = b.graph.host,\n    }) \
+         });\n    \
          b.step(\"test\", \"Test\").dependOn(&b.addRunArtifact(tests).step);\n}\n",
     );
     repo.write(
@@ -756,7 +771,7 @@ fn git_status(repo: &Repo) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-/// `check` on a Cargo package runs its tests in `dev` and `release-safe`, its doctests,
+/// `check` on a Cargo package runs its tests, doctests too, in `dev` and `release-safe`,
 /// `cargo fmt --check` and Clippy, holds changed lines to the shared rules, and says which
 /// steps aren't built for Rust yet.
 #[test]
@@ -789,7 +804,6 @@ fn check_runs_a_rust_project() {
     for step in [
         "rust-test-dev: pass",
         "rust-test-release-safe: pass",
-        "rust-doctest: pass",
         "rust-fmt: pass",
         "rust-clippy: pass (0 rule violation(s); guardian's levels)",
         "src/lib.rs:1:4: R20 TODO comment",
@@ -1074,5 +1088,63 @@ fn init_rust_beside_zig_names_both() {
     assert!(
         config.contains("languages = [\"zig\", \"rust\"]"),
         "{config}"
+    );
+}
+
+/// A folder in `ignore` is left out of `lint`, but a file in it that is named is still linted.
+#[test]
+fn lint_leaves_ignored_folders_out() {
+    let repo = Repo::new("lint-ignore");
+    repo.write("guardian.toml", "ignore = [\"tests/fixtures/\"]\n");
+    repo.write("src/a.zig", "const a = 1;\n");
+    repo.write("tests/fixtures/b.zig", "// TODO: on purpose\n");
+    let whole = repo.guardian(&["lint"]);
+    assert!(whole.status.success(), "{}", stdout(&whole));
+    let named = repo.guardian(&["lint", "tests/fixtures/b.zig"]);
+    assert_eq!(named.status.code(), Some(1), "{}", stdout(&named));
+    assert!(
+        stdout(&named).contains("tests/fixtures/b.zig:1:4: R20"),
+        "{}",
+        stdout(&named)
+    );
+}
+
+/// The tests leave out a target marked `test = false`, as cargo-fuzz marks each fuzzer, which
+/// would never end, and still run the doctests.
+#[test]
+fn rust_tests_keep_to_cargos_own_targets() {
+    if !has("cargo") {
+        return;
+    }
+    let library = |answer: u32| {
+        format!(
+            "/// ```\n/// assert_eq!(demo::double(2), {answer});\n/// ```\n\
+             pub fn double(x: u32) -> u32 {{\n    x * 2\n}}\n"
+        )
+    };
+    let repo = cargo_repo("rust-test-false", &library(4));
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [[bin]]\nname = \"never\"\npath = \"src/never.rs\"\ntest = false\n",
+    );
+    repo.write(
+        "src/never.rs",
+        "fn main() {}\n\n#[test]\nfn never_runs() {\n    panic!(\"test = false\");\n}\n",
+    );
+    repo.commit();
+    let passed = repo.guardian(&["check"]);
+    assert!(
+        check_report(&repo).contains("rust-test-dev: pass"),
+        "{}",
+        stderr(&passed)
+    );
+
+    repo.write("src/lib.rs", &library(5));
+    repo.guardian(&["check"]);
+    assert!(
+        check_report(&repo).contains("rust-test-dev: fail"),
+        "{}",
+        check_report(&repo)
     );
 }

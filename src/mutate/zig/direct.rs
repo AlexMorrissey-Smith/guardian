@@ -1,5 +1,8 @@
 //! Running a test binary by itself, and stopping it as soon as the answer is known: at its
 //! first failed test, or when it has hung.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -107,6 +110,7 @@ pub fn run(command: &mut Command, limits: Limits, stops_at_failure: bool) -> Ran
     let mut heard = started;
     let mut is_open = true;
     let mut ended = None;
+    // R2 exception: ends with the run, at a failure, or at its idle limit.
     loop {
         let chunk = if is_open {
             chunks.recv_timeout(POLL_INTERVAL)

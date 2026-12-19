@@ -7,6 +7,9 @@
 //! fails the first pass unchanged keeps all its mutants, since a failure then says nothing about
 //! them. What each mutated text gave is kept in `.guardian/first-pass.txt`, by the compiler's
 //! version and the text, so a run with nothing new runs nothing.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::{Mutant, Target};
 use crate::git::Fingerprint;

@@ -11,6 +11,9 @@
 //! - S29: an encoder and its decoder that no test in the file uses together.
 //!
 //! There are no types here, so each check keeps to shapes that the tokens alone settle.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::checks::{Context, GLOBAL_ALLOCATORS, closing_paren, has_setup_name, limit};
 use super::syntax::{Function, Range, Syntax};
@@ -126,7 +129,8 @@ fn check_allocation(context: &mut Context<'_, '_>, index: usize) {
         return;
     }
     let message = format!(
-        "fn {} allocates after setup, and its signature doesn't say so; reserve it in an init function",
+        "fn {} allocates after setup, and its signature doesn't say so; reserve it in an init \
+         function",
         function.name
     );
     context.at_token("R3", index, message);
@@ -144,7 +148,8 @@ fn check_orelse(context: &mut Context<'_, '_>, index: usize) {
     if !context.has_proof(line) && !context.has_proof(line_last) {
         let words = context.limits.proof_words_min;
         let message = format!(
-            "`orelse unreachable` needs a comment proving it: {words}+ words on why it can't be null"
+            "`orelse unreachable` needs a comment proving it: {words}+ words on why it can't be \
+             null"
         );
         context.at_token("R7", index, message);
     }
@@ -300,9 +305,10 @@ fn enums<'a>(syntax: &Syntax<'a>) -> Vec<Vec<&'a str>> {
     enums
 }
 
-/// S16: every other prong names values (`.a, .b =>`) of an enum that this file declares, and
-/// `else` takes the rest. Without types, those of other files can't be told from enums with too
-/// many values to name, such as `builtin.os.tag` and the compiler's token tags. One that stops the program or the build doesn't hide a new value.
+/// S16: every other prong names values (`.a, .b =>`) of an enum that this file declares, and `else`
+/// takes the rest. Without types, those of other files can't be told from enums with too many
+/// values to name, such as `builtin.os.tag` and the compiler's token tags. One that stops the
+/// program or the build doesn't hide a new value.
 fn check_enum_switch(context: &mut Context<'_, '_>, index: usize, enums: &[Vec<&str>]) {
     let syntax = context.syntax;
     if !syntax.is(index + 1, "(") || syntax.in_test(index) {
@@ -489,7 +495,8 @@ fn check_round_trips(context: &mut Context<'_, '_>) {
     }
     for (line, there, back) in found {
         let message = format!(
-            "no test here uses `{there}` and `{back}` together; a round trip needs no expected value"
+            "no test here uses `{there}` and `{back}` together; a round trip needs no expected \
+             value"
         );
         context.at_line("S29", line, message);
     }

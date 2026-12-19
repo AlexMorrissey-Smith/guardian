@@ -21,6 +21,9 @@
 //! only a test binary that never runs mutated code passes then, and it shows every other.
 //! Where binaries can't be run directly, each mutant runs the whole command, in a worker's
 //! clone of that build, made again after a mutant passes there.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::direct::{self, End, Limits};
 use super::session;
@@ -153,7 +156,8 @@ pub fn run(
             eprintln!("guardian: the test binaries can't be run directly: {reason}");
             if !build.passes_unchanged() {
                 eprintln!(
-                    "guardian: the combined build fails with no mutant chosen; mutants run one by one"
+                    "guardian: the combined build fails with no mutant chosen; mutants run one by \
+                     one"
                 );
                 return none;
             }
@@ -380,12 +384,12 @@ impl Build<'_> {
         results: &mut Results,
         recorder: &Recorder<'_>,
     ) {
-        let is_copy = |(_, kind): &&(usize, Line)| matches!(kind, Line::Copy(_));
-        let is_chooser = |(_, kind): &&(usize, Line)| matches!(kind, Line::Chooser(_));
+        let is_copy = |(_, kind): &(usize, Line)| matches!(kind, Line::Copy(_));
+        let is_chooser = |(_, kind): &(usize, Line)| matches!(kind, Line::Chooser(_));
         let blamed = kinds
             .iter()
-            .find(is_copy)
-            .or_else(|| kinds.iter().find(is_chooser));
+            .find(|entry| is_copy(entry))
+            .or_else(|| kinds.iter().find(|entry| is_chooser(entry)));
         match blamed {
             Some(&(_, Line::Copy(number))) => {
                 for entry in active.iter().filter(|entry| entry.choice.number == number) {

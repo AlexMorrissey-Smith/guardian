@@ -6,6 +6,9 @@
 //! `.guardian/fuzz/` under a name of its own, and mentioned until it is removed. Zig can't be
 //! told to try an input first, but a fuzz test's `corpus` option can hold it, and then every
 //! plain test run tries it.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::languages;
 use crate::project::Project;

@@ -1,6 +1,9 @@
 //! The rules registry: `rules/registry.toml`, compiled into the binary and parsed once at
 //! startup. It is the one source both the generated AGENTS.md and the analyser read, so an
 //! ID, a limit or a hint is written once.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;

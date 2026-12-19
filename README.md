@@ -147,7 +147,7 @@ This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy l
 
 ### `guardian check` on Rust
 
-The tests run with `--all-targets --no-fail-fast`, in `dev` and in `release-safe` if `Cargo.toml` defines it, then `cargo test --doc`, `cargo fmt --check` and Clippy, all across the workspace. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
+The tests run with `cargo test --no-fail-fast`, doctests included, in `dev` and in `release-safe` if `Cargo.toml` defines it, then `cargo fmt --check` and Clippy, all across the workspace. No target is named, so one marked `test = false`, as each cargo-fuzz target is, stays out. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
 
 Nothing of the project's changes. Clippy builds in `.guardian/rust/target`. With a `Cargo.lock`, every command passes `--locked` and the tests use the project's own target; with none, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
 
@@ -161,6 +161,8 @@ In a repository with both languages, `check` runs the build at the working direc
 - an AGENTS.md from `guardian agents zig > AGENTS.md` or `guardian agents rust > AGENTS.md`.
 
 Either one says which languages to check: `languages = ["zig", "rust"]` in `guardian.toml`, or else the first line of AGENTS.md. When neither does, guardian checks Zig: `.rs` files in a project that didn't name Rust are left alone. A Rust file that can't be parsed, as while it is half-written, gets a note and only the checks that need no syntax tree (R11, R20 and exceptions); the note doesn't fail `lint` or block the edit hook.
+
+Sources that break the rules on purpose, such as test fixtures, can be left out with `ignore = ["tests/fixtures"]` in `guardian.toml`: root-relative folders that `lint`, `lint --changed`, `check` and the hooks pass over. A file in one is still linted when it is named, and a build in one isn't tested.
 
 ### Claude Code hooks
 

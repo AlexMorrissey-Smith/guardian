@@ -1,4 +1,7 @@
 //! `guardian lint` and `guardian baseline`: the per-file rules, over files in parallel.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::approved::Approved;
 use crate::audit;
@@ -187,12 +190,16 @@ pub fn changed(
     }
     let changed = git::changed(&project.root, base, pathspecs)?;
     let wanted = project.languages()?;
+    let ignored = crate::config::ignored(&project.root)?;
     let paths: Vec<String> = changed
         .keys()
         .filter(|path| {
             languages::detect(path)
                 .is_some_and(|language| wanted.contains(&language) || pathspecs.contains(path))
                 && project.root.join(path).is_file()
+                && !ignored
+                    .iter()
+                    .any(|folder| path.starts_with(folder.as_str()))
         })
         .cloned()
         .collect();
@@ -355,7 +362,8 @@ fn summarize(rules: usize, suggestions: usize, files: usize) {
         (0, 0) => eprintln!("guardian: {files} file(s) clean."),
         (0, _) => eprintln!("guardian: no rule violations; {suggestions} suggestion(s)."),
         _ => eprintln!(
-            "guardian: {rules} rule violation(s). Fix them, or add an `<ID> exception: <why>` comment."
+            "guardian: {rules} rule violation(s). Fix them, or add an `<ID> exception: <why>` \
+             comment."
         ),
     }
 }

@@ -16,6 +16,9 @@
 //!
 //! A mutant that doesn't compile is reported as such and left out of the score: it says
 //! nothing about the tests.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 mod accepted;
 mod saved;
@@ -263,7 +266,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     if paths.is_empty() {
         let Some(changed) = &changed else {
             return Err(
-                "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] [<file>...]"
+                "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] \
+                 [<file>...]"
                     .to_owned(),
             );
         };
@@ -499,7 +503,9 @@ pub fn run(
         let tally = &mut tallies[file];
         for (mutant, verdict) in verdicts.iter().enumerate() {
             let mutant = tested.targets[file].mutants[mutant].clone();
-            let verdict = verdict.as_ref().expect("every mutant ran");
+            let verdict = verdict
+                .as_ref()
+                .expect("every mutant has a verdict once the run ends");
             tally.seeds.extend(verdict.seed);
             match verdict.outcome {
                 Outcome::Caught | Outcome::TimedOut => {
@@ -572,7 +578,7 @@ impl Recorder<'_> {
                 describe(mutant),
                 label(verdict.outcome)
             );
-            let mut log = log.lock().expect("no writer panics");
+            let mut log = log.lock().expect("no writer panics while it holds the log");
             if let Err(error) = log.write_all(line.as_bytes()) {
                 eprintln!("guardian: {RESULTS_LOG}: {error}");
             }
@@ -640,10 +646,14 @@ fn is_larger(directory: &Path, bytes: u64) -> bool {
             return false;
         };
         for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
-            match entry.metadata() {
-                Ok(found) if found.is_dir() => pending.push(entry.path()),
-                Ok(found) => total += found.len(),
-                Err(_) => {}
+            // A file removed while it is counted takes no space.
+            let Ok(found) = entry.metadata() else {
+                continue;
+            };
+            if found.is_dir() {
+                pending.push(entry.path());
+            } else {
+                total += found.len();
             }
         }
         if total > bytes {

@@ -1,5 +1,8 @@
 //! `guardian-baseline.txt`: the rule violations each file already had when a project
 //! adopted guardian. A file fails only when a rule's count rises above its line here.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::finding::Finding;
 use crate::registry::{Kind, Registry, id_kind};

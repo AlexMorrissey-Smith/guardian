@@ -1,5 +1,8 @@
 //! The programs a Zig project's tests are made from, compiled for the call graph: to LLVM IR and
 //! assembly, in debug mode, without linking.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::units::{self, Invocation, Log};
 use crate::registry::Language;
@@ -119,8 +122,13 @@ fn chosen(compiles: &[Invocation], root: &Path) -> Vec<Invocation> {
 fn root_file(compile: &Invocation) -> Option<&str> {
     let words = &compile.argv[2..];
     let named = words.iter().find_map(|word| word.strip_prefix(ROOT_MODULE));
-    let is_source = |word: &&str| !word.starts_with('-') && units::is_zig(word);
-    named.or_else(|| words.iter().map(String::as_str).find(is_source))
+    let is_source = |word: &str| !word.starts_with('-') && units::is_zig(word);
+    named.or_else(|| {
+        words
+            .iter()
+            .map(String::as_str)
+            .find(|word| is_source(word))
+    })
 }
 
 /// Names them, and adds the program itself where a tested file has a `main`: the tests alone
@@ -167,9 +175,11 @@ mod tests {
     #[test]
     fn programs_come_from_the_build() {
         let output = "\
-info(verbose): /z/zig build-exe --name configurer -Mroot=/z/lib/configurer.zig -M@build=build.zig --listen=-
+info(verbose): /z/zig build-exe --name configurer -Mroot=/z/lib/configurer.zig -M@build=build.zig \
+--listen=-
 info(verbose): /z/zig test -Osafe --dep core -Mroot=src/a.zig -Osafe -Mcore=src/core.zig --listen=-
-info(verbose): /z/zig test -Odebug --dep core -Mroot=src/a.zig -Odebug -Mcore=src/core.zig --listen=-
+info(verbose): /z/zig test -Odebug --dep core -Mroot=src/a.zig -Odebug -Mcore=src/core.zig \
+--listen=-
 info(verbose): /z/zig test -ODebug -Mroot=/p/src/core.zig --listen=-
 info(verbose): /z/zig test -Mroot=../dependency/src/x.zig --listen=-
 info(verbose): /z/zig build-exe -Mroot=src/a.zig --listen=-

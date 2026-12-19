@@ -11,6 +11,9 @@
 //! environment (`GUARDIAN_RUN`), which children inherit, and keeps the token in a locked file.
 //! The system lets go of the lock when the run dies; the next run then stops exactly the
 //! processes that carry that token ([`Run::begin`]).
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -128,6 +131,7 @@ struct Groups {
     token: Option<String>,
 }
 
+// R6 exception: a signal can come at any point, so the groups to stop are global.
 static GROUPS: Mutex<Groups> = Mutex::new(Groups {
     live: BTreeSet::new(),
     is_stopping: false,
@@ -142,6 +146,7 @@ fn groups() -> MutexGuard<'static, Groups> {
         return groups;
     }
     drop(groups);
+    // R2 exception: never ends, on purpose: `stop_all`'s caller exits the process.
     loop {
         std::thread::park(); // `stop_all`'s caller exits the process.
     }
@@ -203,6 +208,7 @@ pub fn output(command: &mut Command) -> std::io::Result<Output> {
         let text = read_all(stdout);
         (text, errors.join().unwrap_or_default())
     });
+    // R2 exception: ends when the child does. Only short commands run this way.
     loop {
         if let Some(status) = poll(&mut child)? {
             return Ok(Output {
@@ -415,6 +421,7 @@ pub fn signal() -> Option<i32> {
     }
 }
 
+// R6 exception: a signal handler can only reach a global, and only store a number.
 static CAUGHT: AtomicI32 = AtomicI32::new(0);
 
 /// The two system calls that Rust's standard library has no safe form of. They are declared
@@ -422,7 +429,8 @@ static CAUGHT: AtomicI32 = AtomicI32::new(0);
 #[cfg(unix)]
 #[expect(
     unsafe_code,
-    reason = "signal and kill have no safe form in std, and need no more than integers"
+    reason = "R9 exception: signal and kill have no safe form in std, and need no more than \
+     integers"
 )]
 mod system {
     use super::CAUGHT;
@@ -447,7 +455,11 @@ mod system {
     }
 
     pub fn catch_signals() {
-        #[expect(clippy::as_conversions, reason = "the only way to a handler's address")]
+        #[expect(
+            clippy::as_conversions,
+            reason = "R16 exception: the only way to a handler's address"
+        )]
+        // R9 exception: `signal` takes the handler as an address, and this is how to get one.
         let handler = note as *const () as usize;
         for number in [SIGHUP, SIGINT, SIGTERM] {
             // SAFETY: `note` has the signature `signal` wants, lives as long as the program,

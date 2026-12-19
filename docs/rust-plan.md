@@ -368,6 +368,16 @@ What the next phases need to know:
 - **`init rust`** writes the old template, with one pre-commit template for both languages. In a project with guardian's Zig AGENTS.md it keeps that and writes `guardian.toml` with both languages. `guardian agents zig rust`, one AGENTS.md for both, isn't built.
 - **Not verified:** how long Clippy's first build in `.guardian/rust/target` takes on a workspace the size of `Alter`.
 
+**Phase 4 is done** (20 December 2026), on `rust-phase-4`, merged to `main`. `guardian check` passes on guardian: tests, doctests, `cargo fmt --check`, Clippy at guardian's own levels and lint on changed lines, and `git status` is clean after it. What was done, against section 7's table:
+
+- **Lint went from 1,234 rule violations to 93,** all of them R4 (29) and R5 (64), which are in `guardian-baseline.txt`.
+- **Exceptions:** a file-wide `//! R3 exception:` in each of the 58 files that allocate; R1 marked in `zig/flow.rs` (file-wide) and on `Types::fields`; R2 on six loops that wait on a child, a deadline or the command, and on the syntax-tree walk in `examples/dump.rs`; R6 on the globals in `process.rs`, `progress.rs`, the two test counters and the fuzz registries; R9 on the handler address for `signal`. Each is in PLAN.md's new table of approved exceptions, which `guardian.toml` names, so a new one fails lint until it is listed.
+- **Fixed:** 42 long lines (comments rewrapped, strings split with `\` so their text is unchanged); 11 short `.expect` proofs and one dropped error; one bounded loop (`zig::ast_check`'s workers); four `&&T`; two compound assertions; IDs in four `#[expect]` reasons; the R20 comment.
+- **Two checks were wrong,** and are fixed with fixtures: R1 took `zig::programs::Program` inside `enum Program` for recursion (`expressions::local_words` now skips another module's path), and R7 reported `Err(RecvTimeoutError::Timeout) => {}`, which passes over one kind of error on purpose (only `Err(_)`, `Err(..)` and `Err(name)` with an empty arm drop one now).
+- **Found by running it on guardian:** `cargo test --all-targets` selects every binary, even one marked `test = false`, so `check` ran `fuzz/`'s five libFuzzer targets as tests, and each fuzzed with no end. The tests now run as plain `cargo test --no-fail-fast`, which keeps such targets out and runs the doctests too, so the `rust-doctest` step is gone (`rust_tests_keep_to_cargos_own_targets`).
+- **New:** `ignore` in `guardian.toml`, for `tests/fixtures`, `fuzz/seeds` and `templates` (whose `Cargo.toml` has placeholders, and which `init_rust_passes_its_own_check` checks as written), tested in `lint_leaves_ignored_folders_out`.
+- **Not done:** guardian has no `release-safe` profile; its `release` profile already keeps overflow checks and debug assertions, so `rust-test-release-safe` is skipped. Clippy's 923 suggestions are advice and weren't acted on.
+
 Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) should be set from phase 6's timings, not promised now.
 
 ## Dependencies

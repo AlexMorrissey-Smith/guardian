@@ -1,6 +1,9 @@
 //! One Zig file's syntax, from tree-sitter-zig: a token stream, plus the structures the
 //! checks need (functions, containers, pointer types, if chains, switches and test code),
 //! gathered in one walk of the tree so every check reads plain data.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use tree_sitter::{Node, Parser, Tree};
 
@@ -44,7 +47,7 @@ pub struct Parameter<'a> {
 #[derive(Debug)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "each flag is a separate fact about a signature"
+    reason = "R15 exception: each flag is a separate fact about a signature"
 )]
 pub struct Function<'a> {
     pub name: &'a str,
@@ -561,10 +564,10 @@ fn else_if(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-/// `const name` or `var name`: whether it is `var`, and the name. None for `x = 1` and `_ = f()`, which
-/// the grammar also calls declarations.
-/// The error union a return type is, if any. The grammar reads `!Io.File` as `(!Io).File`,
-/// so a qualified type hides its error union on the left of a field access.
+/// `const name` or `var name`: whether it is `var`, and the name. None for `x = 1` and `_ = f()`,
+/// which the grammar also calls declarations. The error union a return type is, if any. The grammar
+/// reads `!Io.File` as `(!Io).File`, so a qualified type hides its error union on the left of a
+/// field access.
 fn error_union(node: Node<'_>) -> Option<Node<'_>> {
     let mut current = node;
     // Each pass moves one field access left; a type with this many is not code anyone wrote.

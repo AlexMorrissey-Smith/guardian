@@ -3,6 +3,9 @@
 //!
 //! Zig makes this simpler than it is elsewhere. No name may shadow another that is in scope, so
 //! inside the container that declares it a bare name always means that declaration.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::syntax::{children, line_of};
 use std::collections::{HashMap, HashSet};
@@ -159,13 +162,13 @@ impl<'a, 't> Symbols<'a, 't> {
     /// The private declarations that nothing in the file uses. Nothing outside it can.
     pub fn unused(&self) -> Vec<(&'a str, usize)> {
         let is_used = |declaration: &Declaration<'_>| {
-            let outside = |at: &&usize| !declaration.span.contains(*at);
+            let outside = |at: usize| !declaration.span.contains(&at);
             let by_name = self.names.get(declaration.name).into_iter().flatten();
             let by_member = self.members.get(declaration.name).into_iter().flatten();
             by_name
-                .filter(outside)
+                .filter(|&&at| outside(at))
                 .any(|at| declaration.container.contains(at))
-                || by_member.copied().any(|at| outside(&&at))
+                || by_member.copied().any(outside)
                 || self.strings.contains(declaration.name)
         };
         let mut unused: Vec<(&str, usize)> = self

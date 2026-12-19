@@ -5,6 +5,9 @@
 //!
 //! A binary that doesn't answer as expected is run whole instead (`direct`): another Zig may
 //! change the protocol, and a project may have a test runner of its own.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::direct::End;
 use std::io::{Read, Write};
@@ -102,6 +105,7 @@ impl Session {
     }
 
     fn next(&mut self, deadline: Instant) -> Next {
+        // R2 exception: ends at the deadline at the latest.
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.heard.recv_timeout(left) {
@@ -116,6 +120,7 @@ impl Session {
     /// The next message with this tag, past any other.
     fn wait_for(&mut self, tag: u32, limit: Duration) -> Next {
         let deadline = Instant::now() + limit;
+        // R2 exception: ends at the deadline at the latest, since `next` does.
         loop {
             match self.next(deadline) {
                 Next::Message(found, _) if found != tag => {}

@@ -2,6 +2,9 @@
 //! scanned as a whole: line comments, nested block comments, string literals with escapes,
 //! raw strings (`r#"..."#`, any number of `#`), byte and C strings, and character literals,
 //! told apart from lifetimes (`'a`), which have no closing quote.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::languages::Comment;
 

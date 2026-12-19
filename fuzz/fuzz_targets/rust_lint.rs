@@ -10,6 +10,7 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::LazyLock;
 
 /// Parsed once: the registry is compiled in and never changes between inputs.
+// R6 exception: libFuzzer calls the target with no state, so the registry, read once, is global.
 static REGISTRY: LazyLock<Registry> =
     LazyLock::new(|| registry::load().expect("the compiled-in registry is valid"));
 

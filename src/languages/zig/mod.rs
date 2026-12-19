@@ -1,4 +1,7 @@
 //! Zig: comments from a small lexer, and everything else from tree-sitter-zig's syntax tree.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 mod checks;
 pub mod combine;
@@ -274,7 +277,8 @@ pub fn first_pass(texts: &[String]) -> Vec<Option<bool>> {
     std::thread::scope(|scope| {
         for _ in 0..workers.min(texts.len()) {
             scope.spawn(|| {
-                loop {
+                // Each pass takes a text, so no worker makes more passes than there are texts.
+                for _ in 0..texts.len() {
                     let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(text) = texts.get(index) else {
                         break;

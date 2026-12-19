@@ -7,6 +7,9 @@
 //! depends on those of every binary that holds it. As with Zig's own cache of test runs, a
 //! file that a test opens while it runs isn't seen. Another compiler, another guardian or another
 //! test command drops them all.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::{Mutant, Outcome, Verdict};
 use crate::git::Fingerprint;
@@ -104,7 +107,9 @@ impl Saved {
             return;
         };
         let line = line(&key(path, mutant), &hash, verdict);
-        let mut file = file.lock().expect("no writer panics");
+        let mut file = file
+            .lock()
+            .expect("no writer panics while it holds the file");
         if let Err(error) = file.write_all(line.as_bytes()) {
             eprintln!("guardian: {FILE}: {error}");
         }

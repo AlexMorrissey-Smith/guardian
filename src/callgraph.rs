@@ -8,6 +8,9 @@
 //!
 //! It also gives the deepest call chain that starts in project code outside the tests, and a
 //! stack bound for each entry point ([`stack`]).
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 mod ir;
 mod names;
@@ -151,8 +154,9 @@ struct Graph<'a> {
     module: Module<'a>,
     /// Each function's callees that are defined here.
     calls: Vec<Vec<usize>>,
-    /// What each function could call through a pointer, of what the project uses: every function with that signature whose
-    /// address is in the same place of a struct, or is used in some other way. Tests are left out, since only the test runner calls those.
+    /// What each function could call through a pointer, of what the project uses: every function
+    /// with that signature whose address is in the same place of a struct, or is used in some other
+    /// way. Tests are left out, since only the test runner calls those.
     indirect: Vec<Vec<usize>>,
 }
 
@@ -386,7 +390,10 @@ mod tests {
     #[test]
     fn fuzz_ir() {
         use crate::testing::{check, ensure};
-        const SEED: &str = "define void @a() !dbg !1 {\n  %1 = alloca [64 x [8 x i8]], align 1\n  call void @b(ptr @c)\n}\ndefine void @b() !dbg !2 {\n  call void @a()\n}\n!1 = distinct !DISubprogram(name: \"a\", file: !3, line: 4)\n!3 = !DIFile(filename: \"a.zig\", directory: \"/p\")\n";
+        const SEED: &str = "define void @a() !dbg !1 {\n  %1 = alloca [64 x [8 x i8]], align 1\n  \
+         call void @b(ptr @c)\n}\ndefine void @b() !dbg !2 {\n  call void @a()\n}\n!1 = distinct \
+         !DISubprogram(name: \"a\", file: !3, line: 4)\n!3 = !DIFile(filename: \"a.zig\", \
+         directory: \"/p\")\n";
         const PIECES: [&str; 9] = [
             "define ", "@", "\"", "[", " x ", "]", "call ", "!dbg !", "}\n",
         ];

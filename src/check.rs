@@ -1,7 +1,7 @@
 //! `guardian check`: everything to run before calling work done, and a record that it ran.
 //!
 //! 1. The project's tests, in a debug build and in the safe release build that ships. For Rust,
-//!    the doctests, `cargo fmt --check` and Clippy too.
+//!    `cargo fmt --check` and Clippy too.
 //! 2. Every rule on every line changed since the base, with no baseline.
 //!
 //! 3. The call graph, mutation testing of what changed, and fuzzing.
@@ -14,6 +14,9 @@
 //! on, else the first commit. So each run covers what changed since the last one that passed.
 //! The Stop hook reads the report. A check that is stopped writes what it has, marked
 //! `INCOMPLETE`, which is no pass.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 mod rust;
 
@@ -266,6 +269,9 @@ fn other_builds(
         let Some(language) = languages::detect(path).filter(|found| wanted.contains(found)) else {
             continue;
         };
+        if project.is_ignored(path)? {
+            continue;
+        }
         let absolute = project.root.join(path);
         let Some(folder) = absolute.parent() else {
             continue;

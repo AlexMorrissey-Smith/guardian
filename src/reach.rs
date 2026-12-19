@@ -1,6 +1,9 @@
 //! R10 across files: source that no build target reaches. The compiler leaves it out, and its
 //! tests with it, without a word. Each language says which files its build reaches
 //! (`languages::reached`).
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::finding::{Exceptions, Finding};
 use crate::languages;

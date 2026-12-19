@@ -5,9 +5,12 @@
 //! There are no types here. A name is a local variable, or a path of fields from one, such as
 //! `self.items`. What can't be followed is [`Value::Unknown`], which no check accuses.
 //!
-//! Lowering follows the nesting of the source by recursion, at most [`DEPTH_MAX`] deep. That is
-//! an exception to R1, listed in `PLAN.md`: an explicit stack would need every rule below split
-//! at each operand.
+//! R1 exception: lowering follows the nesting of the source by recursion, at most
+//! [`DEPTH_MAX`] deep. It is listed in `PLAN.md`: an explicit stack would need every rule below
+//! split at each operand.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::syntax::{children, line_of};
 use std::collections::{HashMap, HashSet};

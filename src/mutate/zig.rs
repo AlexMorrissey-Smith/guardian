@@ -6,6 +6,9 @@
 //!   `zig build test`).
 //! - Test binaries are run directly, not through `zig build`, and only those that could notice
 //!   the mutant, quickest first, up to the first that fails (`units`, `direct`).
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 mod combined;
 mod direct;

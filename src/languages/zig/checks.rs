@@ -1,5 +1,8 @@
 //! The rule and suggestion checks for Zig, ported from the legacy `tools/tidy.zig`. Most are
 //! patterns in the token stream; the rest read the structures `Syntax` gathered.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::syntax::{Function, Member, Range, Syntax};
 use crate::finding::Finding;
@@ -173,7 +176,13 @@ fn check_arrays(context: &mut Context<'_, '_>) {
     let maximum = u64::from(context.limits.stack_array_bytes_max);
     for &(name, line, bytes) in &syntax.arrays {
         let is_member = syntax.members.iter().any(|member| {
-            matches!(member, Member::Declaration { line: at, name: of, .. } if *at == line && *of == name)
+            let Member::Declaration {
+                line: at, name: of, ..
+            } = member
+            else {
+                return false;
+            };
+            *at == line && *of == name
         });
         let in_test = syntax
             .tokens
@@ -382,7 +391,8 @@ fn check_catch(context: &mut Context<'_, '_>, index: usize) {
         if !context.has_proof(line) && !context.has_proof(unreachable_line) {
             let words = context.limits.proof_words_min;
             let message = format!(
-                "`catch unreachable` needs a comment proving it: {words}+ words on why the error can't happen"
+                "`catch unreachable` needs a comment proving it: {words}+ words on why the error \
+                 can't happen"
             );
             context.at_token("R7", index, message);
         }
@@ -821,7 +831,7 @@ fn check_recursion(context: &mut Context<'_, '_>) {
 
 #[expect(
     clippy::similar_names,
-    reason = "caller and callee are the two ends of a call"
+    reason = "R10 exception: caller and callee are the two ends of a call"
 )]
 fn can_reach(caller: &Function<'_>, name: &str, through_self: bool, callee: &Function<'_>) -> bool {
     if callee.comptime_only || callee.name != name {

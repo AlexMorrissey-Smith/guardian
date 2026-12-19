@@ -4,6 +4,9 @@
 //!
 //! Frames are those of a debug build, which are larger than a release build's. C code that the
 //! program calls isn't counted.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::{Graph, names};
 use crate::graph;
@@ -429,8 +432,8 @@ define internal fastcc void @a.test.x() {
         (bounds(&graph, &locations), depth)
     }
 
-    /// A pointer reaches functions of its type whose address the project uses, and no others. A panic
-    /// is counted by itself.
+    /// A pointer reaches functions of its type whose address the project uses, and no others. A
+    /// panic is counted by itself.
     #[test]
     fn entries_have_bounds() {
         let (bounds, depth) = found(IR);
@@ -462,7 +465,8 @@ define internal fastcc void @a.test.x() {
         let cycle = |call: &str| {
             let ir = format!(
                 "define void @a.x() {{\n  %1 = alloca [8 x i8], align 1\n  {call} void @a.y()\n}}\n\
-                 define void @a.y() {{\n  %1 = alloca [24 x i8], align 1\n  {call} void @a.x()\n}}\n"
+                 define void @a.y() {{\n  %1 = alloca [24 x i8], align 1\n  {call} void \
+                 @a.x()\n}}\n"
             );
             found(&ir).1
         };

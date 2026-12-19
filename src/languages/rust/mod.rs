@@ -1,5 +1,8 @@
 //! Rust: comments from a lexer of its own, and the checks guardian makes from syntax on `syn`'s
 //! tree.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 pub mod cargo;
 mod checks;

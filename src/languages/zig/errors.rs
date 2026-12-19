@@ -11,6 +11,9 @@
 //!
 //! Each check sees one file. A call into another file is opaque, so S17 skips any function
 //! whose errors might come from a call.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::checks::Context;
 use super::syntax::{Function, Range, Switch, Syntax};
@@ -132,8 +135,8 @@ fn names_error(syntax: &Syntax<'_>, body: Range, name: &str) -> bool {
     })
 }
 
-/// S18: after a `try` that acquires something, a later `try` or `return error.X` needs an `errdefer` (or a
-/// `defer`) in between, or the acquisition leaks when that later `try` fails.
+/// S18: after a `try` that acquires something, a later `try` or `return error.X` needs an
+/// `errdefer` (or a `defer`) in between, or the acquisition leaks when that later `try` fails.
 fn check_errdefer(context: &mut Context<'_, '_>, function: &Function<'_>) {
     let syntax = context.syntax;
     let mut acquired: Option<&str> = None;

@@ -1,5 +1,8 @@
 //! Zig's lexical details: where comments are. Zig strings never span lines except as
 //! `\\` multiline-string lines, so each line can be scanned on its own.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::Comment;
 

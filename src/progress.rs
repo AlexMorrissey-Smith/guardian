@@ -4,6 +4,9 @@
 //!
 //! S13 exception: progress goes to standard error, which isn't buffered, so it shows at once
 //! in a file or a pipe too.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::report::append;
 use std::path::{Path, PathBuf};
@@ -70,6 +73,7 @@ struct State {
     last_line: Instant,
 }
 
+// R6 exception: a signal can stop guardian at any point, and needs what to report and clean up.
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> MutexGuard<'static, Option<State>> {
@@ -128,6 +132,7 @@ impl Drop for Watch {
 /// Looks for signals, and reports, until the command is over.
 fn watch() {
     let mut last_file: Option<Instant> = None;
+    // R2 exception: ends when the command does, which takes the state away.
     loop {
         if let Some(signal) = crate::process::signal() {
             interrupted(signal);
@@ -405,7 +410,8 @@ pub fn phase(name: &str, work: f64) {
 
 /// A guess at the seconds that the phases after this one take.
 pub fn later(seconds: f64) {
-    assert!(seconds.is_finite() && seconds >= 0.0, "{seconds}");
+    assert!(seconds.is_finite(), "{seconds}");
+    assert!(seconds >= 0.0, "{seconds}");
     change(|state| {
         if let Some(mutation) = &mut state.mutation {
             mutation.later = seconds;

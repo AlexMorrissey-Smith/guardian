@@ -27,8 +27,6 @@ pub struct Package {
     pub name: String,
     /// It has a `[lints]` table, or `lints.workspace = true`: its own Clippy levels.
     pub has_own_lints: bool,
-    /// It has a library, so it can have doctests.
-    pub has_library: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,19 +150,9 @@ fn package(value: &serde_json::Value) -> Result<Package, String> {
     let manifest = value["manifest_path"]
         .as_str()
         .ok_or("a package with no manifest")?;
-    let has_library = value["targets"].as_array().is_some_and(|targets| {
-        targets.iter().any(|target| {
-            target["kind"].as_array().is_some_and(|kinds| {
-                kinds.iter().any(|kind| {
-                    matches!(kind.as_str(), Some("lib" | "rlib" | "dylib" | "proc-macro"))
-                })
-            })
-        })
-    });
     Ok(Package {
         name: name.to_owned(),
         has_own_lints: read_manifest(Path::new(manifest))?.contains_key("lints"),
-        has_library,
     })
 }
 

@@ -2,6 +2,9 @@
 //! should find in arbitrary Zig, but some changes to a file must change its findings in a known
 //! way, or not at all. Each relation runs over the fixtures; the `#[ignore]`d ones also run
 //! over Zig's std (`cargo test -- --ignored`).
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::combine;
 use super::syntax;

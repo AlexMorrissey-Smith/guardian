@@ -1,6 +1,9 @@
 //! What each `guardian report` found, kept so the next report can say what changed: one
 //! small JSON snapshot per run under `.guardian/history/`, causes and counts only, so a
 //! finding that moves a line is not new.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::registry::{Effort, Tier};
 use serde::{Deserialize, Serialize};

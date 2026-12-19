@@ -2,6 +2,9 @@
 //! tree. Nothing is copied into the project being checked.
 //!
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use guardian::registry::{self, Language};
 use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, triage};

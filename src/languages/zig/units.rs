@@ -1,6 +1,9 @@
 //! The test binaries of a Zig build: how each is compiled, how it is run, and the files it is
 //! made from. `zig build --verbose` prints every command it runs, so guardian compiles and runs
 //! a binary exactly as the build does, without `zig build` in between.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::git::Fingerprint;
 use crate::registry::Language;
@@ -665,10 +668,13 @@ mod tests {
     use super::*;
 
     const OUTPUT: &str = "\
-info(verbose): /z/bin/zig build-exe --name configurer -Mroot=/z/lib/zig/compiler/configurer.zig -M@build=build.zig --listen=-
-info(verbose): /z/bin/zig test -Odebug --dep core -Mroot=src/a.zig -Mcore=src/core.zig --cache-dir .zig-cache --name a --listen=-
+info(verbose): /z/bin/zig build-exe --name configurer -Mroot=/z/lib/zig/compiler/configurer.zig \
+-M@build=build.zig --listen=-
+info(verbose): /z/bin/zig test -Odebug --dep core -Mroot=src/a.zig -Mcore=src/core.zig \
+--cache-dir .zig-cache --name a --listen=-
 info(verbose): pkg-config --list-all
-info(verbose): cd /p/x && NAME=\"a b\" ./.zig-cache/o/12/a --cache-dir=./.zig-cache --seed=0x12 --listen=-
+info(verbose): cd /p/x && NAME=\"a b\" ./.zig-cache/o/12/a --cache-dir=./.zig-cache --seed=0x12 \
+--listen=-
 error: 'a.test.b' failed
 ";
 

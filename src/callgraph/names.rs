@@ -1,5 +1,8 @@
 //! What a compiled program's symbol names say about its functions. Each language writes them its
 //! own way. Nothing compiles Rust for the call graph yet, so no name is special in it.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::registry::Language;
 

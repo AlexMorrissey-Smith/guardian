@@ -9,6 +9,9 @@
 //!
 //! An entry names the file, the function, and the line before and after the change, but not
 //! the line number, which other changes move. Each needs a reason in a `#` comment above it.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use super::Mutant;
 use std::collections::BTreeMap;
@@ -99,7 +102,8 @@ mod tests {
     /// An entry needs a reason above it; a blank line ends a group and its reason.
     #[test]
     fn entries_need_a_reason() {
-        let text = "# Only for debugging.\n# Never seen.\na b: x => y\nc d: x => y\n\n# Two.\ne f: x => y\n";
+        let text = "# Only for debugging.\n# Never seen.\na b: x => y\nc d: x => y\n\n# Two.\ne \
+         f: x => y\n";
         let accepted = Accepted::parse(text).expect("every entry has a reason");
         assert_eq!(
             accepted.entries["a b: x => y"],

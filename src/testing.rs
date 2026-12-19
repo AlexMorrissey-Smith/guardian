@@ -11,11 +11,15 @@
 //! - `exhaustive` tries every sequence of choices up to a depth, in order, so the first
 //!   failure it finds is the smallest. For small input spaces it proves the property for all
 //!   of them.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Tests run in parallel, so each directory gets its own number.
+// R6 exception: tests run in parallel threads, and each needs a directory of its own.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug)]
@@ -60,7 +64,7 @@ impl TempDir {
             ])
             .args(arguments)
             .output()
-            .expect("git runs");
+            .expect("tests need git on the PATH");
         assert!(status.status.success(), "git {arguments:?}: {status:?}");
     }
 }
