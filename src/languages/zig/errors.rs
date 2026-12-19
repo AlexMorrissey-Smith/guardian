@@ -3,6 +3,7 @@
 //!
 //! - R7: an error switch's `else => {}`; an unproven `else => unreachable`; and `_ = f()`
 //!   where `f`, in this file, returns an error union, with no comment saying why.
+//! - R7: a named error's `=> {}`, with no comment saying why.
 //! - S16: an `else` prong in an error switch, where a new error is handled silently.
 //! - S17: a declared error the function never returns.
 //! - S18: a `try` that can fail after an earlier `try` acquired something, with no
@@ -37,7 +38,7 @@ pub fn check(context: &mut Context<'_, '_>) {
 
 /// An error switch is `catch |e| switch (e)` or `else |e| switch (e)`: its condition is the
 /// error just captured.
-fn is_error_switch(syntax: &Syntax<'_>, token: usize) -> bool {
+pub fn is_error_switch(syntax: &Syntax<'_>, token: usize) -> bool {
     if token < 4 || !syntax.is(token + 1, "(") || !syntax.is(token + 3, ")") {
         return false;
     }
@@ -51,6 +52,16 @@ fn is_error_switch(syntax: &Syntax<'_>, token: usize) -> bool {
 fn check_error_switch(context: &mut Context<'_, '_>, switch: &Switch<'_>) {
     if !is_error_switch(context.syntax, switch.token) {
         return;
+    }
+    for case in switch.cases.iter().filter(|case| !case.is_else) {
+        let body = case.body.trim_end_matches(',').trim();
+        if body == "{}" && !context.has_comment(case.line) {
+            context.at_line(
+                "R7",
+                case.line,
+                "this error is dropped; handle it, or say why it doesn't matter".to_owned(),
+            );
+        }
     }
     for case in switch.cases.iter().filter(|case| case.is_else) {
         let body = case.body.trim_end_matches(',').trim();

@@ -2,6 +2,7 @@
 //! change meet (hotspots), the exception comments and what they still waive, how far the
 //! baseline has come down, and the function each surviving mutant is in.
 
+use crate::approved::Approved;
 use crate::finding::Finding;
 use crate::languages;
 use crate::lint;
@@ -74,8 +75,13 @@ pub struct Audited {
 }
 
 /// Lints a file as `lint` does, and reads its exception comments, marking each one that
-/// waived a finding.
-pub fn audit_file(registry: &Registry, root: &Path, path: &str) -> Audited {
+/// waived a finding. Exceptions that `approved` doesn't have are findings.
+pub fn audit_file(
+    registry: &Registry,
+    root: &Path,
+    path: &str,
+    approved: Option<&Approved>,
+) -> Audited {
     let mut file = FileFindings {
         path: path.to_owned(),
         findings: Vec::new(),
@@ -105,6 +111,11 @@ pub fn audit_file(registry: &Registry, root: &Path, path: &str) -> Audited {
             .waived
             .iter()
             .any(|(finding, comment)| finding.id == exception.id && *comment == exception.line);
+    }
+    if let Some(approved) = approved {
+        file.findings.extend(approved.check(&exceptions));
+        file.findings
+            .sort_by_key(|finding| (finding.line, finding.column));
     }
     Audited { file, exceptions }
 }
@@ -363,7 +374,7 @@ const text = \"not an R99 exception: at all\";
 ";
         let dir = crate::testing::TempDir::new("audit-exceptions");
         dir.write("a.zig", text);
-        let audited = audit_file(&registry, dir.path(), "a.zig");
+        let audited = audit_file(&registry, dir.path(), "a.zig", None);
         let summary: Vec<(usize, &str, bool, bool)> = audited
             .exceptions
             .iter()

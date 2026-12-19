@@ -20,6 +20,7 @@
 mod accepted;
 mod combined;
 
+use crate::config;
 use crate::finding::Finding;
 use crate::git::{self, ChangedLines};
 use crate::languages;
@@ -426,18 +427,13 @@ fn choose_command(
 /// `[mutate] test = ["zig", "build", "unit"]`. A project whose usual test step also lints or
 /// checks formatting names one that only runs the tests: those checks would see mutants.
 pub fn configured_command(build_root: &Path) -> Result<Option<Vec<String>>, String> {
-    let Some(file) = build_root
+    let Some(folder) = build_root
         .ancestors()
-        .map(|folder| folder.join("guardian.toml"))
-        .find(|file| file.is_file())
+        .find(|folder| folder.join(config::FILE).is_file())
     else {
         return Ok(None);
     };
-    let text =
-        std::fs::read_to_string(&file).map_err(|error| format!("{}: {error}", file.display()))?;
-    let table: toml::Table = text
-        .parse()
-        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let table = config::read(folder)?;
     let Some(words) = table.get("mutate").and_then(|mutate| mutate.get("test")) else {
         return Ok(None);
     };
@@ -451,7 +447,7 @@ pub fn configured_command(build_root: &Path) -> Result<Option<Vec<String>>, Stri
         Some(command) if !command.is_empty() => Ok(Some(command)),
         _ => Err(format!(
             "{}: `[mutate] test` must be a list of words, such as [\"zig\", \"build\", \"unit\"]",
-            file.display()
+            config::FILE
         )),
     }
 }

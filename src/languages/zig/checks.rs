@@ -12,8 +12,26 @@ const ABBREVIATIONS: [&str; 15] = [
     "idx", "cnt", "src", "dst", "dest", "buf", "tmp", "val", "num", "arr", "str", "res", "ret",
     "msg", "ptr",
 ];
-const BUILTINS_POINTER: [&str; 4] = ["@ptrCast", "@intFromPtr", "@ptrFromInt", "@alignCast"];
-const BUILTINS_REFLECTION: [&str; 4] = ["@typeInfo", "@Type", "@field", "@cImport"];
+const BUILTINS_POINTER: [&str; 6] = [
+    "@ptrCast",
+    "@intFromPtr",
+    "@ptrFromInt",
+    "@alignCast",
+    "@constCast",
+    "@fieldParentPtr",
+];
+const BUILTINS_REFLECTION: [&str; 7] = [
+    "@typeInfo",
+    "@Type",
+    "@field",
+    "@hasField",
+    "@hasDecl",
+    "@typeName",
+    "@cImport",
+];
+/// R10: a test that calls nothing whose name holds one of these, and has no `try`, can't fail
+/// for a wrong result.
+const CHECKING_WORDS: [&str; 5] = ["expect", "check", "fuzz", "assert", "verify"];
 /// R3: allocators in globals, which reach memory without being passed in.
 const GLOBAL_ALLOCATORS: [&str; 4] = [
     "page_allocator",
@@ -144,6 +162,50 @@ pub fn check(context: &mut Context<'_, '_>) {
         let message = format!("`else if` chain of {branches}; nest the ifs or switch on one value");
         context.at_line("S4", line, message);
     }
+    check_arrays(context);
+    check_tests(context);
+}
+
+/// R3: big arrays in a function's `var`s. `callgraph` sees the sizes this can't. Test code and
+/// container-level `var`s, which are R6's, are left out.
+fn check_arrays(context: &mut Context<'_, '_>) {
+    let syntax = context.syntax;
+    let maximum = u64::from(context.limits.stack_array_bytes_max);
+    for &(name, line, bytes) in &syntax.arrays {
+        let is_member = syntax.members.iter().any(|member| {
+            matches!(member, Member::Declaration { line: at, name: of, .. } if *at == line && *of == name)
+        });
+        let in_test = syntax
+            .tokens
+            .iter()
+            .position(|token| token.line == line)
+            .is_some_and(|token| syntax.in_test(token));
+        if bytes >= maximum && !is_member && !in_test {
+            let message = format!("`{name}` puts {bytes} bytes or more on the stack");
+            context.at_line("R3", line, message);
+        }
+    }
+}
+
+/// R10: a named test that can't fail for a wrong result.
+fn check_tests(context: &mut Context<'_, '_>) {
+    let syntax = context.syntax;
+    for range in &syntax.named_tests {
+        let checks = (range.first + 2..=range.last).any(|index| {
+            let token = syntax.tokens[index];
+            token.kind == "try"
+                || token.kind == "identifier"
+                    && (token.text == "SkipZigTest"
+                        || (token.text.starts_with("test") && token.text != "testing")
+                        || CHECKING_WORDS
+                            .iter()
+                            .any(|word| token.text.to_lowercase().contains(word)))
+        });
+        if !checks {
+            let message = "this test expects nothing, so it can't catch a wrong result";
+            context.at_token("R10", range.first, message.to_owned());
+        }
+    }
 }
 
 /// The token-level checks. Returns how many real assertions non-test code makes.
@@ -164,7 +226,14 @@ fn check_tokens(context: &mut Context<'_, '_>) -> usize {
             }
             "/" | "/=" => check_division(context, index),
             "." => check_default_options(context, index),
+            "[" => check_many_pointer(context, index),
+            "anyopaque" if !in_c_signature(syntax, index) => {
+                let message = "untyped pointer; name the type it points to";
+                context.at_token("R9", index, message.to_owned());
+            }
+            ".?" | "unreachable" => check_assumption(context, index),
             "identifier" => {
+                check_banned_name(context, index);
                 if is_assert_call(syntax, index) {
                     check_compound_assert(context, index);
                     let empty = check_tautology(context, index);
@@ -184,6 +253,115 @@ fn check_while(context: &mut Context<'_, '_>, index: usize) {
     let syntax = context.syntax;
     if syntax.is(index + 1, "(") && syntax.text_is(index + 2, "true") && syntax.is(index + 3, ")") {
         context.at_token("R2", index, "`while (true)` has no upper bound".to_owned());
+        return;
+    }
+    if !syntax.is(index + 1, "(") || syntax.in_test(index) || in_comptime(syntax, index) {
+        return;
+    }
+    let line = syntax.tokens[index].line;
+    let is_asserted = line
+        .checked_sub(2)
+        .and_then(|above| context.lines.get(above))
+        .is_some_and(|above| above.contains("assert("));
+    if !is_counted(syntax, index) && !is_asserted && !context.has_comment(line) {
+        let message = "nothing here says what bounds this `while`";
+        context.at_token("S26", index, message.to_owned());
+    }
+}
+
+/// A `while` whose shape shows its end: one that compares, and steps in its continue
+/// expression, as in `while (i < n) : (i += 1)`, or goes through an iterator. An `inline` one
+/// runs in the compiler.
+fn is_counted(syntax: &Syntax<'_>, index: usize) -> bool {
+    if index > 0 && syntax.is(index - 1, "inline") {
+        return true;
+    }
+    let close = closing_paren(syntax, index + 1);
+    // `while (items.next()) |item|`: an iterator ends with what it goes over.
+    if close >= index + 5
+        && syntax.text_is(close - 3, "next")
+        && syntax.is(close - 2, "(")
+        && syntax.is(close + 1, "|")
+    {
+        return true;
+    }
+    let compares = (index + 2..close)
+        .any(|at| matches!(syntax.tokens[at].kind, "<" | "<=" | ">" | ">=" | "!="));
+    if !compares || !syntax.is(close + 1, ":") || !syntax.is(close + 2, "(") {
+        return false;
+    }
+    (close + 3..closing_paren(syntax, close + 2))
+        .any(|at| matches!(syntax.tokens[at].kind, "+=" | "-="))
+}
+
+fn in_comptime(syntax: &Syntax<'_>, index: usize) -> bool {
+    syntax
+        .comptime_blocks
+        .iter()
+        .any(|range| range.holds(index))
+}
+
+fn in_c_signature(syntax: &Syntax<'_>, index: usize) -> bool {
+    syntax.c_signatures.iter().any(|range| range.holds(index))
+}
+
+/// R9: `[*]T`, `[*c]T` and `[*:0]T`, whose length the type doesn't hold. C's own signatures
+/// are left out.
+fn check_many_pointer(context: &mut Context<'_, '_>, index: usize) {
+    let syntax = context.syntax;
+    let is_many = syntax.is(index + 1, "*")
+        && (syntax.is(index + 2, "]")
+            || syntax.is(index + 2, ":")
+            || syntax.text_is(index + 2, "c") && syntax.is(index + 3, "]"));
+    if is_many && !in_c_signature(syntax, index) {
+        let message = "a pointer to many items without their count; use a slice";
+        context.at_token("R9", index, message.to_owned());
+    }
+}
+
+/// S27: `.?` and `unreachable` stop the program when they are wrong. `catch unreachable` and
+/// an error switch's `else => unreachable` are R7's.
+fn check_assumption(context: &mut Context<'_, '_>, index: usize) {
+    let syntax = context.syntax;
+    let token = syntax.tokens[index];
+    let is_handled = index > 0 && syntax.is(index - 1, "catch")
+        || syntax.switches.iter().any(|switch| {
+            super::errors::is_error_switch(syntax, switch.token)
+                && switch
+                    .cases
+                    .iter()
+                    .any(|case| case.is_else && case.line == token.line)
+        });
+    if is_handled || syntax.in_test(index) || in_comptime(syntax, index) {
+        return;
+    }
+    // `a != null and a.?`, or an assertion of it on the line above, shows it.
+    let shows_null = |line: usize| {
+        line.checked_sub(1)
+            .and_then(|at| context.lines.get(at))
+            .is_some_and(|text| text.contains(" null"))
+    };
+    let is_shown = token.kind == ".?" && (shows_null(token.line) || shows_null(token.line - 1));
+    if !is_shown && !context.has_proof(token.line) {
+        let message = format!("nothing says why `{}` can't fail here", token.text);
+        context.at_token("S27", index, message);
+    }
+}
+
+/// R1 `always_tail`, and R10 `SkipZigTest`.
+fn check_banned_name(context: &mut Context<'_, '_>, index: usize) {
+    match context.syntax.tokens[index].text {
+        "always_tail" => context.at_token(
+            "R1",
+            index,
+            "`always_tail` is recursion by another name; use a loop".to_owned(),
+        ),
+        "SkipZigTest" => context.at_token(
+            "R10",
+            index,
+            "a skipped test checks nothing; say in an exception where it does run".to_owned(),
+        ),
+        _ => {}
     }
 }
 
@@ -225,7 +403,15 @@ fn check_catch(context: &mut Context<'_, '_>, index: usize) {
 }
 
 fn check_builtin(context: &mut Context<'_, '_>, index: usize) {
-    let name = context.syntax.tokens[index].text;
+    let syntax = context.syntax;
+    let name = syntax.tokens[index].text;
+    if name == "@setRuntimeSafety" && syntax.is(index + 2, "false") {
+        let message = "@setRuntimeSafety(false) turns the safety checks off";
+        context.at_token("R10", index, message.to_owned());
+    }
+    if name == "@typeName" && syntax.in_test(index) {
+        return; // Only names what failed.
+    }
     if BUILTINS_POINTER.contains(&name) {
         context.at_token("R9", index, format!("{name} needs a justification"));
     }
@@ -442,7 +628,7 @@ fn check_functions(context: &mut Context<'_, '_>, assertions: usize) {
     let mut counted = 0;
     for function in &syntax.functions {
         check_signature(context, function);
-        let lines = function.lines();
+        let lines = own_lines(syntax, function);
         // Test helpers check with `expect`; R5 is about the code under test.
         if lines > trivial && !syntax.in_test(function.body.first) {
             counted += 1;
@@ -484,6 +670,29 @@ fn check_functions(context: &mut Context<'_, '_>, assertions: usize) {
     }
     check_recursion(context);
     check_global_allocators(context);
+}
+
+/// The lines a function counts for. One that returns a type is how Zig writes a generic type:
+/// the functions of that type count on their own, so their lines are left out.
+fn own_lines(syntax: &Syntax<'_>, function: &Function<'_>) -> usize {
+    if function.return_text != Some("type") {
+        return function.lines();
+    }
+    let within = |outer: &Function<'_>, inner: &Function<'_>| {
+        outer.body.first < inner.body.first && inner.body.last < outer.body.last
+    };
+    let inside: Vec<&Function<'_>> = syntax
+        .functions
+        .iter()
+        .filter(|inner| within(function, inner))
+        .collect();
+    let theirs: usize = inside
+        .iter()
+        .filter(|inner| !inside.iter().any(|other| within(other, inner)))
+        .map(|inner| inner.lines())
+        .sum();
+    // Functions that share a line would count it twice.
+    function.lines().saturating_sub(theirs).max(1)
 }
 
 fn is_setup_function(context: &Context<'_, '_>, name: &str) -> bool {

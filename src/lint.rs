@@ -1,10 +1,13 @@
 //! `guardian lint` and `guardian baseline`: the per-file rules, over files in parallel.
 
+use crate::approved::Approved;
+use crate::audit;
 use crate::baseline;
 use crate::finding::Finding;
 use crate::git;
 use crate::languages;
 use crate::project::Project;
+use crate::reach;
 use crate::registry::Registry;
 use crate::report::{self, FileFindings, Show};
 use std::path::Path;
@@ -33,7 +36,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         Some(base) => (changed(registry, &project, base, &pathspecs)?, false),
         None => with_baseline(
             &project,
-            lint_files(registry, &project.root, &project.sources(&pathspecs)?),
+            lint_files(registry, &project, &project.sources(&pathspecs)?)?,
         )?,
     };
     for file in &mut files {
@@ -68,7 +71,7 @@ pub fn baseline_command(registry: &Registry, arguments: &[String]) -> Result<Exi
     let Location {
         project, pathspecs, ..
     } = locate(arguments)?;
-    let linted = lint_files(registry, &project.root, &project.sources(&pathspecs)?);
+    let linted = lint_files(registry, &project, &project.sources(&pathspecs)?)?;
     let files: Vec<(String, Vec<Finding>)> = linted
         .into_iter()
         .map(|file| (file.path, file.findings))
@@ -171,7 +174,7 @@ pub fn changed(
         .filter(|path| languages::detect(path).is_some() && project.root.join(path).is_file())
         .cloned()
         .collect();
-    let linted = lint_files(registry, &project.root, &paths);
+    let linted = lint_files(registry, project, &paths)?;
     Ok(linted
         .into_iter()
         .map(|file| {
@@ -210,9 +213,19 @@ pub fn with_baseline(
     Ok((files, improved))
 }
 
-/// Lints each root-relative path, spread over the machine's cores.
-pub fn lint_files(registry: &Registry, root: &Path, paths: &[String]) -> Vec<FileFindings> {
-    map_files(paths, |path| lint_file(registry, root, path))
+/// Lints each root-relative path, spread over the machine's cores, and then what only shows
+/// across files: exceptions nobody approved, and files the build doesn't reach.
+pub fn lint_files(
+    registry: &Registry,
+    project: &Project,
+    paths: &[String],
+) -> Result<Vec<FileFindings>, String> {
+    let approved = Approved::load(&project.root)?;
+    let mut files = map_files(paths, |path| {
+        audit::audit_file(registry, &project.root, path, approved.as_ref()).file
+    });
+    reach::check(project, &mut files)?;
+    Ok(files)
 }
 
 /// `each` of the paths, in their order, spread over the machine's cores.
@@ -248,21 +261,17 @@ pub fn map_files<T: Send>(paths: &[String], each: impl Fn(&str) -> T + Sync) -> 
     results.into_iter().map(|(_, done)| done).collect()
 }
 
-/// Lints one file. A file guardian can't read becomes a note, which fails the lint.
+/// Lints one file, without the checks that read others. A file guardian can't read becomes a
+/// note, which fails the lint; so does a list of approved exceptions it can't read.
 pub fn lint_file(registry: &Registry, root: &Path, path: &str) -> FileFindings {
-    let mut file = FileFindings {
-        path: path.to_owned(),
-        findings: Vec::new(),
-        notes: Vec::new(),
-    };
-    let Some(language) = languages::detect(path) else {
-        return file;
-    };
-    match read(&root.join(path)) {
-        Ok(text) => file.findings = languages::lint(registry, language, &text),
-        Err(error) => file.notes.push(error),
+    match Approved::load(root) {
+        Ok(approved) => audit::audit_file(registry, root, path, approved.as_ref()).file,
+        Err(error) => {
+            let mut file = audit::audit_file(registry, root, path, None).file;
+            file.notes.push(error);
+            file
+        }
     }
-    file
 }
 
 /// A source file's text; too large or not UTF-8 is an error.
@@ -333,7 +342,11 @@ mod tests {
             };
             dir.write(path, text);
         }
-        let files = lint_files(&registry, dir.path(), &paths);
+        let project = Project {
+            root: dir.path().to_path_buf(),
+            git: false,
+        };
+        let files = lint_files(&registry, &project, &paths).expect("the project reads");
         let order: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(order, paths);
         assert!(

@@ -3,10 +3,12 @@
 //! targets in `fuzz/` call it directly.
 
 pub mod agents;
+pub mod approved;
 pub mod audit;
 pub mod baseline;
 pub mod callgraph;
 pub mod check;
+pub mod config;
 pub mod finding;
 pub mod fuzz;
 pub mod git;
@@ -19,6 +21,7 @@ pub mod lint;
 pub mod mutate;
 pub mod process;
 pub mod project;
+pub mod reach;
 pub mod registry;
 pub mod report;
 #[cfg(test)]

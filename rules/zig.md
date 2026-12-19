@@ -29,6 +29,8 @@ for (0..node_count_max) |_| {
 
 ### R2
 
+- A `while` that doesn't count (`while (i < n) : (i += 1)`) or go through an iterator says what ends it, in a comment or an assertion on the line above (S26).
+
 ```zig
 var cursor: ?u16 = start;
 for (0..node_count_max) |_| {
@@ -60,6 +62,7 @@ pub fn push(queue: *Queue, event: Event) error{QueueFull}!void {
 
 ### R4
 
+- A function that returns a type counts without the functions inside that type, which each count on their own.
 - Simpler return types, in order: `void`, `bool`, `u32`, `?u32`, `!u32`.
 
 ### R5
@@ -81,21 +84,21 @@ comptime {
 
 ### R7
 
-- No `catch {}`, no `else => {}` in an error switch, and no `_ = fallible();` without a comment.
-- `catch unreachable` and `else => unreachable` need a proof comment.
+- No `catch {}`, no `else => {}` in an error switch, and no `error.X => {}` or `_ = fallible();` without a comment.
+- `catch unreachable` and `else => unreachable` need a proof comment. So do `.?` and any other `unreachable` (S27); for `.?`, a null check on that line or the one above is enough.
 - Every `pub fn` except `main` returns an explicit error set: `error{QueueFull}!void`, not `!void`.
 - `else => |e| return e` is fine; naming every error is better.
 - Prove `errdefer` cleanup with `std.testing.checkAllAllocationFailures`.
 
 ### R8
 
-- Reflection is `@typeInfo`, `@Type` and `@field`. Prefer a concrete type or `comptime T: type` to `anytype` (S11).
+- Reflection is `@typeInfo`, `@Type`, `@field`, `@hasField`, `@hasDecl` and, outside tests, `@typeName`. Prefer a concrete type or `comptime T: type` to `anytype` (S11).
 - No `@import("build_options")` unless asked. Translate C with `b.addTranslateC`, not `@cImport`.
 
 ### R9
 
-- Slices, not `[*]T`; `[*c]T` only at the C boundary. No `**T`, `*[*]T` or `[*]*T`.
-- `@ptrCast`, `@intFromPtr`, `@ptrFromInt` and `@alignCast` each need an R9 exception.
+- Slices, not `[*]T`; `[*c]T` and `anyopaque` only at the C boundary: in the signature of a function that is `extern`, `export` or has a `callconv`. No `**T`, `*[*]T` or `[*]*T`.
+- `@ptrCast`, `@alignCast`, `@constCast`, `@intFromPtr`, `@ptrFromInt` and `@fieldParentPtr` each need an R9 exception.
 - No `*const fn`. `std`'s `Allocator`, `Io` and `Writer` are vtables: accept them, don't build more.
 
 ```zig
@@ -112,7 +115,9 @@ fn apply(operation: Operation, a: u32, b: u32) u32 {
 ### R10
 
 - `{{check}}` runs `zig build test`, and again with `-Doptimize=ReleaseSafe` when the build offers that option. A build that picks its own modes must test ReleaseSafe in its own test step.
-- Zig compiles only what is used: the root test calls `std.testing.refAllDecls(@This())`.
+- Zig compiles only what is used: the root test calls `std.testing.refAllDecls(@This())`. A file that nothing imports never runs its tests.
+- A named test has something that can fail: a `try`, or a call whose name has `expect`, `check`, `assert`, `verify` or `fuzz` in it.
+- `SkipZigTest` and `@setRuntimeSafety(false)` need an R10 exception.
 - Allocation failure: `std.testing.checkAllAllocationFailures` with `std.testing.allocator`. Model tests seed from `std.testing.random_seed` (`--seed` replays). Fuzz tests use `std.testing.fuzz`. Inject failures with a test `std.Io` or a writer that fails after N bytes.
 
 ### R11

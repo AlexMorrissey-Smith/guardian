@@ -128,6 +128,13 @@ pub struct Syntax<'a> {
     /// The file has tests and declares nothing `pub`, so only its tests can use it: lint
     /// treats all of it as test code. Mutation testing doesn't, as the legacy tool didn't.
     pub test_only_file: bool,
+    /// Token ranges of the named `test` blocks. One without a name only pulls in other files.
+    pub named_tests: Vec<Range>,
+    /// Token ranges of declarations at the C boundary: an `extern` function, and the
+    /// signature of one that is `export` or has a `callconv`. Their pointers are C's.
+    pub c_signatures: Vec<Range>,
+    /// Arrays in `var`s, with their name, line, and size in bytes as far as the text tells.
+    pub arrays: Vec<(&'a str, usize, u64)>,
     /// Token ranges of `comptime` blocks and expressions, which run in the compiler.
     pub comptime_blocks: Vec<Range>,
     /// Line ranges the parser couldn't read. Findings there are dropped, not guessed at.
@@ -192,13 +199,20 @@ impl<'a> Syntax<'a> {
         match node.kind() {
             "ERROR" => self.unparsed.push(lines_of(node)),
             _ if node.is_missing() => self.unparsed.push(lines_of(node)),
-            "function_declaration" => self.add_function(node, text),
+            "function_declaration" => {
+                self.add_c_signature(node, text);
+                self.add_function(node, text);
+            }
             "comptime_declaration" | "comptime_expression" | "comptime_statement" => {
                 self.comptime_blocks.push(self.range_of(node));
             }
             "test_declaration" => {
                 *has_test = true;
-                self.tests.push(self.range_of(node));
+                let range = self.range_of(node);
+                self.tests.push(range);
+                if !self.is(range.first + 1, "{") {
+                    self.named_tests.push(range);
+                }
             }
             "source_file" | "struct_declaration" | "union_declaration" | "enum_declaration"
             | "opaque_declaration" => {
@@ -254,6 +268,21 @@ impl<'a> Syntax<'a> {
         self.unparsed
             .iter()
             .any(|&(first, last)| first <= line && line <= last)
+    }
+
+    fn add_c_signature(&mut self, node: Node<'_>, text: &str) {
+        let range = self.range_of(node);
+        let Some(body) = node.child_by_field_name("body") else {
+            self.c_signatures.push(range);
+            return;
+        };
+        let signature = &text[node.start_byte()..body.start_byte()];
+        if signature.contains("export ") || signature.contains("callconv(") {
+            self.c_signatures.push(Range {
+                first: range.first,
+                last: self.range_of(body).first,
+            });
+        }
     }
 
     fn add_function(&mut self, node: Node<'_>, text: &'a str) {
@@ -386,6 +415,13 @@ impl<'a> Syntax<'a> {
     /// (`const a, const b = pair;`).
     fn add_declaration(&mut self, node: Node<'_>, text: &'a str) {
         let parts = children(node);
+        if let Some((true, name)) = declaration(node, text)
+            && let Some(bytes) = node
+                .child_by_field_name("type")
+                .and_then(|type_node| array_bytes(type_node, text))
+        {
+            self.arrays.push((name, line_of(node), bytes));
+        }
         for (index, part) in parts.iter().enumerate() {
             if !matches!(part.kind(), "const" | "var") {
                 continue;
@@ -471,6 +507,37 @@ impl<'a> Syntax<'a> {
             })
             .collect();
         self.switches.push(Switch { token, cases });
+    }
+}
+
+/// The least a type of array with a literal length takes, in bytes: an element whose size the
+/// text doesn't tell counts as one byte. None for other types, and lengths with names in them.
+fn array_bytes(node: Node<'_>, text: &str) -> Option<u64> {
+    if node.kind() != "array_type" {
+        return None;
+    }
+    let (length, element) = text[node.byte_range()].strip_prefix('[')?.split_once(']')?;
+    let count = length
+        .split(':')
+        .next()?
+        .split('*')
+        .map(|factor| integer(factor.trim()))
+        .try_fold(1_u64, |product, factor| product.checked_mul(factor?))?;
+    let size = match element.trim() {
+        "usize" | "isize" | "u64" | "i64" | "f64" => 8,
+        "u128" | "i128" | "f128" => 16,
+        "u32" | "i32" | "f32" => 4,
+        "u16" | "i16" | "f16" => 2,
+        _ => 1,
+    };
+    count.checked_mul(size)
+}
+
+fn integer(text: &str) -> Option<u64> {
+    let digits = text.replace('_', "");
+    match digits.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16).ok(),
+        None => digits.parse().ok(),
     }
 }
 

@@ -133,20 +133,43 @@ fn reaches(root: &Path, entry: &str, files: &[String]) -> bool {
         if !seen.insert(path.clone()) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(root.join(&path)) else {
-            continue;
-        };
-        let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
-        for import in text.split("@import(\"").skip(1) {
-            let Some((name, _)) = import.split_once('"') else {
-                continue;
-            };
-            if Path::new(name).extension().is_some_and(|end| end == "zig") {
-                waiting.push(normalize(folder, name));
-            }
+        if let Ok(text) = std::fs::read_to_string(root.join(&path)) {
+            waiting.extend(imports(&path, &text));
         }
     }
     files.iter().all(|file| seen.contains(file))
+}
+
+/// The `.zig` files that the file at `path` imports or embeds by a relative path, resolved.
+pub fn imports(path: &str, text: &str) -> Vec<String> {
+    let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+    quoted_paths(text)
+        .filter(|(before, _)| before.ends_with("@import(") || before.ends_with("@embedFile("))
+        .map(|(_, name)| normalize(folder, name))
+        .collect()
+}
+
+/// Every string in the text that names a `.zig` file, as written. None when one is only the
+/// end of a path, as in `folder ++ "/main.zig"`.
+pub fn source_paths(text: &str) -> Option<Vec<String>> {
+    quoted_paths(text)
+        .map(|(before, name)| (!before.ends_with("++")).then(|| name.to_owned()))
+        .collect()
+}
+
+/// Strings that end in `.zig`, each with what stands before it on its line. Lines that are
+/// only a comment are left out.
+fn quoted_paths(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    const END: &str = ".zig\"";
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| {
+            line.match_indices(END).filter_map(move |(at, _)| {
+                let start = line[..at].rfind('"')?;
+                let name = &line[start + 1..at + END.len() - 1];
+                Some((line[..start].trim_end(), name))
+            })
+        })
 }
 
 /// `folder/name` with `.` and `..` resolved.

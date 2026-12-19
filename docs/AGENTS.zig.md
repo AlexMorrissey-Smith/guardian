@@ -11,31 +11,31 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 
 ## 1. Quick reference
 
-| ID  | Rule                                                             | Checked by                                                        |
-| --- | ---------------------------------------------------------------- | ----------------------------------------------------------------- |
-| R1  | No recursion; simple control flow                                | `lint` within a file; `callgraph` across files                    |
-| R2  | Every loop, queue and buffer has a fixed upper bound             | `lint`: `while (true)`                                            |
-| R3  | No allocation after initialization; no large stack frames        | `lint`: allocators outside setup; `callgraph`: stack arrays       |
-| R4  | Functions are 60 lines or fewer                                  | `lint`                                                            |
-| R5  | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail              |
-| R6  | Smallest possible scope; no mutable globals                      | `lint`: container-level `var`                                     |
-| R7  | Handle every error; validate every parameter                     | `lint`: `catch {}`, error switches, `_ = f()`, proofs, error sets |
-| R8  | No metaprogramming beyond the simple                             | `lint`: reflection built-ins, `@cImport`                          |
-| R9  | One level of pointers; no function pointers; casts justified     | `lint`                                                            |
-| R10 | Tests pass in debug and safe builds; every check is clean        | `guardian check`                                                  |
-| R11 | Lines are 100 columns or fewer                                   | `lint`                                                            |
-| R12 | Split compound assertions                                        | `lint`                                                            |
-| R13 | Simple, positive conditions                                      | Review                                                            |
-| R14 | Index, count and size are different quantities                   | Review                                                            |
-| R15 | Explicit options at call sites                                   | Review                                                            |
-| R16 | Explicitly sized integers for data; checked conversions          | Review                                                            |
-| R17 | Names carry meaning; units and qualifiers go last                | Review                                                            |
-| R18 | Comments explain why                                             | Review                                                            |
-| R19 | Large values are built in place and never copied                 | Review                                                            |
-| R20 | No new dependencies, no new TODOs                                | `lint`: `TODO`, `FIXME`, `XXX`                                    |
-| R22 | Every buffer travels with its size                               | `lint`: many-item pointers (R9); review                           |
-| R24 | Ownership and lifetime are explicit                              | Review; `std.testing.allocator` finds leaks                       |
-| R25 | Shared state is atomic or locked                                 | Review                                                            |
+| ID  | Rule                                                             | Checked by                                                                                                            |
+| --- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| R1  | No recursion; simple control flow                                | `lint` within a file; `callgraph` across files                                                                        |
+| R2  | Every loop, queue and buffer has a fixed upper bound             | `lint`: `while (true)`; other loops are S26                                                                           |
+| R3  | No allocation after initialization; no large stack frames        | `lint`: allocators outside setup, arrays with a literal size; `callgraph`: every stack array                          |
+| R4  | Functions are 60 lines or fewer                                  | `lint`                                                                                                                |
+| R5  | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail                                                                  |
+| R6  | Smallest possible scope; no mutable globals                      | `lint`: container-level `var`                                                                                         |
+| R7  | Handle every error; validate every parameter                     | `lint`: `catch {}`, error switches, `_ = f()`, proofs, error sets                                                     |
+| R8  | No metaprogramming beyond the simple                             | `lint`: reflection built-ins, `@cImport`                                                                              |
+| R9  | One level of pointers; no function pointers; casts justified     | `lint`                                                                                                                |
+| R10 | Tests pass in debug and safe builds; every check is clean        | `guardian check`; `lint`: files nothing imports, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety(false)` |
+| R11 | Lines are 100 columns or fewer                                   | `lint`                                                                                                                |
+| R12 | Split compound assertions                                        | `lint`                                                                                                                |
+| R13 | Simple, positive conditions                                      | Review                                                                                                                |
+| R14 | Index, count and size are different quantities                   | Review                                                                                                                |
+| R15 | Explicit options at call sites                                   | Review                                                                                                                |
+| R16 | Explicitly sized integers for data; checked conversions          | Review                                                                                                                |
+| R17 | Names carry meaning; units and qualifiers go last                | Review                                                                                                                |
+| R18 | Comments explain why                                             | Review                                                                                                                |
+| R19 | Large values are built in place and never copied                 | Review                                                                                                                |
+| R20 | No new dependencies, no new TODOs                                | `lint`: `TODO`, `FIXME`, `XXX`                                                                                        |
+| R22 | Every buffer travels with its size                               | `lint`: many-item pointers (R9); review                                                                               |
+| R24 | Ownership and lifetime are explicit                              | Review; `std.testing.allocator` finds leaks                                                                           |
+| R25 | Shared state is atomic or locked                                 | Review                                                                                                                |
 
 ## 2. Workflow
 
@@ -75,6 +75,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 - **Format:** `// <ID> exception: <reason>`, on the line or in the comment block directly above it; above the function for R3 and R4. The reason says why the code is still safe. "Needed for this to work" is not a reason.
 - **File-wide:** a `//!` comment at the top, only when the whole file is the exception: `//! R8 exception: this module is the serializer.`
 - **A proof is not an exception.** Code that assumes something can't happen (an `unreachable`, a discarded error) carries a comment of at least 4 words saying what was checked, and where.
+- **Approved list:** in a project with a `docs/exceptions.md`, each exception to a rule needs a row there. Only the user approves a new one.
 - MUST NOT add exceptions to code you weren't asked to touch, or before trying to meet the rule. MUST list every new one in your summary.
 - A suggestion you judge wrong for this code needs no exception: leave it, and list it under "Suggestions left".
 
@@ -112,6 +113,8 @@ for (0..node_count_max) |_| {
 - An endless loop is allowed only for a top-level event or server loop, with an R2 exception.
 - **Limit everything:** queues, buffers, retries, connections, message sizes, path lengths. At the limit return an error; never grow.
 - Queue outside events up to a limit and process them in batches, at your own pace.
+
+- A `while` that doesn't count (`while (i < n) : (i += 1)`) or go through an iterator says what ends it, in a comment or an assertion on the line above (S26).
 
 ```zig
 var cursor: ?u16 = start;
@@ -157,6 +160,7 @@ pub fn push(queue: *Queue, event: Event) error{QueueFull}!void {
 - To split, **keep control flow and state changes in the parent**; move straight-line work into helpers that compute and return. Leaf functions are pure.
 - Prefer simpler return types: each step from "returns nothing" to "returns a value that can fail" adds cases every caller must handle.
 
+- A function that returns a type counts without the functions inside that type, which each count on their own.
 - Simpler return types, in order: `void`, `bool`, `u32`, `?u32`, `!u32`.
 
 ### R5: Every function checks its inputs or result; no filler assertions
@@ -203,8 +207,8 @@ comptime {
 - **A failed operation leaves nothing behind:** undo each earlier step (S18), and test it.
 - Check parameters: assertions for programmer errors, returned errors for bad input.
 
-- No `catch {}`, no `else => {}` in an error switch, and no `_ = fallible();` without a comment.
-- `catch unreachable` and `else => unreachable` need a proof comment.
+- No `catch {}`, no `else => {}` in an error switch, and no `error.X => {}` or `_ = fallible();` without a comment.
+- `catch unreachable` and `else => unreachable` need a proof comment. So do `.?` and any other `unreachable` (S27); for `.?`, a null check on that line or the one above is enough.
 - Every `pub fn` except `main` returns an explicit error set: `error{QueueFull}!void`, not `!void`.
 - `else => |e| return e` is fine; naming every error is better.
 - Prove `errdefer` cleanup with `std.testing.checkAllAllocationFailures`.
@@ -217,7 +221,7 @@ comptime {
 - Prefer concrete types. A simple generic container is fine; computation in the type system is not.
 - No build options or feature flags unless asked: each doubles the configurations to test.
 
-- Reflection is `@typeInfo`, `@Type` and `@field`. Prefer a concrete type or `comptime T: type` to `anytype` (S11).
+- Reflection is `@typeInfo`, `@Type`, `@field`, `@hasField`, `@hasDecl` and, outside tests, `@typeName`. Prefer a concrete type or `comptime T: type` to `anytype` (S11).
 - No `@import("build_options")` unless asked. Translate C with `b.addTranslateC`, not `@cImport`.
 
 ### R9: One level of pointers; no function pointers; casts justified
@@ -229,8 +233,8 @@ comptime {
 - No function pointers or hand-written vtables: dispatch with an enum and a `switch`.
 - Each pointer cast needs an R9 exception saying why it is valid.
 
-- Slices, not `[*]T`; `[*c]T` only at the C boundary. No `**T`, `*[*]T` or `[*]*T`.
-- `@ptrCast`, `@intFromPtr`, `@ptrFromInt` and `@alignCast` each need an R9 exception.
+- Slices, not `[*]T`; `[*c]T` and `anyopaque` only at the C boundary: in the signature of a function that is `extern`, `export` or has a `callconv`. No `**T`, `*[*]T` or `[*]*T`.
+- `@ptrCast`, `@alignCast`, `@constCast`, `@intFromPtr`, `@ptrFromInt` and `@fieldParentPtr` each need an R9 exception.
 - No `*const fn`. `std`'s `Allocator`, `Io` and `Writer` are vtables: accept them, don't build more.
 
 ```zig
@@ -263,7 +267,9 @@ Each behavior change gets the tests that apply:
 - **Data and structure:** writing a collection out writes every item, and a reload has every item.
 
 - `guardian check` runs `zig build test`, and again with `-Doptimize=ReleaseSafe` when the build offers that option. A build that picks its own modes must test ReleaseSafe in its own test step.
-- Zig compiles only what is used: the root test calls `std.testing.refAllDecls(@This())`.
+- Zig compiles only what is used: the root test calls `std.testing.refAllDecls(@This())`. A file that nothing imports never runs its tests.
+- A named test has something that can fail: a `try`, or a call whose name has `expect`, `check`, `assert`, `verify` or `fuzz` in it.
+- `SkipZigTest` and `@setRuntimeSafety(false)` need an R10 exception.
 - Allocation failure: `std.testing.checkAllAllocationFailures` with `std.testing.allocator`. Model tests seed from `std.testing.random_seed` (`--seed` replays). Fuzz tests use `std.testing.fuzz`. Inject failures with a test `std.Io` or a writer that fails after N bytes.
 
 ## 5. TigerStyle additions
@@ -382,6 +388,8 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | S16 | R7       | A catch-all over errors or enum values                        | `lint`: `else` in an error switch                        |
 | S17 | R7       | A declared error nothing produces                             | `lint`: error-set member                                 |
 | S18 | R7, R24  | A failure path that leaves state half-changed                 | `lint`: a `try` after an acquisition, with no `errdefer` |
+| S26 | R2       | A `while` whose bound isn't clear                             | `lint`: a `while` that doesn't count, with no comment    |
+| S27 | R7       | An assumption with no reason given                            | `lint`: `.?` and `unreachable`                           |
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
 - A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".

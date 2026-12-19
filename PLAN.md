@@ -15,12 +15,12 @@
 
 Feedback has to be fast enough that nobody waits for it. Each check runs at the point where it's cheap enough.
 
-| When                             | What                                          | Budget          |
-| -------------------------------- | --------------------------------------------- | --------------- |
-| Each edit (hook, editor on save) | One file: parse, every per-file rule          | < 50 ms         |
-| Each shell command or commit     | Changed files, in parallel                    | < 500 ms        |
-| On demand: `guardian callgraph`  | Recursion across files and stack arrays       | seconds         |
-| `guardian check`, before done    | Tests, call graph, mutation testing, fuzzing  | seconds–minutes |
+| When                             | What                                         | Budget          |
+| -------------------------------- | -------------------------------------------- | --------------- |
+| Each edit (hook, editor on save) | One file: parse, every per-file rule         | < 50 ms         |
+| Each shell command or commit     | Changed files, in parallel                   | < 500 ms        |
+| On demand: `guardian callgraph`  | Recursion across files and stack arrays      | seconds         |
+| `guardian check`, before done    | Tests, call graph, mutation testing, fuzzing | seconds–minutes |
 
 - Each finding gives `file:line:col`, ID, title and the registry's hint. The hook puts rule findings first and caps the count.
 - Anything slower than a parse (a compiler, a test run) stays out of the edit hook and goes in `check`.
@@ -29,7 +29,8 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 
 The details are in the git history.
 
-- **Per-file checks** on tree-sitter-zig, matching the legacy zig-guardrails on all 28 fixtures and all 32,824 findings in Zig 0.17's std.
+- **Per-file checks** on tree-sitter-zig, matching the legacy zig-guardrails on all 28 fixtures and all 32,824 findings in Zig 0.17's std when they were ported. Since then, checks from gui's linter: more of R1, R3 and R7–R10, S26 and S27, and R4 counting a generic type without its functions.
+- **Checks across files:** source the build doesn't reach (R10), and exceptions missing from the project's approved list.
 - **The LLVM IR call graph:** R1 across files, R3 and S14 stack arrays, and the deepest chain.
 - **Mutation testing** from one build for most mutants, with the rest in parallel copies with warm caches, and a list of accepted mutants. Also **fuzzing** through `zig build test --fuzz`.
 - **`guardian init zig`** and the Claude Code hooks.
@@ -37,7 +38,6 @@ The details are in the git history.
 
 ## Next
 
-- **More R2, R9 and R10 checks,** from gui's linter: files no test reaches, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety`, `@constCast`, `@fieldParentPtr`, and a `while` that nothing bounds.
 - **Report suggestions:** fuzz tests for parsers, heap tests, repeated patterns.
 - **A format step in `check`:** `zig fmt --check`, so R11 layout findings come back as one `auto` item, as the report already supports.
 

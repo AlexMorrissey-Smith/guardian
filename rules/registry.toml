@@ -44,7 +44,7 @@ kind = "rule"
 tier = "structure"
 title = "Every loop, queue and buffer has a fixed upper bound"
 hint = "Loop over `0..limit` and treat running out the bound as a bug."
-zig = "`lint`: `while (true)`"
+zig = "`lint`: `while (true)`; other loops are S26"
 
 [[entries]]
 id = "R3"
@@ -52,7 +52,7 @@ kind = "rule"
 tier = "structure"
 title = "No allocation after initialization; no large stack frames"
 hint = "Reserve the worst case during setup; take no allocator after it."
-zig = "`lint`: allocators outside setup; `callgraph`: stack arrays"
+zig = "`lint`: allocators outside setup, arrays with a literal size; `callgraph`: every stack array"
 
 [[entries]]
 id = "R4"
@@ -108,7 +108,7 @@ kind = "rule"
 tier = "breaks"
 title = "Tests pass in debug and safe builds; every check is clean"
 hint = "Run the full check and fix what it reports."
-zig = "`guardian check`"
+zig = "`guardian check`; `lint`: files nothing imports, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety(false)`"
 
 # TigerStyle.
 
@@ -474,3 +474,21 @@ tier = "structure"
 title = "Logic in a file that imports a UI framework"
 hint = "Move it to a target that doesn't import SwiftUI, where every rule applies."
 protects = ["R3", "R5"]
+
+[[entries]]
+id = "S26"
+kind = "suggestion"
+tier = "structure"
+title = "A `while` whose bound isn't clear"
+hint = "Loop over `0..limit`, or say in a comment or an assertion above it what ends it."
+protects = ["R2"]
+zig = "`lint`: a `while` that doesn't count, with no comment"
+
+[[entries]]
+id = "S27"
+kind = "suggestion"
+tier = "breaks"
+title = "An assumption with no reason given"
+hint = "Say in a comment why it can't be wrong, or handle the case."
+protects = ["R7"]
+zig = "`lint`: `.?` and `unreachable`"

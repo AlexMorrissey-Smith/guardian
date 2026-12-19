@@ -3,7 +3,7 @@
 
 mod zig;
 
-pub use zig::combine;
+pub use zig::{combine, imports, source_paths};
 
 use crate::finding::{Exceptions, Finding};
 use crate::registry::{Language, Registry};
@@ -322,9 +322,10 @@ fn check_debt_markers(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
 
 /// Every check ID Zig's lint can report, so a test can confirm each is in the registry.
 #[cfg(test)]
-pub const REPORTED_IDS: [&str; 27] = [
+pub const REPORTED_IDS: [&str; 30] = [
     "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R11", "R12", "R20", "S1", "S2", "S3",
-    "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S16", "S17",
+    "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S16", "S17", "S26", "S27",
+    "R10",
 ];
 
 #[cfg(test)]
@@ -413,7 +414,7 @@ mod tests {
     }
 
     /// Lints every fixture in `tests/fixtures/<language>`, and compares
-    /// with `<name>.expected`: the legacy tool's findings on it, one `line ID` a line. Returns
+    /// with `<name>.expected`: the findings it must give, one `line ID` a line. Returns
     /// how many fixtures it checked, and a description of each that differs.
     fn fixture_failures(language: Language, extension: &str) -> (usize, Vec<String>) {
         let registry = registry::load().expect("the shipped registry is valid");
@@ -452,9 +453,9 @@ mod tests {
         (entries.len(), failures)
     }
 
-    /// Every Zig fixture gets exactly the legacy Zig tidy's findings, by line and ID.
+    /// Every Zig fixture gets exactly the findings beside it, by line and ID.
     #[test]
-    fn zig_fixtures_match_the_legacy_tidy() {
+    fn zig_fixtures_give_their_findings() {
         let (checked, failures) = fixture_failures(Language::Zig, "zig");
         assert!(checked >= 28, "only {checked} fixtures found");
         assert!(

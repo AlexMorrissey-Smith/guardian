@@ -39,6 +39,24 @@ cargo install --path .
 | `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                       |
 | `guardian agents zig`                                       | Prints the Zig AGENTS.md                                                                                                                                                                                                                                          |
 
+### Checks that read more than one file
+
+- **Files the build doesn't reach (R10).** Zig compiles only what is imported, and says nothing about tests in a file that isn't. guardian follows imports from each `.zig` path in `build.zig` and the files it imports. It says nothing about a folder without a `build.zig`, or whose build looks for files itself or joins paths with `++`, and it can't tell an import that nothing uses. A file that something else builds, such as a script, has `//! R10 exception: <what builds it>`.
+- **Approved exceptions.** In a project with a `docs/exceptions.md`, every exception comment for a rule must be in that list, by the file's path or its folder's. Suggestions need no row:
+
+  ```text
+  | R9 | `src/state/erased.zig` | Casts stored entities back to their type |
+  ```
+
+  `guardian.toml` can name another file:
+
+  ```toml
+  [exceptions]
+  approved = "docs/approved.md"
+  ```
+
+The edit hook checks the list, but not which files are reached. `--changed` reports an unreached file only when the file is new, so run `guardian lint` to find one that lost its last import.
+
 ### Mutation testing
 
 - **One build.** Each function with mutants becomes one copy of itself per mutant, and `GUARDIAN_MUTANT` picks the copy at run time, so the project compiles once. A mutant that can't go in that build (outside a function, in one that returns a type), or that the build's tests don't notice, runs again by itself, so every survivor is seen in the plain code.
@@ -129,4 +147,4 @@ cargo +nightly fuzz run zig_lint corpus/zig_lint seeds/zig_lint -- -max_total_ti
 
 ## Rule IDs
 
-An ID means one thing and is never reused. Rules are R1–R26 and suggestions S1–S25. Zig has no R21 (undefined behavior), R23 (headers) or R26 (SwiftUI views), and no S19–S25: those IDs belonged to languages guardian no longer checks, and stay retired.
+An ID means one thing and is never reused. Rules are R1–R26 and suggestions S1–S27. Zig has no R21 (undefined behavior), R23 (headers) or R26 (SwiftUI views), and no S19–S25: those IDs belonged to languages guardian no longer checks, and stay retired.

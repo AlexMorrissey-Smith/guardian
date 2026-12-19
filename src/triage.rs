@@ -170,8 +170,9 @@ fn lint_project(
         .relative(&project.root)
         .unwrap_or_else(|| ".".to_owned());
     let paths = project.sources(&[whole])?;
+    let approved = crate::approved::Approved::load(&project.root)?;
     let audited = lint::map_files(&paths, |path| {
-        audit::audit_file(registry, &project.root, path)
+        audit::audit_file(registry, &project.root, path, approved.as_ref())
     });
     let mut linted = Vec::with_capacity(audited.len());
     let mut exceptions = Vec::new();
@@ -179,6 +180,7 @@ fn lint_project(
         linted.push(file.file);
         exceptions.extend(file.exceptions);
     }
+    crate::reach::check(project, &mut linted)?;
     Ok((linted, exceptions))
 }
 
