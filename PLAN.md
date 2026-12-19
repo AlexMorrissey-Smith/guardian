@@ -8,7 +8,7 @@
 - **The registry is the single source.** `rules/registry.toml` holds every ID, title, hint and limit. The generated AGENTS.md, the analyser and `guardian init` all read it.
 - **guardian runs the project's own tests.** It doesn't own them.
 - **Every run ends with results.** A hung test is stopped after a silence (`GUARDIAN_IDLE_MINUTES`, 15 by default), one failing test hides no other's results, and each step's whole output is kept in `.guardian/steps/`.
-- **guardian never changes the project's own build.** A step that compiles for its own ends does it in `.guardian/` or in a copy, started as a copy-on-write clone of Zig's cache wherever the project keeps it (`ZIG_LOCAL_CACHE_DIR`). Zig's cache is content-addressed, so the call graph only adds to it.
+- **guardian never changes the project's own build.** A step that compiles for its own ends does it in `.guardian/` or in a copy. The call graph builds in Zig's own cache, which is content-addressed, so it only adds to it. Mutation testing's copies start as copy-on-write clones of `.guardian/cache`, which holds one build of the tests; a clone of the project's whole cache was 6 GB per worker in gui.
 - **New dependencies are agreed first.**
 
 ## Speed budgets

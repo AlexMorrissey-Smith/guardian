@@ -31,26 +31,27 @@ pub const VARIABLE: &str = "GUARDIAN_MUTANT";
 pub const TRAP: &str = "trap";
 
 /// Reads `VARIABLE` once, from the test runner's environment. Outside a test build it is 0.
+/// Every name starts with `guardian_`: a local can't share one with the file's declarations.
 const CHOOSER: &str = r#"
 const guardian_mutant_unknown: u32 = 0xffff_ffff;
 var guardian_mutant_chosen: @import("std").atomic.Value(u32) = .init(guardian_mutant_unknown);
 fn guardian_mutant() u32 {
     if (!@import("builtin").is_test) return 0;
-    const known = guardian_mutant_chosen.load(.monotonic);
-    if (known != guardian_mutant_unknown) return known;
-    var number: u32 = 0;
-    const block = @import("std").testing.environ.block;
-    if (@hasField(@TypeOf(block), "slice")) {
-        const prefix = "GUARDIAN_MUTANT=";
-        for (block.slice) |entry| {
-            const text = @import("std").mem.span(entry orelse break);
-            if (!@import("std").mem.startsWith(u8, text, prefix)) continue;
-            if (@import("std").mem.eql(u8, text[prefix.len..], "trap")) @panic("guardian: mutated code ran");
-            for (text[prefix.len..]) |digit| number = number * 10 + (digit - '0');
+    const guardian_known = guardian_mutant_chosen.load(.monotonic);
+    if (guardian_known != guardian_mutant_unknown) return guardian_known;
+    var guardian_number: u32 = 0;
+    const guardian_block = @import("std").testing.environ.block;
+    if (@hasField(@TypeOf(guardian_block), "slice")) {
+        const guardian_prefix = "GUARDIAN_MUTANT=";
+        for (guardian_block.slice) |guardian_entry| {
+            const guardian_text = @import("std").mem.span(guardian_entry orelse break);
+            if (!@import("std").mem.startsWith(u8, guardian_text, guardian_prefix)) continue;
+            if (@import("std").mem.eql(u8, guardian_text[guardian_prefix.len..], "trap")) @panic("guardian: mutated code ran");
+            for (guardian_text[guardian_prefix.len..]) |guardian_digit| guardian_number = guardian_number * 10 + (guardian_digit - '0');
         }
     }
-    guardian_mutant_chosen.store(number, .monotonic);
-    return number;
+    guardian_mutant_chosen.store(guardian_number, .monotonic);
+    return guardian_number;
 }
 "#;
 
@@ -176,7 +177,7 @@ fn copy_of(node: Node<'_>, text: &str) -> Option<Copyable> {
         let given = parameter.child_by_field_name("name")?;
         let mut argument = text[given.byte_range()].to_owned();
         if argument == "_" {
-            argument = format!("unnamed_{index}");
+            argument = format!("guardian_unnamed_{index}");
             renames.push((given.start_byte(), argument.clone()));
         }
         arguments.push(argument);
@@ -296,22 +297,65 @@ fn copy(text: &str, function: &Copyable, number: u32, choice: Option<&Choice>) -
     )
 }
 
-/// The places a Zig compile error names: `path:line:column: error: ...`.
-pub fn error_places(output: &str) -> Vec<(String, usize)> {
-    output
-        .lines()
-        .filter_map(|line| {
-            let (place, _) = line.split_once(": error: ")?;
-            let mut parts = place.rsplitn(3, ':');
-            let _column: usize = parts.next()?.trim().parse().ok()?;
-            let number: usize = parts.next()?.trim().parse().ok()?;
-            let path = parts.next()?.trim();
-            Path::new(path)
-                .extension()
-                .is_some_and(|end| end == "zig")
-                .then(|| (path.to_owned(), number))
-        })
-        .collect()
+/// Where each compile error in Zig's output could come from, nearest first. For an error in the
+/// project's files that is its own place: what its notes name may be innocent. For one that
+/// `in_library` says is inside Zig's library, it is the project's lines that led there, from
+/// its notes of calls, and from the references that Zig gives when nothing ran at compile time.
+pub fn error_places(output: &str, in_library: impl Fn(&str) -> bool) -> Vec<Vec<(String, usize)>> {
+    const NOTES: [&str; 2] = ["called ", "generic function instantiated here"];
+    let mut errors: Vec<Vec<(String, usize)>> = Vec::new();
+    // Whether the lines being read belong to an error inside the library, and to its references.
+    let mut is_traced = false;
+    let mut is_reference = false;
+    for line in output.lines() {
+        if line.starts_with("error: ") {
+            is_traced = false;
+        } else if let Some(found) = line
+            .split_once(": error: ")
+            .and_then(|(place, _)| zig_place(place))
+        {
+            is_reference = false;
+            is_traced = in_library(&found.0);
+            errors.push(if is_traced { Vec::new() } else { vec![found] });
+        } else if line.starts_with("referenced by:") {
+            is_reference = true;
+        } else if is_traced {
+            let place = match line.split_once(": note: ") {
+                Some((place, note)) => NOTES
+                    .iter()
+                    .any(|start| note.starts_with(start))
+                    .then_some(place),
+                None if is_reference => line.split_once(": ").map(|(_, place)| place),
+                None => None,
+            };
+            if let Some(found) = place
+                .and_then(zig_place)
+                .filter(|found| !in_library(&found.0))
+            {
+                let error = errors.last_mut().expect("an error started this trace");
+                error.push(found);
+            }
+        }
+    }
+    errors
+}
+
+/// `path.zig:line:column`, as the path and the line.
+fn zig_place(text: &str) -> Option<(String, usize)> {
+    let mut parts = text.rsplitn(3, ':');
+    let _column: usize = parts.next()?.trim().parse().ok()?;
+    let number: usize = parts.next()?.trim().parse().ok()?;
+    let path = parts.next()?.trim();
+    Path::new(path)
+        .extension()
+        .is_some_and(|end| end == "zig")
+        .then(|| (path.to_owned(), number))
+}
+
+/// `lib_dir` in what `zig env` prints: the folder that holds `std`.
+pub fn library_of(environment: &str) -> Option<&str> {
+    let (_, rest) = environment.split_once(".lib_dir = \"")?;
+    rest.split_once('"').map(|(folder, _)| folder)
 }
 
 #[cfg(test)]
@@ -353,7 +397,7 @@ export fn c() void {}
             .iter()
             .find(|f| f.name == "add")
             .expect("add is copyable");
-        assert_eq!(add.arguments, ["unnamed_0", "a"]);
+        assert_eq!(add.arguments, ["guardian_unnamed_0", "a"]);
     }
 
     /// The chooser keeps the old name and signature, the copies are private, and each line
@@ -386,10 +430,13 @@ export fn c() void {}
         let expanded = expand(SOURCE, &found, &chosen);
         let text = &expanded.text;
         assert!(
-            text.contains("pub fn add(unnamed_0: *S, a: u32) u32 {"),
+            text.contains("pub fn add(guardian_unnamed_0: *S, a: u32) u32 {"),
             "{text}"
         );
-        assert!(text.contains("3 => add__3(unnamed_0, a),"), "{text}");
+        assert!(
+            text.contains("3 => add__3(guardian_unnamed_0, a),"),
+            "{text}"
+        );
         assert!(
             text.contains("fn add__0(_: *S, a: u32) u32 {\n        return a + 1;"),
             "{text}"
@@ -454,10 +501,133 @@ export fn c() void {}
         );
     }
 
+    /// The names the generated code gives its locals, declared by the file itself, don't
+    /// clash: the result compiles and its test runs.
+    #[test]
+    fn generated_names_clash_with_nothing() {
+        const NAMES: [&str; 9] = [
+            "known",
+            "number",
+            "block",
+            "prefix",
+            "entry",
+            "text",
+            "digit",
+            "slice",
+            "unnamed_0",
+        ];
+        let mut source = String::new();
+        for name in NAMES {
+            writeln!(source, "const {name} = 1;").expect("writing to a String doesn't fail");
+        }
+        source.push_str(
+            "fn add(_: u32, a: u32) u32 {\n    return a + 1;\n}\n\
+             test \"add\" {\n    if (add(0, 1) != 2) return error.Wrong;\n}\n",
+        );
+        let found = copyable(&source);
+        assert_eq!(found.len(), 1);
+        let plus = source.find("+ 1").expect("the source has a +");
+        let chosen = [Choice {
+            number: 1,
+            function: 0,
+            start: plus,
+            end: plus + 1,
+            replacement: "-",
+        }];
+        let expanded = expand(&source, &found, &chosen);
+
+        // Without Zig, the text still shows that each local has the prefix.
+        let locals = CHOOSER.split(['|', ';', '\n', '(']).filter_map(|piece| {
+            let piece = piece.trim();
+            ["const ", "var "]
+                .iter()
+                .find_map(|keyword| piece.strip_prefix(keyword))
+        });
+        for local in locals {
+            assert!(local.starts_with("guardian_"), "{local}");
+        }
+        for capture in CHOOSER.split('|').skip(1).step_by(2) {
+            assert!(capture.starts_with("guardian_"), "{capture}");
+        }
+
+        let dir = crate::testing::TempDir::new("combine-names");
+        dir.write("a.zig", &expanded.text);
+        let Ok(tested) = std::process::Command::new("zig")
+            .args(["test", "a.zig"])
+            .current_dir(dir.path())
+            .env("ZIG_LOCAL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+        else {
+            eprintln!("zig isn't installed; skipping");
+            return;
+        };
+        assert!(
+            tested.status.success(),
+            "{}",
+            String::from_utf8_lossy(&tested.stderr)
+        );
+    }
+
+    fn places(output: &str) -> Vec<Vec<(String, usize)>> {
+        error_places(output, |path| path.starts_with("/zig/lib/"))
+    }
+
+    fn at(path: &str, line: usize) -> (String, usize) {
+        (path.to_owned(), line)
+    }
+
     #[test]
     fn error_places_reads_zig_errors() {
         let output = "src/a.zig:12:5: error: local variable is never mutated\n\
                       /x/b.zig:3:1: note: here\nerror: the following command failed\n";
-        assert_eq!(error_places(output), [("src/a.zig".to_owned(), 12)]);
+        assert_eq!(places(output), [[at("src/a.zig", 12)]]);
+    }
+
+    /// An error in Zig's library comes from the project's lines that called it.
+    #[test]
+    fn library_errors_are_traced_to_the_project() {
+        let output = "/zig/lib/std/debug.zig:442:14: error: reached unreachable code\n\
+                      /zig/lib/std/math/float.zig:176:20: note: called at comptime here\n\
+                      \x20   else => unreachable,\n\
+                      src/tests.zig:209:32: note: called at comptime here\n";
+        assert_eq!(places(output), [[at("src/tests.zig", 209)]]);
+        let generic = "/zig/lib/std/Io/Writer.zig:1935:5: error: invalid format string\n\
+                       /zig/lib/std/fmt.zig:639:83: note: called at comptime here\n\
+                       a.zig:8:43: note: generic function instantiated here\n";
+        assert_eq!(places(generic), [[at("a.zig", 8)]]);
+    }
+
+    /// Nothing ran at compile time, so Zig gives references and no calls.
+    #[test]
+    fn library_errors_without_calls_use_the_references() {
+        let output = "/zig/lib/std/mem.zig:365:21: error: only nullable pointers can be zero\n\
+                      referenced by:\n\
+                      \x20   put: /zig/lib/std/hash_map.zig:324:45\n\
+                      \x20   g__3: a.zig:6:109\n\
+                      \x20   test.b: a.zig:7:13\n\
+                      \x20   2 reference(s) hidden; use '-freference-trace=5' to see all references\n\
+                      error: 1 compilation errors\n";
+        assert_eq!(places(output), [[at("a.zig", 6), at("a.zig", 7)]]);
+    }
+
+    /// What the notes of an error in the project name isn't to blame.
+    #[test]
+    fn notes_after_project_errors_are_left_out() {
+        let called = "src/b.zig:9:1: note: called at comptime here\n\
+                      referenced by:\n    test.b: src/b.zig:7:13\n";
+        let project = format!("src/a.zig:3:5: error: expected type 'u32'\n{called}");
+        assert_eq!(places(&project), [[at("src/a.zig", 3)]]);
+        let both = format!(
+            "/zig/lib/std/mem.zig:1:1: error: bad\n\
+             src/c.zig:4:4: note: called inline here\n{project}"
+        );
+        assert_eq!(places(&both), [[at("src/c.zig", 4)], [at("src/a.zig", 3)]]);
+    }
+
+    #[test]
+    fn library_is_read_from_the_environment() {
+        let text = ".{\n    .zig_exe = \"/z/zig\",\n    .lib_dir = \"/z/lib\",\n}\n";
+        assert_eq!(library_of(text), Some("/z/lib"));
+        assert_eq!(library_of("error: none"), None);
     }
 }

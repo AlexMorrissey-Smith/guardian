@@ -269,6 +269,7 @@ fn stop(cwd: &Path) -> ExitCode {
     let Some(project) = Project::opted_in(cwd).filter(|project| project.git) else {
         return ExitCode::SUCCESS;
     };
+    crate::mutate::remove_leftovers(&project.build_root(cwd));
     let report = check::read_report(&project.root);
     if report.as_ref().is_some_and(|report| {
         report.passed && report.fingerprint == check::fingerprint(&project.root)

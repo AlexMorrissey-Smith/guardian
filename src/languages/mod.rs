@@ -98,19 +98,34 @@ pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
     }
 }
 
-/// The build cache a project copy for mutation testing starts from: where the project keeps
-/// it, and its name in the copy. Zig's local cache can be moved (`ZIG_LOCAL_CACHE_DIR`), so
-/// it is looked up where the project's builds put it.
+/// Where the project's own builds keep their cache. Zig's can be moved
+/// (`ZIG_LOCAL_CACHE_DIR`), even to a folder inside the project.
 pub fn cache_directories(
     language: Language,
     build_root: &std::path::Path,
-) -> Vec<(std::path::PathBuf, &'static str)> {
+) -> Vec<std::path::PathBuf> {
     match language {
-        Language::Zig => {
-            let cache = std::env::var_os(ZIG_LOCAL_CACHE)
-                .map_or_else(|| build_root.join(ZIG_CACHE), std::path::PathBuf::from);
-            vec![(cache, ZIG_CACHE)]
-        }
+        Language::Zig => vec![
+            std::env::var_os(ZIG_LOCAL_CACHE)
+                .map_or_else(|| build_root.join(ZIG_CACHE), std::path::PathBuf::from),
+        ],
+    }
+}
+
+/// Where a project copy keeps its build cache.
+pub fn copy_cache(language: Language, copy: &std::path::Path) -> std::path::PathBuf {
+    match language {
+        Language::Zig => copy.join(ZIG_CACHE),
+    }
+}
+
+/// What makes a build keep its cache in `cache`.
+pub fn cache_environment(
+    language: Language,
+    cache: &std::path::Path,
+) -> Vec<(String, std::path::PathBuf)> {
+    match language {
+        Language::Zig => vec![(ZIG_LOCAL_CACHE.to_owned(), cache.to_path_buf())],
     }
 }
 
@@ -122,16 +137,13 @@ pub fn outside_dependencies(language: Language, build_root: &std::path::Path) ->
     }
 }
 
-/// What makes a build in a project copy use the copy's own cache, from
-/// [`cache_directories`], even when the project moved its cache elsewhere: then every copy
+/// What makes a build in a project copy use the copy's own cache, even when the project moved its cache elsewhere: then every copy
 /// would build into the project's, and its mutants would change the project's build.
-pub fn copy_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
-    match language {
-        Language::Zig => vec![(
-            ZIG_LOCAL_CACHE.to_owned(),
-            copy.join(ZIG_CACHE).to_string_lossy().into_owned(),
-        )],
-    }
+pub fn copy_environment(
+    language: Language,
+    copy: &std::path::Path,
+) -> Vec<(String, std::path::PathBuf)> {
+    cache_environment(language, &copy_cache(language, copy))
 }
 
 /// Whether a line of test output names a failed test in Zig's test runner:
@@ -546,7 +558,7 @@ mod tests {
     #[test]
     fn copies_build_into_their_own_cache() {
         let copy = std::path::Path::new("/work/.guardian/mutate/0");
-        let in_copy = copy.join(".zig-cache").to_string_lossy().into_owned();
+        let in_copy = copy.join(".zig-cache");
         assert_eq!(
             copy_environment(Language::Zig, copy),
             [("ZIG_LOCAL_CACHE_DIR".to_owned(), in_copy)]

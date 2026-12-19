@@ -19,7 +19,8 @@
 use super::{Chosen, Outcome, Target};
 use crate::languages::combine::{self, Choice, Copyable, Expanded, Line};
 use crate::registry::Language;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// More rounds than this of taking out mutants that don't compile, and the rest run one by one.
@@ -129,6 +130,7 @@ fn compile(
     results: &mut Results,
     chosen: &Chosen,
 ) -> bool {
+    let library = Library::find(copy);
     for _ in 0..ROUNDS_MAX {
         let Some(expanded) = write(copy, targets, copyables, active) else {
             return false;
@@ -141,27 +143,35 @@ fn compile(
             return true;
         }
         let before = active.len();
-        for (path, line) in combine::error_places(&output) {
-            let Some(file) = targets.iter().position(|target| names(&path, &target.path)) else {
-                continue;
-            };
-            let Some(kind) = expanded[file]
-                .as_ref()
-                .and_then(|expanded| expanded.lines.get(line.saturating_sub(1)))
-            else {
-                continue;
-            };
-            match *kind {
-                Line::Copy(number) => {
+        for places in combine::error_places(&output, |path| library.holds(path)) {
+            let kinds: Vec<(usize, Line)> = places
+                .iter()
+                .filter_map(|(path, line)| {
+                    let file = targets
+                        .iter()
+                        .position(|target| names(path, &target.path))?;
+                    let lines = &expanded[file].as_ref()?.lines;
+                    Some((file, *lines.get(line.saturating_sub(1))?))
+                })
+                .collect();
+            // The nearest mutant is to blame. Only with none in sight is it a function.
+            let is_copy = |(_, kind): &&(usize, Line)| matches!(kind, Line::Copy(_));
+            let is_chooser = |(_, kind): &&(usize, Line)| matches!(kind, Line::Chooser(_));
+            let blamed = kinds
+                .iter()
+                .find(is_copy)
+                .or_else(|| kinds.iter().find(is_chooser));
+            match blamed {
+                Some(&(_, Line::Copy(number))) => {
                     for entry in active.iter().filter(|entry| entry.choice.number == number) {
                         results[entry.file][entry.mutant] = Some(Outcome::NoCompile);
                     }
                     active.retain(|entry| entry.choice.number != number);
                 }
                 // Its copies can't be built this way: they run by themselves.
-                Line::Chooser(function) => active
+                Some(&(file, Line::Chooser(function))) => active
                     .retain(|entry| !(entry.file == file && entry.choice.function == function)),
-                Line::Plain => {}
+                Some((_, Line::Plain)) | None => {}
             }
         }
         if active.len() == before || active.is_empty() {
@@ -175,6 +185,37 @@ fn compile(
         }
     }
     false
+}
+
+/// Zig's own library, to tell errors in it from the project's.
+struct Library {
+    /// None when `zig env` doesn't say.
+    folder: Option<PathBuf>,
+    /// What the compiler's relative paths start from.
+    from: PathBuf,
+}
+
+impl Library {
+    fn find(copy: &Path) -> Library {
+        let output = Command::new("zig").arg("env").current_dir(copy).output();
+        let folder = output.ok().and_then(|output| {
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            let folder = PathBuf::from(combine::library_of(&text)?);
+            Some(folder.canonicalize().unwrap_or(folder))
+        });
+        Library {
+            folder,
+            from: copy.to_path_buf(),
+        }
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        let Some(folder) = &self.folder else {
+            return path.contains("/lib/zig/");
+        };
+        let path = self.from.join(path);
+        path.canonicalize().unwrap_or(path).starts_with(folder)
+    }
 }
 
 /// Whether a path from the compiler is the file at `relative` in the copy.

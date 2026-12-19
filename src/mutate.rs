@@ -34,6 +34,16 @@ use std::time::{Duration, Instant};
 
 /// Where the workers' copies of the project go, under the build root.
 const WORK_ROOT: &str = ".guardian/mutate";
+/// Held while a run uses `WORK_ROOT`. The system lets go of it however the run ends.
+const LOCK: &str = ".guardian/mutate.lock";
+/// The build cache that each copy's starts as a clone of. It holds what the tests of the
+/// unchanged project need, where the project's own cache holds every build it ever made.
+const CACHE: &str = ".guardian/cache";
+/// The cache is kept between runs until it is larger than this, then built again.
+const CACHE_BYTES_MAX: u64 = 1024 * 1024 * 1024;
+/// A worker's cache gains a build of the tests with each mutant, so after this many it
+/// starts again from the clone.
+const MUTANTS_PER_CACHE: usize = 8;
 /// The unchanged project's test run, kept for when it fails.
 const BASELINE_LOG: &str = ".guardian/steps/mutate-baseline.log";
 /// A test run this many times slower than the baseline is taken to be a hang the mutant
@@ -254,8 +264,14 @@ pub fn run(
         .filter(|target| !target.mutants.is_empty())
         .map(|target| target.path.clone())
         .collect();
-    let chosen = choose_command(language, build_root, &files)?;
+    let lock = lock(build_root)?
+        .ok_or_else(|| format!("another mutation run is using {}", build_root.display()))?;
     remove_copies(build_root);
+    let cache = build_root.join(CACHE);
+    if is_larger(&cache, CACHE_BYTES_MAX) {
+        remove_directory(&cache);
+    }
+    let chosen = choose_command(language, build_root, &files)?;
     let mut results = combined::run(language, build_root, targets, &chosen, workers);
     let jobs: Vec<(usize, usize)> = results
         .iter()
@@ -289,7 +305,57 @@ pub fn run(
         }
     }
     remove_copies(build_root);
+    drop(lock);
     Ok(tallies)
+}
+
+/// The lock on `WORK_ROOT`, or None when another run holds it.
+fn lock(build_root: &Path) -> Result<Option<std::fs::File>, String> {
+    let path = build_root.join(LOCK);
+    let failed = |error: std::io::Error| format!("{}: {error}", path.display());
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(failed)?;
+    }
+    let file = std::fs::File::create(&path).map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(failed(error)),
+    }
+}
+
+/// Removes the copies of a run that was killed before it could. Cheap when there are none, so
+/// the hooks call it.
+pub fn remove_leftovers(build_root: &Path) {
+    if !build_root.join(WORK_ROOT).is_dir() {
+        return;
+    }
+    // Without the lock, a run may be using them; the next call tries again.
+    if let Ok(Some(_lock)) = lock(build_root) {
+        remove_copies(build_root);
+    }
+}
+
+/// Whether the files under `directory` add up to more than `bytes`.
+fn is_larger(directory: &Path, bytes: u64) -> bool {
+    let mut pending = vec![directory.to_path_buf()];
+    let mut total = 0;
+    for _ in 0..COPY_FILES_MAX {
+        let Some(path) = pending.pop() else {
+            return false;
+        };
+        for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            match entry.metadata() {
+                Ok(found) if found.is_dir() => pending.push(entry.path()),
+                Ok(found) => total += found.len(),
+                Err(_) => {}
+            }
+        }
+        if total > bytes {
+            return true;
+        }
+    }
+    true // Too many folders to count.
 }
 
 /// Runs each job by itself, each worker in its own copy: writes the mutant, runs the tests
@@ -317,12 +383,18 @@ fn run_alone(
             .iter()
             .map(|copy| {
                 scope.spawn(|| {
-                    let mut finished = Vec::new();
+                    let mut finished: Vec<(usize, Outcome)> = Vec::new();
                     for _ in 0..jobs.len() {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(file, mutant)) = jobs.get(index) else {
                             break;
                         };
+                        if !finished.is_empty() && finished.len().is_multiple_of(MUTANTS_PER_CACHE)
+                        {
+                            let cache = languages::copy_cache(language, copy);
+                            remove_directory(&cache);
+                            clone_cache(&build_root.join(CACHE), &cache);
+                        }
                         let target = &targets[file];
                         let mutant = &target.mutants[mutant];
                         let outcome = run_mutant(language, copy, target, mutant, command, *timeout);
@@ -389,7 +461,13 @@ fn choose_command(
     for command in commands {
         let started = Instant::now();
         let mut process = Command::new(&command[0]);
-        process.args(&command[1..]).current_dir(build_root);
+        process
+            .args(&command[1..])
+            .envs(languages::cache_environment(
+                language,
+                &build_root.join(CACHE),
+            ))
+            .current_dir(build_root);
         let ended = crate::process::run_logged(&mut process, &log, crate::process::idle_limit());
         let elapsed = started.elapsed();
         let output = std::fs::read_to_string(&log).unwrap_or_default();
@@ -546,13 +624,11 @@ fn make_copies(
     build_root: &Path,
     names: &[&str],
 ) -> Result<Vec<PathBuf>, String> {
-    let caches = languages::cache_directories(language, build_root);
-    // A cache the project keeps inside the build root under a name of its own is cloned
-    // below, never copied file by file.
+    // A cache the project keeps inside the build root under a name of its own isn't copied.
     // Canonical, as `build_root` is, so a cache named through a symlink still matches.
-    let skipped: Vec<PathBuf> = caches
-        .iter()
-        .map(|(cache, _)| cache.canonicalize().unwrap_or_else(|_| cache.clone()))
+    let skipped: Vec<PathBuf> = languages::cache_directories(language, build_root)
+        .into_iter()
+        .map(|cache| cache.canonicalize().unwrap_or(cache))
         .collect();
     let files = source_files(build_root, &skipped)?;
     let mut copies = Vec::with_capacity(names.len());
@@ -566,9 +642,10 @@ fn make_copies(
             std::fs::copy(build_root.join(relative), &target)
                 .map_err(|error| format!("{}: {error}", target.display()))?;
         }
-        for (cache, cache_name) in &caches {
-            clone_cache(cache, &copy.join(cache_name));
-        }
+        clone_cache(
+            &build_root.join(CACHE),
+            &languages::copy_cache(language, &copy),
+        );
         link_outside(language, build_root, &copy)?;
         copies.push(copy);
     }
@@ -668,10 +745,13 @@ fn source_files(build_root: &Path, skipped: &[PathBuf]) -> Result<Vec<PathBuf>, 
 }
 
 fn remove_copies(build_root: &Path) {
-    let work = build_root.join(WORK_ROOT);
-    match std::fs::remove_dir_all(&work) {
+    remove_directory(&build_root.join(WORK_ROOT));
+}
+
+fn remove_directory(directory: &Path) {
+    match std::fs::remove_dir_all(directory) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("guardian: couldn't remove {}: {error}", work.display());
+            eprintln!("guardian: couldn't remove {}: {error}", directory.display());
         }
         Ok(()) | Err(_) => {}
     }
@@ -828,5 +908,30 @@ mod tests {
         let absent = dir.path().join("copy/none");
         clone_cache(&dir.path().join("missing"), &absent);
         assert!(!absent.exists());
+    }
+
+    /// The copies of a killed run go, and those of a run still going stay.
+    #[test]
+    fn leftovers_go_when_no_run_holds_the_lock() {
+        let dir = crate::testing::TempDir::new("leftovers");
+        dir.write(".guardian/mutate/0/a.zig", "");
+        let copies = dir.path().join(WORK_ROOT);
+        let held = lock(dir.path()).expect("the directory is writable");
+        assert!(held.is_some());
+        remove_leftovers(dir.path());
+        assert!(copies.is_dir(), "a run is using them");
+        drop(held);
+        remove_leftovers(dir.path());
+        assert!(!copies.exists());
+    }
+
+    #[test]
+    fn size_counts_nested_files() {
+        let dir = crate::testing::TempDir::new("size");
+        dir.write("a", "12345");
+        dir.write("b/c", "12345");
+        assert!(is_larger(dir.path(), 9));
+        assert!(!is_larger(dir.path(), 10));
+        assert!(!is_larger(&dir.path().join("missing"), 0));
     }
 }

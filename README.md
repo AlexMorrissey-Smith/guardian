@@ -8,8 +8,8 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 
 ## Layout
 
-| Path                       | What it is                                                                          |
-| -------------------------- | ----------------------------------------------------------------------------------- |
+| Path                       | What it is                                                                  |
+| -------------------------- | --------------------------------------------------------------------------- |
 | `rules/registry.toml`      | Every rule and suggestion: ID, title, fix hint, how Zig checks it, limits   |
 | `rules/core.md`            | The rules, independent of language                                          |
 | `rules/zig.md`             | What Zig adds: examples, Zig specifics, tools, version notes                |
@@ -25,35 +25,35 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 cargo install --path .
 ```
 
-| Command                                                     | What it does                                                                                                                                                                                                                                                      |
-| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `guardian init zig [dir] [--no-check] [--no-git]`           | A new Zig project, or guardian added to one: AGENTS.md, build.zig, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                  |
-| `guardian hooks [--install]`                                | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                |
-| `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                             |
-| `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                        |
-| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/` |
+| Command                                                     | What it does                                                                                                                                                                                                                                                                                                                                                                                      |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `guardian init zig [dir] [--no-check] [--no-git]`           | A new Zig project, or guardian added to one: AGENTS.md, build.zig, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                                                                                                                                  |
+| `guardian hooks [--install]`                                | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                                                                                                                                                |
+| `guardian lint [--advice] [--changed[=ref]] [path...]`      | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                                                                                                                             |
+| `guardian baseline [path...]`                               | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                                                                                                                                        |
+| `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
 | `guardian report [--refresh] [--json]`                      | Everything guardian found, ranked as a plan of work: findings grouped by cause and ordered by what they break and what fixing them takes, plus hotspots, surviving mutants by function, weak and stale exceptions, baseline progress, and what changed since the last report. Writes `.guardian/report.md` and a snapshot in `.guardian/history/`. It never fails; `--refresh` runs `check` first |
-| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                                                       |
-| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported |
-| `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                           |
-| `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                       |
-| `guardian agents zig`                                       | Prints the Zig AGENTS.md                                                                                                                                                                                                                                          |
+| `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                                                                                                                                                                                      |
+| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported                                                                                                                                                        |
+| `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                                                                                                                                                           |
+| `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                                                                                                                                                       |
+| `guardian agents zig`                                       | Prints the Zig AGENTS.md                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Checks that read more than one file
 
 - **Files the build doesn't reach (R10).** Zig compiles only what is imported, and says nothing about tests in a file that isn't. guardian follows imports from each `.zig` path in `build.zig` and the files it imports. It says nothing about a folder without a `build.zig`, or whose build looks for files itself or joins paths with `++`, and it can't tell an import that nothing uses. A file that something else builds, such as a script, has `//! R10 exception: <what builds it>`.
 - **Approved exceptions.** In a project with a `docs/exceptions.md`, every exception comment for a rule must be in that list, by the file's path or its folder's. Suggestions need no row:
 
-  ```text
-  | R9 | `src/state/erased.zig` | Casts stored entities back to their type |
-  ```
+    ```text
+    | R9 | `src/state/erased.zig` | Casts stored entities back to their type |
+    ```
 
-  `guardian.toml` can name another file:
+    `guardian.toml` can name another file:
 
-  ```toml
-  [exceptions]
-  approved = "docs/approved.md"
-  ```
+    ```toml
+    [exceptions]
+    approved = "docs/approved.md"
+    ```
 
 The edit hook checks the list, but not which files are reached. `--changed` reports an unreached file only when the file is new, so run `guardian lint` to find one that lost its last import.
 
@@ -63,11 +63,12 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
 - **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, and statements taken out: assignments, calls and early `if (...) return`.
 - **The test command.** `zig test src/root.zig` when its imports reach the files being mutated, else `zig build test`. A project whose test step also lints or checks formatting names one that only runs the tests in `guardian.toml`:
 
-  ```toml
-  [mutate]
-  test = ["zig", "build", "unit"]
-  ```
+    ```toml
+    [mutate]
+    test = ["zig", "build", "unit"]
+    ```
 
+- **Disk space.** Each worker's copy starts as a clone of `.guardian/cache`, a build cache that holds only what the project's tests need, so a copy is as big as one build of the tests and not the project's whole `.zig-cache`. The first run builds it, which takes longer; later ones keep it until it passes 1 GiB. The copies go when the run ends, or, if it was killed, at the next run or `Stop` hook.
 - **Accepted mutants.** A change no test can see goes in `accepted-mutants.txt` at the project root, under a `#` line giving the reason. The entry is the line the report prints: file, function, and the line before and after, so it survives edits elsewhere. An entry whose mutant is now caught is reported, to be taken out.
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
