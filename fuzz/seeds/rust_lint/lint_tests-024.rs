@@ -1,1 +1,0 @@
-fn f() { let c = tokio::sync::mpsc::unbounded_channel(); }

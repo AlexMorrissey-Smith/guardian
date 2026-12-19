@@ -1,1 +1,0 @@
-fn f(a: bool, b: u8) { assert!(a && b > 0); }

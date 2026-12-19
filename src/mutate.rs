@@ -80,8 +80,6 @@ pub struct Tally {
     pub caught: usize,
     pub no_compile: usize,
     pub survivors: Vec<Mutant>,
-    /// Why the file's mutants didn't run: its tests fail before any change.
-    pub skipped: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -191,7 +189,7 @@ pub fn targets(
         let Ok(text) = std::fs::read_to_string(&absolute) else {
             continue; // Deleted since the base.
         };
-        let mut mutants = languages::mutants(language, path, &text);
+        let mut mutants = languages::mutants(language, &text);
         if let Some(lines) = changed.and_then(|changed| changed.get(path)) {
             mutants.retain(|mutant| touches_change(mutant, lines));
         }
@@ -239,7 +237,11 @@ pub fn run(
     if targets.iter().all(|target| target.mutants.is_empty()) {
         return Ok(tallies);
     }
-    let commands = scoped_commands(language, build_root, targets, &mut tallies)?;
+    let chosen = choose_command(language, build_root)?;
+    let commands: Vec<Option<Chosen>> = targets
+        .iter()
+        .map(|target| (!target.mutants.is_empty()).then(|| chosen.clone()))
+        .collect();
     let jobs: Vec<(usize, usize)> = targets
         .iter()
         .enumerate()
@@ -319,49 +321,6 @@ pub fn run(
 /// A test command, and how long one run of it may take.
 type Chosen = (Vec<String>, Duration);
 
-/// The test command for each target's mutants, run once on the unchanged project per scope:
-/// for Rust, the target's own package, so a mutant runs only the tests that can see it and a
-/// package whose tests already fail holds up no other. A target whose scope fails gets None,
-/// and its tally says why. When every scope fails, that is the error.
-fn scoped_commands(
-    language: Language,
-    build_root: &Path,
-    targets: &[Target],
-    tallies: &mut [Tally],
-) -> Result<Vec<Option<Chosen>>, String> {
-    assert_eq!(targets.len(), tallies.len());
-    let scopes: Vec<Vec<String>> = targets
-        .iter()
-        .map(|target| languages::test_scope(language, build_root, &target.path))
-        .collect();
-    let mut chosen: Vec<(&Vec<String>, Result<Chosen, String>)> = Vec::new();
-    for (scope, target) in scopes.iter().zip(targets) {
-        if target.mutants.is_empty() || chosen.iter().any(|(known, _)| *known == scope) {
-            continue;
-        }
-        chosen.push((scope, choose_command(language, build_root, scope)));
-    }
-    if let Some((_, Err(error))) = chosen.first()
-        && chosen.iter().all(|(_, result)| result.is_err())
-    {
-        return Err(error.clone());
-    }
-    let mut commands = Vec::with_capacity(targets.len());
-    for (scope, tally) in scopes.iter().zip(tallies.iter_mut()) {
-        let result = chosen.iter().find(|(known, _)| *known == scope);
-        match result {
-            Some((_, Ok(command))) => commands.push(Some(command.clone())),
-            Some((_, Err(error))) => {
-                tally.skipped = Some(error.clone());
-                commands.push(None);
-            }
-            None => commands.push(None),
-        }
-    }
-    assert_eq!(commands.len(), targets.len());
-    Ok(commands)
-}
-
 fn label(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::Caught => "caught",
@@ -374,21 +333,13 @@ fn label(outcome: Outcome) -> &'static str {
 /// The first test command that passes on the unchanged project, and the hang timeout its
 /// time suggests. A command that doesn't compile (the root needs modules from the build)
 /// gives way to the next; tests that fail before any change stop everything.
-fn choose_command(
-    language: Language,
-    build_root: &Path,
-    scope: &[String],
-) -> Result<(Vec<String>, Duration), String> {
+fn choose_command(language: Language, build_root: &Path) -> Result<Chosen, String> {
     let mut last_error = String::new();
     let log = build_root.join(BASELINE_LOG);
-    for mut command in languages::test_commands(language, build_root) {
-        command.extend_from_slice(scope);
+    for command in languages::test_commands(language, build_root) {
         let started = Instant::now();
         let mut process = Command::new(&command[0]);
-        process
-            .args(&command[1..])
-            .envs(languages::test_environment(language, build_root))
-            .current_dir(build_root);
+        process.args(&command[1..]).current_dir(build_root);
         let ended = crate::process::run_logged(&mut process, &log, crate::process::idle_limit());
         let elapsed = started.elapsed();
         let output = std::fs::read_to_string(&log).unwrap_or_default();
@@ -458,7 +409,6 @@ fn run_tests(language: Language, copy: &Path, command: &[String], timeout: Durat
     let mut process = Command::new(&command[0]);
     process
         .args(&command[1..])
-        .envs(languages::test_environment(language, copy))
         .envs(languages::copy_environment(language, copy))
         .current_dir(copy)
         .stdout(Stdio::null())
@@ -539,7 +489,6 @@ fn make_copies(
 /// Gives a worker's copy the warm build cache, so its first test run compiles only what the
 /// mutant changed. A copy-on-write clone (APFS, Btrfs, XFS) is near instant and takes no
 /// space. Where cloning fails, the worker builds cold, which is slower but no less correct.
-/// The call graph starts its own Rust build the same way.
 pub fn clone_cache(source: &Path, target: &Path) {
     if !source.is_dir() {
         return;
@@ -618,19 +567,6 @@ pub fn summarize(
         let path = project
             .relative(&build_root.join(&tally.path))
             .unwrap_or_else(|| tally.path.clone());
-        if let Some(reason) = &tally.skipped {
-            let first = reason.lines().next().unwrap_or_default();
-            append(
-                &mut summary,
-                format_args!("mutate {path}: skipped: {first}\n"),
-            );
-            files.push(FileFindings {
-                path,
-                findings: Vec::new(),
-                notes: Vec::new(),
-            });
-            continue;
-        }
         let compiled = tally.caught + tally.survivors.len();
         append(
             &mut summary,
@@ -719,13 +655,13 @@ mod tests {
     #[test]
     fn copies_leave_out_the_build_cache() {
         let dir = crate::testing::TempDir::new("copy-sources");
-        dir.write("src/lib.rs", "pub fn f() {}\n");
-        dir.write("out/debug/libf.rlib", "built");
-        dir.write("target/debug/libf.rlib", "built");
+        dir.write("src/main.zig", "pub fn main() void {}\n");
+        dir.write("out/o/ab/main.o", "built");
+        dir.write("zig-out/bin/main", "built");
         let skipped = [dir.path().join("out")];
         let mut files = source_files(dir.path(), &skipped).expect("the directory reads");
         files.sort();
-        assert_eq!(files, [PathBuf::from("src/lib.rs")]);
+        assert_eq!(files, [PathBuf::from("src/main.zig")]);
         let everything = source_files(dir.path(), &[]).expect("the directory reads");
         assert_eq!(everything.len(), 2, "{everything:?}");
     }
@@ -735,12 +671,12 @@ mod tests {
     #[test]
     fn clone_cache_copies_the_build() {
         let dir = crate::testing::TempDir::new("clone-cache");
-        dir.write("out/debug/libf.rlib", "built");
-        let clone = dir.path().join("copy/target");
+        dir.write("out/o/ab/main.o", "built");
+        let clone = dir.path().join("copy/.zig-cache");
         std::fs::create_dir_all(clone.parent().expect("the clone has a parent"))
             .expect("the directory is writable");
         clone_cache(&dir.path().join("out"), &clone);
-        let built = std::fs::read_to_string(clone.join("debug/libf.rlib"));
+        let built = std::fs::read_to_string(clone.join("o/ab/main.o"));
         assert_eq!(built.expect("the clone holds the build"), "built");
         let absent = dir.path().join("copy/none");
         clone_cache(&dir.path().join("missing"), &absent);

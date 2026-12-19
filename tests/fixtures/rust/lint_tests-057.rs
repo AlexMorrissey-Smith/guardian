@@ -1,1 +1,0 @@
-struct S { node: Rc<RefCell<Node>> }

@@ -1,1 +1,0 @@
-fn f(a: &[u8]) { assert!(a.len() >= 1); }

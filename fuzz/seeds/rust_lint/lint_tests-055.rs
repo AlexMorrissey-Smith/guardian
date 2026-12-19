@@ -1,1 +1,0 @@
-fn f(x: *const u8) {}

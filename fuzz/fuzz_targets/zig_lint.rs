@@ -19,7 +19,7 @@ fuzz_target!(|data: &[u8]| {
     };
     // tree-sitter counts a final line with no newline, and the line after a final newline.
     let lines = text.lines().count() + 1;
-    for finding in languages::lint(&REGISTRY, Language::Zig, "src/fuzz.zig", text) {
+    for finding in languages::lint(&REGISTRY, Language::Zig, text) {
         assert!(
             (1..=lines).contains(&finding.line),
             "{finding:?} in {lines} lines"
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(finding.column >= 1, "{finding:?}");
         assert!(REGISTRY.find(finding.id).is_some(), "{finding:?}");
     }
-    for mutant in languages::mutants(Language::Zig, "src/fuzz.zig", text) {
+    for mutant in languages::mutants(Language::Zig, text) {
         assert!(mutant.start < mutant.end, "{mutant:?}");
         assert_eq!(
             text.get(mutant.start..mutant.end),

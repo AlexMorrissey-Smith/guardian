@@ -1,1 +1,0 @@
-pub fn f() -> Result<(), Box<dyn Error>> { g() }

@@ -1,1 +1,0 @@
-fn push(x: u32) { let s = x.to_string(); }

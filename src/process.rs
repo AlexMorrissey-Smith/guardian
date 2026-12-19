@@ -109,7 +109,7 @@ pub fn new_process_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub fn new_process_group(_command: &mut Command) {}
 
-/// Kills the command and everything it started: `zig build` and `cargo test` run the tests in
+/// Kills the command and everything it started: `zig build` runs the tests in
 /// child processes, which outlive a kill of the parent alone.
 pub fn kill_group(child: &mut Child) {
     assert!(child.id() > 0);

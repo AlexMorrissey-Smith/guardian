@@ -54,34 +54,32 @@ pub fn run(
         .map(|path| project.root.join(path))
         .filter_map(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)))
         .collect();
-    let commands = languages::fuzz_commands(language, build_root, &files, runs);
+    let commands = languages::fuzz_commands(language, &files, runs);
     if commands.is_empty() {
         report.push_str("fuzz: none (no fuzz tests)\n");
         return Ok(true);
     }
     let mut passed = true;
     for command in &commands {
-        passed &= run_one(build_root, &command.name, &command.argv, runs, report)?;
+        passed &= run_one(build_root, &command.argv, runs, report)?;
     }
     Ok(passed)
 }
 
-/// Runs one fuzz command and records it as `fuzz [<name>] <runs> runs: pass` or `fail`, with
-/// the end of its output on failure. `FUZZ_RUNS` tells seeded fuzz tests how many inputs to
-/// try; commands that take the count as a flag ignore it.
+/// Runs one fuzz command and records it as `fuzz <runs> runs: pass` or `fail`, with the end
+/// of its output on failure. `FUZZ_RUNS` tells seeded fuzz tests how many inputs to try;
+/// `zig build test --fuzz` takes the count as a flag and ignores it.
 fn run_one(
     build_root: &Path,
-    name: &str,
     argv: &[String],
     runs: u64,
     report: &mut String,
 ) -> Result<bool, String> {
     eprintln!("guardian: {}", argv.join(" "));
-    let step = if name.is_empty() { "fuzz" } else { name };
     let log = crate::project::Project::containing(build_root)
         .root
         .join(crate::check::STEP_LOGS)
-        .join(format!("fuzz-{step}.log"));
+        .join("fuzz.log");
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -96,13 +94,8 @@ fn run_one(
         }
         crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", argv[0])),
     };
-    let label = if name.is_empty() {
-        String::new()
-    } else {
-        format!("{name} ")
-    };
     let outcome = if passed { "pass" } else { "fail" };
-    append(report, format_args!("fuzz {label}{runs} runs: {outcome}\n"));
+    append(report, format_args!("fuzz {runs} runs: {outcome}\n"));
     report.push_str(&detail);
     Ok(passed)
 }

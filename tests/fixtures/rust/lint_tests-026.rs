@@ -1,1 +1,0 @@
-fn f() { let s = std::iter::repeat(1).take(3); }

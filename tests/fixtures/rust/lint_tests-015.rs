@@ -1,1 +1,0 @@
-fn visit() { syn::visit::visit(); }

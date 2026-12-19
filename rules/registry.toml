@@ -1,5 +1,6 @@
-# Every rule and suggestion guardian knows. IDs keep one meaning in every language and are
-# never reused: a retired entry stays, with every language removed.
+# Every rule and suggestion guardian knows, for Zig. An ID keeps one meaning and is never
+# reused: a retired entry stays, with no `zig` key. R21, R23, R26 and S19–S25 were for
+# languages guardian no longer checks.
 
 [limits]
 function_lines_max = 60
@@ -27,324 +28,6 @@ unit = "zig build test"
 # Fixes what `guardian check`'s formatting step reports.
 format = "zig fmt ."
 
-[languages.python]
-name = "Python"
-comment = "#"
-file_comment = "#"
-setup_prefixes = ["__init__", "new", "init", "create", "setup", "build", "test"]
-
-[languages.python.commands]
-check = "guardian check"
-changed = "guardian lint --changed"
-advice = "guardian lint --advice"
-baseline = "guardian baseline"
-unit = "python -m pytest"
-# Fixes what `guardian check`'s formatting step reports.
-format = "ruff format"
-
-# Ruff, as `guardian check` runs it. `warn` and `advice` are passed as `--select`, `allow` as
-# `--ignore`, so the project needs no Ruff setup; a project's own Ruff configuration replaces
-# `config`. An `ids` key matches a code or a code prefix, the longest winning.
-[languages.python.lints]
-warn = [
-	"E",
-	"W",
-	"F",
-	"B",
-	"BLE",
-	"S",
-	"ANN",
-	"FBT",
-	"N",
-	"A",
-	"PL",
-	"UP",
-	"RUF",
-	"T10",
-	"ERA",
-	"PT",
-	"ARG",
-	"SLF",
-	"SIM115",
-]
-deny = []
-# Rules that fight guardian's: assertions are required (R5), tests use seeded `random`,
-# R11 is checked by guardian and `ruff format`, R14's units aren't magic values, a
-# project may test with unittest's assertions, and code is indented with tabs (W191).
-allow = ["S101", "S311", "S603", "S607", "E501", "PLR2004", "PT009", "PT027", "W191"]
-advice = ["T20", "RUF015"]
-# A code missing from `ids` counts as R10: every check is clean.
-ids = { "E722" = "R7", "BLE" = "R7", "S110" = "R7", "S112" = "R7", "B012" = "R7", "B904" = "R7", "PLW0602" = "R6", "PLW0603" = "R6", "PLW2901" = "R6", "B006" = "R6", "B008" = "R6", "B023" = "R6", "RUF012" = "R6", "S102" = "R8", "S307" = "R8", "S301" = "R8", "S506" = "R8", "ANN401" = "R9", "ANN" = "R16", "FBT" = "R15", "PLR0913" = "R15", "PLR0917" = "R15", "PLR0911" = "R4", "PLR0912" = "R4", "PLR0915" = "R4", "T10" = "R20", "SIM115" = "R24", "N" = "R17", "A" = "R17", "T20" = "S13", "RUF015" = "S23" }
-
-# Passed as `--config` options, unless the project configures Ruff itself. Test code may
-# skip annotations, print, and use the patterns `lint` allows in tests.
-[languages.python.lints.config]
-"line-length" = 100
-# Indented with tabs, as wide as R11 counts them (`limits.tab_columns`).
-"indent-width" = 4
-"format.indent-style" = "tab"
-"lint.per-file-ignores" = { "tests/**" = [
-	"S",
-	"ANN",
-	"FBT",
-	"ARG",
-	"SLF",
-	"T20",
-], "**/test_*.py" = ["S", "ANN", "FBT", "ARG", "SLF", "T20"], "**/*_test.py" = [
-	"S",
-	"ANN",
-	"FBT",
-	"ARG",
-	"SLF",
-	"T20",
-], "**/conftest.py" = ["S", "ANN", "FBT", "ARG", "SLF", "T20"] }
-
-# mypy, as `guardian check` runs it, on top of the project's own `[tool.mypy]`. A code
-# missing from `ids` counts as `default`.
-[languages.python.types]
-flags = [
-	"--strict",
-	"--warn-unreachable",
-	"--enable-error-code=ignore-without-code",
-	"--enable-error-code=redundant-expr",
-	"--enable-error-code=truthy-bool",
-]
-default = "R16"
-ids = { "ignore-without-code" = "R10", "unused-ignore" = "R10", "unreachable" = "R10", "redundant-expr" = "R10", "truthy-bool" = "R10", "explicit-any" = "R9" }
-
-[languages.typescript]
-name = "TypeScript"
-comment = "//"
-file_comment = "//"
-setup_prefixes = ["constructor", "new", "init", "create", "setup", "build", "test"]
-
-[languages.typescript.commands]
-check = "guardian check"
-changed = "guardian lint --changed"
-advice = "guardian lint --advice"
-baseline = "guardian baseline"
-unit = "npm test"
-# Fixes what `guardian check`'s formatting step reports.
-format = "npx oxfmt"
-
-# oxlint, as `guardian check` runs it: `--type-aware`, from a config guardian writes to
-# `.guardian/`, so the project's own `.oxlintrc.json` can't loosen it. `warn` holds the
-# categories and rules that fail the check, `allow` turns rules off, and `advice` rules are
-# suggestions. An `ids` key matches a rule (`scope/name`) or a prefix, the longest winning;
-# a rule missing from `ids` counts as R10.
-[languages.typescript.lints]
-warn = [
-	"correctness",
-	"suspicious",
-	"eslint/no-var",
-	"eslint/no-shadow",
-	"eslint/eqeqeq",
-	"eslint/no-eval",
-	"eslint/no-proto",
-	"eslint/no-extend-native",
-	"typescript/no-explicit-any",
-	"typescript/no-non-null-assertion",
-	"typescript/ban-ts-comment",
-	"typescript/no-floating-promises",
-	"typescript/no-misused-promises",
-	"typescript/only-throw-error",
-	"typescript/prefer-promise-reject-errors",
-	"typescript/use-unknown-in-catch-callback-variable",
-	"typescript/await-thenable",
-	"typescript/switch-exhaustiveness-check",
-	"typescript/strict-boolean-expressions",
-	"typescript/no-unsafe-argument",
-	"typescript/no-unsafe-assignment",
-	"typescript/no-unsafe-call",
-	"typescript/no-unsafe-member-access",
-	"typescript/no-unsafe-return",
-	"typescript/no-implied-eval",
-	"typescript/restrict-plus-operands",
-	"typescript/restrict-template-expressions",
-	"typescript/no-deprecated",
-]
-deny = []
-allow = []
-advice = ["eslint/no-console"]
-ids = { "eslint/no-var" = "R6", "eslint/no-shadow" = "R6", "eslint/eqeqeq" = "R13", "eslint/no-eval" = "R8", "eslint/no-proto" = "R8", "eslint/no-extend-native" = "R8", "eslint/no-with" = "R8", "typescript/no-implied-eval" = "R8", "typescript/no-explicit-any" = "R9", "typescript/no-non-null-assertion" = "R9", "typescript/no-unsafe-" = "R9", "typescript/no-floating-promises" = "R7", "typescript/no-misused-promises" = "R7", "typescript/only-throw-error" = "R7", "typescript/prefer-promise-reject-errors" = "R7", "typescript/use-unknown-in-catch-callback-variable" = "R7", "typescript/await-thenable" = "R7", "eslint/no-unsafe-finally" = "R7", "typescript/switch-exhaustiveness-check" = "R13", "typescript/strict-boolean-expressions" = "R13", "typescript/restrict-plus-operands" = "R16", "typescript/restrict-template-expressions" = "R16", "eslint/no-debugger" = "R20", "eslint/no-console" = "S13" }
-
-# Written into guardian's oxlint config, beside the rules above. `options` gives a rule its
-# options; the rule keeps the level the lists above give it.
-[languages.typescript.lints.config.options]
-# node:test's `test` and `describe` return promises the runner awaits.
-"typescript/no-floating-promises" = { allowForKnownSafeCalls = [
-	{ from = "package", package = "node:test", name = [
-		"test",
-		"it",
-		"describe",
-		"suite",
-		"before",
-		"after",
-		"beforeEach",
-		"afterEach",
-	] },
-] }
-
-# In JavaScript, a value with no JSDoc type is `any`, so the rules about `any` would flag
-# nearly every line. tsc's `checkJs` is where JavaScript's types get checked.
-[[languages.typescript.lints.config.overrides]]
-files = ["**/*.js", "**/*.jsx", "**/*.mjs", "**/*.cjs"]
-rules = { "typescript/no-unsafe-argument" = "off", "typescript/no-unsafe-assignment" = "off", "typescript/no-unsafe-call" = "off", "typescript/no-unsafe-member-access" = "off", "typescript/no-unsafe-return" = "off", "typescript/strict-boolean-expressions" = "off" }
-
-# tsc, as `guardian check` runs it: `--noEmit` on the project's `tsconfig.json`, with these
-# flags on top. A code missing from `ids` counts as `default`.
-[languages.typescript.types]
-flags = [
-	"--strict",
-	"--noUncheckedIndexedAccess",
-	"--exactOptionalPropertyTypes",
-	"--noImplicitOverride",
-	"--noFallthroughCasesInSwitch",
-]
-default = "R16"
-ids = { "TS2532" = "R22", "TS18048" = "R22", "TS7005" = "R9", "TS7006" = "R9", "TS7031" = "R9", "TS7008" = "R9", "TS2578" = "R10", "TS6133" = "R10", "TS6196" = "R10", "TS7027" = "R10", "TS7029" = "R13" }
-
-[languages.rust]
-name = "Rust"
-setup_prefixes = ["new", "init", "with_capacity", "create", "setup", "build", "test"]
-
-[languages.rust.commands]
-check = "guardian check"
-changed = "guardian lint --changed"
-advice = "guardian lint --advice"
-baseline = "guardian baseline"
-unit = "cargo test"
-# Fixes what `guardian check`'s formatting step reports.
-format = "cargo fmt"
-
-# Clippy, as `guardian check` runs it. The levels are passed as flags, groups first, so the
-# project needs no `[lints]` table; a project's own `clippy.toml` replaces `config`.
-[languages.rust.lints]
-warn = [
-	"clippy::all",
-	"clippy::pedantic",
-	"clippy::allow_attributes",
-	"clippy::allow_attributes_without_reason",
-	"clippy::unwrap_used",
-	"clippy::let_underscore_must_use",
-	"clippy::unused_result_ok",
-	"clippy::let_underscore_untyped",
-	"clippy::map_err_ignore",
-	"clippy::large_stack_arrays",
-	"clippy::shadow_unrelated",
-	"clippy::wildcard_enum_match_arm",
-	"clippy::borrowed_box",
-	"clippy::redundant_allocation",
-	"clippy::as_underscore",
-	"clippy::as_conversions",
-	"clippy::todo",
-	"clippy::unimplemented",
-	"clippy::dbg_macro",
-	"missing_debug_implementations",
-	"rust_2018_idioms",
-]
-deny = ["unsafe_code", "unused_must_use", "unfulfilled_lint_expectations"]
-# Pedantic lints that fight the rules or each other.
-allow = [
-	"clippy::missing_panics_doc",
-	"clippy::missing_errors_doc",
-	"clippy::must_use_candidate",
-	"clippy::module_name_repetitions",
-	"clippy::too_many_lines",
-]
-# Lints that are suggestions, not rules: they never fail the check.
-advice = [
-	"clippy::integer_division",
-	"clippy::print_stdout",
-	"clippy::print_stderr",
-	"clippy::indexing_slicing",
-]
-# A lint missing from `ids` counts as R10: every check is clean.
-ids = { "unsafe_code" = "R9", "unused_must_use" = "R7", "clippy::unwrap_used" = "R7", "clippy::let_underscore_must_use" = "R7", "clippy::unused_result_ok" = "R7", "clippy::let_underscore_untyped" = "R7", "clippy::map_err_ignore" = "R7", "clippy::wildcard_enum_match_arm" = "R7", "clippy::large_stack_arrays" = "R3", "clippy::shadow_unrelated" = "R6", "clippy::borrowed_box" = "R9", "clippy::redundant_allocation" = "R9", "clippy::as_underscore" = "R16", "clippy::as_conversions" = "R16", "clippy::cast_possible_truncation" = "R16", "clippy::cast_sign_loss" = "R16", "clippy::cast_possible_wrap" = "R16", "clippy::cast_lossless" = "R16", "clippy::cast_precision_loss" = "R16", "clippy::todo" = "R20", "clippy::unimplemented" = "R20", "clippy::dbg_macro" = "R20", "clippy::fn_params_excessive_bools" = "R15", "clippy::large_types_passed_by_value" = "R19", "clippy::large_enum_variant" = "R19", "clippy::question_mark" = "S12", "clippy::integer_division" = "S5", "clippy::print_stdout" = "S13", "clippy::print_stderr" = "S13", "clippy::indexing_slicing" = "S23" }
-
-# Written to a clippy.toml for the run, unless the project has its own.
-[languages.rust.lints.config]
-array-size-threshold = 4096
-max-fn-params-bools = 2
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-allow-print-in-tests = true
-allow-dbg-in-tests = false
-
-[languages.swift]
-name = "Swift"
-comment = "//"
-file_comment = "//"
-setup_prefixes = ["init", "deinit", "setUp", "make", "build", "test"]
-
-# The effort a fix takes, where it differs from the entry's: Swift's compiler offers a
-# fix-it that marks each unsafe expression.
-[languages.swift.effort]
-R21 = "mechanical"
-
-[languages.swift.commands]
-check = "guardian check"
-changed = "guardian lint --changed"
-advice = "guardian lint --advice"
-baseline = "guardian baseline"
-unit = "swift test"
-# Fixes what `guardian check`'s formatting step reports.
-format = "swift format --in-place --recursive --configuration .guardian/swift-format.json ."
-
-# `swift format lint`, as `guardian check` runs it, from a configuration guardian writes to
-# `.guardian/`: the project's own `.swift-format` gives the style (`config` stands in when
-# it has none), and guardian turns the `warn` rules on and the `allow` rules off whatever
-# it says. The formatter's own findings (`Indentation`, `AddLines`) are R11's; a rule
-# missing from `ids` counts as R10.
-[languages.swift.lints]
-warn = [
-	"NeverForceUnwrap",
-	"NeverUseForceTry",
-	"NeverUseImplicitlyUnwrappedOptionals",
-	"AlwaysUseLowerCamelCase",
-	"TypeNamesShouldBeCapitalized",
-	"IdentifiersMustBeASCII",
-	"NoAssignmentInExpressions",
-	"NoCasesWithOnlyFallthrough",
-	"NoLabelsInCasePatterns",
-	"AmbiguousTrailingClosureOverload",
-	"UseLetInEveryBoundCaseVariable",
-	"DoNotUseSemicolons",
-	"OneVariableDeclarationPerLine",
-]
-deny = []
-allow = []
-advice = []
-ids = { "NeverForceUnwrap" = "R7", "NeverUseForceTry" = "R7", "NeverUseImplicitlyUnwrappedOptionals" = "R7", "AlwaysUseLowerCamelCase" = "R17", "TypeNamesShouldBeCapitalized" = "R17", "IdentifiersMustBeASCII" = "R17", "NoAssignmentInExpressions" = "R13", "NoCasesWithOnlyFallthrough" = "R13", "AddLines" = "R11", "RemoveLine" = "R11", "Indentation" = "R11", "LineLength" = "R11", "Spacing" = "R11", "TrailingWhitespace" = "R11", "TrailingComma" = "R11", "EndOfLineComment" = "R11" }
-
-[languages.swift.lints.config]
-version = 1
-lineLength = 100
-tabWidth = 4
-indentation = { tabs = 1 }
-respectsExistingLineBreaks = true
-lineBreakBeforeEachArgument = false
-indentSwitchCaseLabels = false
-maximumBlankLines = 1
-
-# The strict build, `swift build` in `.guardian/swift/` so the project's `.build` is left
-# alone. The flags are what the rules ask of every Swift build; diagnostics map by the
-# group Swift prints after them (`[#StrictMemorySafety]`), and one with no group, or a
-# group missing from `ids`, counts as R10.
-[languages.swift.types]
-flags = [
-	"-Xswiftc",
-	"-swift-version",
-	"-Xswiftc",
-	"6",
-	"-Xswiftc",
-	"-strict-memory-safety",
-	"-Xswiftc",
-	"-warnings-as-errors",
-]
-default = "R10"
-ids = { "StrictMemorySafety" = "R21", "ActorIsolatedCall" = "R25", "ConformanceIsolation" = "R25", "IsolatedConformances" = "R25", "MutableGlobalVariable" = "R25", "PreconcurrencyImport" = "R25", "SendableClosureCaptures" = "R25", "SendableMetatypes" = "R25", "SendingRisksDataRace" = "R25" }
-
 # Power of Ten.
 
 [[entries]]
@@ -354,11 +37,6 @@ tier = "structure"
 title = "No recursion; simple control flow"
 hint = "Use a loop over an explicit stack with a fixed size."
 zig = "`lint` within a file; `callgraph` across files"
-rust = "`lint` within a file, and types that contain themselves; `callgraph` across files"
-python = "`lint` within a file; `callgraph` across modules, from the source"
-typescript = "`lint` within a file; `callgraph` across modules, from the source"
-swift = "`lint` within a file; `callgraph` across files, from the source"
-c = "`tidy` within a file, `goto`, `longjmp`; `callgraph` across files"
 
 [[entries]]
 id = "R2"
@@ -367,11 +45,6 @@ tier = "structure"
 title = "Every loop, queue and buffer has a fixed upper bound"
 hint = "Loop over `0..limit` and treat running out the bound as a bug."
 zig = "`lint`: `while (true)`"
-rust = "`lint`: `loop`, `while true`, endless iterators, unbounded channels"
-python = "`lint`: `while True`, endless `itertools`, queues without a `maxsize`"
-typescript = "`lint`: `while (true)`, `for (;;)`, `setInterval` never cleared"
-swift = "`lint`: `while true`, `repeat { } while true`, a `Timer` never invalidated"
-c = "`tidy`: `while (1)`, `while (true)`, `for (;;)`"
 
 [[entries]]
 id = "R3"
@@ -380,11 +53,6 @@ tier = "structure"
 title = "No allocation after initialization; no large stack frames"
 hint = "Reserve the worst case during setup; take no allocator after it."
 zig = "`lint`: allocators outside setup; `callgraph`: stack arrays"
-rust = "`lint`: allocating calls outside setup; `tests/no_alloc.rs`; Clippy"
-python = "`tests/test_no_alloc.py` (`tracemalloc`); review"
-typescript = "`tests/no_alloc.test.ts` (the heap after garbage collection); review"
-swift = "Core files: `Tests/…/NoAllocTests.swift` (`malloc_zone_statistics`); review. Not in UI files"
-c = "`tidy`: `malloc` family outside setup, `alloca`; compiler; `callgraph`"
 
 [[entries]]
 id = "R4"
@@ -393,11 +61,6 @@ tier = "structure"
 title = "Functions are 60 lines or fewer"
 hint = "Keep the branches in the parent; move straight-line work to helpers."
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`, a view's `body` included"
-c = "`tidy`"
 
 [[entries]]
 id = "R5"
@@ -406,11 +69,6 @@ tier = "structure"
 title = "Every function checks its inputs or result; no filler assertions"
 hint = "Assert something about the arguments, result or state that could be false."
 zig = "`lint`: density per file, assertions that can't fail"
-rust = "`lint`: density per file, assertions that can't fail"
-python = "`lint`: density per file, assertions that can't fail; tests never run with `-O`"
-typescript = "`lint`: density per file, assertions that can't fail"
-swift = "`lint`: density per file, assertions that can't fail; a view's `body` is exempt"
-c = "`tidy`: density, side effects in assertions, `NDEBUG`"
 
 [[entries]]
 id = "R6"
@@ -419,11 +77,6 @@ tier = "structure"
 title = "Smallest possible scope; no mutable globals"
 hint = "Pass the state in explicitly, or make it `const`."
 zig = "`lint`: container-level `var`"
-rust = "`lint`: `static mut`, interior-mutable statics; Clippy: shadowing"
-python = "`lint`: module-level mutable state, `global`, `nonlocal`"
-typescript = "`lint`: `var`, module-level `let`, exported mutable objects"
-swift = "`lint`: global and `static var`, `@State` that isn't `private`, `.shared` in a view"
-c = "`tidy`: file-scope and `static` local variables; compiler: `-Wshadow`"
 
 [[entries]]
 id = "R7"
@@ -432,11 +85,6 @@ tier = "breaks"
 title = "Handle every error; validate every parameter"
 hint = "Handle the error, return it, or prove in a comment that it can't happen."
 zig = "`lint`: `catch {}`, error switches, `_ = f()`, proofs, error sets"
-rust = "Clippy: `unwrap`, ignored results; `lint`: `Err(..) => {}`, proofs"
-python = "`lint`: bare and empty `except`; Ruff"
-typescript = "`lint`: empty `catch`, non-`Error` throws; oxlint: promises nobody awaits"
-swift = "`lint`: `try!`, `as!`, force unwraps, an empty `catch`; `swift format lint`"
-c = "compiler: `[[nodiscard]]`, `-Wswitch-enum`; `tidy`: `(void)f()`"
 
 [[entries]]
 id = "R8"
@@ -445,11 +93,6 @@ tier = "structure"
 title = "No metaprogramming beyond the simple"
 hint = "Write the concrete code; keep reflection in a module that exists for it."
 zig = "`lint`: reflection built-ins, `@cImport`"
-rust = "`lint`: `macro_rules!`, proc macros, `Any`, `#[cfg(feature)]`"
-python = "`lint`: `eval`, `exec`, metaclasses, computed `getattr`/`setattr`"
-typescript = "`lint`: `eval`, `new Function`, `with`, `Proxy`, prototype changes"
-swift = "`lint`: macros, result builders and property wrappers the project defines, `@dynamicMemberLookup`, selectors"
-c = "`tidy`: function-like macros, `##`, `#if`, `#pragma`, `_Generic`"
 
 [[entries]]
 id = "R9"
@@ -458,11 +101,6 @@ tier = "structure"
 title = "One level of pointers; no function pointers; casts justified"
 hint = "Link by index into an array; dispatch with an enum and a switch."
 zig = "`lint`"
-rust = "rustc: `unsafe_code`; `lint`: `dyn`, `fn` types, `&&T`, `Rc<RefCell>`"
-python = "`lint`: `Any`, dispatch tables of functions"
-typescript = "`lint`: `any`, `as unknown as`, non-null `!`, dispatch tables of functions"
-swift = "`lint`: `AnyView`, closures stored in model types; `-strict-memory-safety`: unsafe pointers"
-c = "`tidy`: `**`, `(*f)(...)`, pointer casts; compiler: cast warnings"
 
 [[entries]]
 id = "R10"
@@ -471,11 +109,6 @@ tier = "breaks"
 title = "Tests pass in debug and safe builds; every check is clean"
 hint = "Run the full check and fix what it reports."
 zig = "`guardian check`"
-rust = "`guardian check`"
-python = "`guardian check`: tests under `-X dev -W error`, Ruff, mypy `--strict`"
-typescript = "`guardian check`: tests, `tsc` strict, oxlint `--type-aware`, oxfmt"
-swift = "`guardian check`"
-c = "`make test`; `tidy`: every `test_*` function runs"
 
 # TigerStyle.
 
@@ -487,11 +120,6 @@ effort = "mechanical"
 title = "Lines are 100 columns or fewer"
 hint = "Wrap with a trailing comma, or name a long expression."
 zig = "`lint`"
-rust = "rustfmt; `lint` for what rustfmt can't wrap"
-python = "`ruff format`; `lint` for what it can't wrap"
-typescript = "oxfmt; `lint` for what it can't wrap"
-swift = "`swift format`; `lint` for what it can't wrap"
-c = "`tidy`; clang-format"
 
 [[entries]]
 id = "R12"
@@ -501,11 +129,6 @@ effort = "mechanical"
 title = "Split compound assertions"
 hint = "Write `assert(a); assert(b);`, not `assert(a and b);`."
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "R13"
@@ -515,11 +138,6 @@ effort = "mechanical"
 title = "Simple, positive conditions"
 hint = "State the condition positively; nest the parts that mean different things."
 zig = "Review"
-rust = "Review"
-python = "Review"
-typescript = "Review; oxlint: exhaustive `switch`"
-swift = "Review; the compiler: exhaustive `switch`"
-c = "`tidy`: braces; review"
 
 [[entries]]
 id = "R14"
@@ -528,11 +146,6 @@ tier = "structure"
 title = "Index, count and size are different quantities"
 hint = "Name each by what it is, and convert between them explicitly."
 zig = "Review"
-rust = "Review"
-python = "Review"
-typescript = "Review"
-swift = "Review"
-c = "Review"
 
 [[entries]]
 id = "R15"
@@ -542,11 +155,6 @@ effort = "mechanical"
 title = "Explicit options at call sites"
 hint = "Name the options at the call site instead of relying on defaults."
 zig = "Review"
-rust = "Review; Clippy: more than two `bool` parameters"
-python = "Review; `lint`: `bool` parameters that aren't keyword-only"
-typescript = "Review; `lint`: `boolean` parameters"
-swift = "Review; `lint`: `Bool` parameters without an argument label"
-c = "Review"
 
 [[entries]]
 id = "R16"
@@ -556,11 +164,6 @@ effort = "mechanical"
 title = "Explicitly sized integers for data; checked conversions"
 hint = "Use the smallest sized type that holds the limit; convert with a check."
 zig = "Review"
-rust = "Clippy: `as` conversions"
-python = "mypy `--strict`; `lint`: missing annotations"
-typescript = "`tsc` strict; `lint`: exported functions without types, `as` casts"
-swift = "Review: sized integers in stored and sent data"
-c = "compiler: `-Wconversion`, `-Wsign-conversion`"
 
 [[entries]]
 id = "R17"
@@ -570,11 +173,6 @@ effort = "mechanical"
 title = "Names carry meaning; units and qualifiers go last"
 hint = "Spell the word out, and put units and qualifiers last: `latency_ms_max`."
 zig = "Review"
-rust = "Review"
-python = "Review"
-typescript = "Review"
-swift = "Review"
-c = "Review"
 
 [[entries]]
 id = "R18"
@@ -583,11 +181,6 @@ tier = "style"
 title = "Comments explain why"
 hint = "Say why the code is this way, not what it does."
 zig = "Review"
-rust = "Review"
-python = "Review"
-typescript = "Review"
-swift = "Review"
-c = "Review"
 
 [[entries]]
 id = "R19"
@@ -596,11 +189,6 @@ tier = "structure"
 title = "Large values are built in place and never copied"
 hint = "Initialize through an out-pointer; pass by reference."
 zig = "Review"
-rust = "Clippy: large stack arrays, large values by value; review"
-python = "Review"
-typescript = "Review"
-swift = "Review"
-c = "compiler: `-Wlarge-by-value-copy`; review"
 
 [[entries]]
 id = "R20"
@@ -610,11 +198,6 @@ effort = "mechanical"
 title = "No new dependencies, no new TODOs"
 hint = "Finish the work, or stop and report what's left."
 zig = "`lint`: `TODO`, `FIXME`, `XXX`"
-rust = "`lint`: `TODO`, `FIXME`, `XXX`; Clippy: `todo!`, `dbg!`"
-python = "`lint`: `TODO`, `FIXME`, `XXX`; Ruff: `breakpoint()`"
-typescript = "`lint`: `TODO`, `FIXME`, `XXX`, `debugger`"
-swift = '`lint`: `TODO`, `FIXME`, `XXX`; `fatalError("TODO")`'
-c = "`tidy`: `TODO`, `FIXME`, `XXX`"
 
 # What some languages' compilers don't check.
 
@@ -624,8 +207,6 @@ kind = "rule"
 tier = "breaks"
 title = "No undefined behavior"
 hint = "Write the version whose behavior you are sure is defined."
-swift = "`-strict-memory-safety`: unsafe code outside an `unsafe` expression"
-c = "sanitizers in every test run; compiler; review"
 
 [[entries]]
 id = "R22"
@@ -634,11 +215,6 @@ tier = "breaks"
 title = "Every buffer travels with its size"
 hint = "Pass a slice, or a pointer together with its count."
 zig = "`lint`: many-item pointers (R9); review"
-rust = "The language: slices carry their length"
-python = "The language: sequences carry their length"
-typescript = "`tsc`: `noUncheckedIndexedAccess`"
-swift = "The language: arrays and `Span` carry their count"
-c = "`tidy`: banned functions; ASan; review"
 
 [[entries]]
 id = "R23"
@@ -646,7 +222,6 @@ kind = "rule"
 tier = "structure"
 title = "Headers are guarded, self-contained, and declare, not define"
 hint = "Guard the header, include what it uses, and define in the `.c` file."
-c = "`tidy`; `make headers`; compiler: `-Wmissing-prototypes`"
 
 [[entries]]
 id = "R24"
@@ -655,11 +230,6 @@ tier = "breaks"
 title = "Ownership and lifetime are explicit"
 hint = "Name each resource's single owner, and release it once, in `deinit`."
 zig = "Review; `std.testing.allocator` finds leaks"
-rust = "The borrow checker; review for `Rc` and `'static`"
-python = "Review; Ruff: `open` outside `with`"
-typescript = "Review"
-swift = "The compiler's ownership checking; `lint`: `onAppear` starting a `Task`; review for `[weak self]`"
-c = "Review; ASan; S20"
 
 [[entries]]
 id = "R25"
@@ -668,11 +238,6 @@ tier = "breaks"
 title = "Shared state is atomic or locked"
 hint = "Give each thread its own data, or guard the shared data with one lock."
 zig = "Review"
-rust = "The compiler: `Send` and `Sync`; review"
-python = "Review"
-typescript = "Review"
-swift = "Swift 6 language mode: `Sendable` and actor isolation"
-c = "`tidy`: `volatile`, implicit `seq_cst`; `make tsan`"
 
 [[entries]]
 id = "R26"
@@ -680,7 +245,6 @@ kind = "rule"
 tier = "structure"
 title = "Describing a view changes nothing"
 hint = "Change state in an event handler or `.task`, never while building the view."
-swift = "`lint`: assignments, `Task {}` and printing in a view's `body`"
 
 # Suggestions.
 
@@ -692,11 +256,6 @@ title = "A function at 80% of the length limit"
 hint = "Split it now, while the seams are still easy to see."
 protects = ["R4"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "S2"
@@ -706,11 +265,6 @@ title = "A function over 5 lines with no assertions"
 hint = "Assert what the function relies on, or merge it into its caller."
 protects = ["R5"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "S3"
@@ -721,11 +275,6 @@ title = "A negated condition, `!(...)`"
 hint = "State the condition positively."
 protects = ["R13"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`: `not (...)`"
-typescript = "`lint`"
-swift = "`lint`: `!(...)`"
-c = "`tidy`"
 
 [[entries]]
 id = "S4"
@@ -735,11 +284,6 @@ title = "An `if` / `else if` chain of three or more branches"
 hint = "Switch over an enum instead."
 protects = ["R13"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`: `if` / `elif` chains"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "S5"
@@ -750,11 +294,6 @@ title = "A plain `/` on integers"
 hint = "Show the rounding: exact, floor or ceiling division."
 protects = ["R14"]
 zig = "`lint`"
-rust = "Clippy"
-python = "Review"
-typescript = "Review"
-swift = "Review"
-c = "`tidy`"
 
 [[entries]]
 id = "S6"
@@ -765,9 +304,6 @@ title = "Options left unnamed at the call site"
 hint = "Name each option: `.{}`, `..Default::default()` and `{a, b}` hide them."
 protects = ["R15"]
 zig = "`lint`: `.{}` (format calls excepted)"
-rust = "`lint`: `..Default::default()`"
-python = "`lint`: `**kwargs` passed through"
-c = "`tidy`: a struct initialized by position"
 
 [[entries]]
 id = "S7"
@@ -777,11 +313,6 @@ title = "Two adjacent parameters of the same number or `bool` type"
 hint = "Take an options struct, so the call site names them."
 protects = ["R15"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "S8"
@@ -791,8 +322,6 @@ title = "A platform-sized integer in a struct field"
 hint = "Use an explicitly sized type: `u32`, `uint32_t`."
 protects = ["R16"]
 zig = "`lint`: `usize`"
-rust = "`lint`: `usize`"
-c = "`tidy`: `int`, `long`, `short`, plain `unsigned`"
 
 [[entries]]
 id = "S9"
@@ -803,11 +332,6 @@ title = "An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`)"
 hint = "Spell it out: `index`, `count`, `source`, `target`, `buffer`."
 protects = ["R17"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "S10"
@@ -818,11 +342,6 @@ title = "A `max_` or `min_` prefix"
 hint = "Put the qualifier last: `count_max`."
 protects = ["R17"]
 zig = "`lint`"
-rust = "`lint`"
-python = "`lint`"
-typescript = "`lint`"
-swift = "`lint`"
-c = "`tidy`"
 
 [[entries]]
 id = "S11"
@@ -832,10 +351,6 @@ title = "A parameter whose type accepts anything"
 hint = "Take a concrete type, so the interface is visible."
 protects = ["R8", "R9"]
 zig = "`lint`: `anytype` (format `args` excepted)"
-python = "`lint`: a parameter typed `object`"
-typescript = "`lint`: a parameter typed `object`, `{}` or `Function`"
-swift = "`lint`: a parameter typed `Any` or `AnyObject`"
-c = "`tidy`: `void *`"
 
 [[entries]]
 id = "S12"
@@ -846,7 +361,6 @@ title = "Error propagation written the long way"
 hint = "Use `try` or `?`."
 protects = ["R7"]
 zig = "`lint`: `catch |e| return e`"
-rust = "Clippy: `question_mark`"
 
 [[entries]]
 id = "S13"
@@ -857,11 +371,6 @@ title = "Printing outside a test"
 hint = "Return the information, or write to a writer the caller passes in."
 protects = ["R20"]
 zig = "`lint`: `std.debug.print`"
-rust = "Clippy: `println!`, `eprintln!`"
-python = "Ruff: `print`"
-typescript = "`lint`: `console` outside tests"
-swift = "`lint`: `print`, `debugPrint` and `dump` outside tests"
-c = "`tidy`: `printf`, `fprintf`, `puts`, `perror`"
 
 [[entries]]
 id = "S14"
@@ -871,8 +380,6 @@ title = "A stack array of 1 KiB or more"
 hint = "Move it into the struct that owns it."
 protects = ["R3"]
 zig = "`callgraph`"
-rust = "`callgraph`"
-c = "`callgraph`"
 
 [[entries]]
 id = "S15"
@@ -882,11 +389,6 @@ title = "A code change that no test or assertion notices"
 hint = "Add a test or an assertion that fails on it, or name it as equivalent."
 protects = ["R5", "R10"]
 zig = "`mutate`"
-rust = "`mutate`"
-python = "`mutate`"
-typescript = "`mutate`"
-swift = "`mutate`"
-c = "`mutate`"
 
 [[entries]]
 id = "S16"
@@ -896,11 +398,6 @@ title = "A catch-all over errors or enum values"
 hint = "Name every case, so a new one fails to compile where it must be handled."
 protects = ["R7"]
 zig = "`lint`: `else` in an error switch"
-rust = "`lint`: `Err(_) =>`"
-python = "`lint`: `except Exception`"
-typescript = "`lint`: a `catch` that never rethrows"
-swift = "`lint`: `default:` over an enum"
-c = "`tidy`: `default:`"
 
 [[entries]]
 id = "S17"
@@ -910,10 +407,6 @@ title = "A declared error nothing produces"
 hint = "Remove it, so callers don't handle a case that can't happen."
 protects = ["R7"]
 zig = "`lint`: error-set member"
-rust = "`lint`: `*Error` variant"
-python = "`lint`: an exception class nothing raises"
-typescript = "`lint`: an `Error` subclass nothing throws"
-swift = "`lint`: an `Error` case nothing throws"
 
 [[entries]]
 id = "S18"
@@ -923,10 +416,6 @@ title = "A failure path that leaves state half-changed"
 hint = "Undo the earlier step on failure, or do the fallible work first."
 protects = ["R7", "R24"]
 zig = "`lint`: a `try` after an acquisition, with no `errdefer`"
-rust = "`lint`: a `?` after a change to `self`"
-python = "`lint`: a `raise` after a change to `self`"
-typescript = "`lint`: a `throw` after a change to `this`"
-swift = "`lint`: a `throw` after a change to `self`"
 
 [[entries]]
 id = "S19"
@@ -935,7 +424,6 @@ tier = "structure"
 title = "A platform-sized integer in a function"
 hint = "Use a fixed-width type."
 protects = ["R16"]
-c = "`tidy`: `int`, `long`, `short`, `signed`, `unsigned`"
 
 [[entries]]
 id = "S20"
@@ -944,7 +432,6 @@ tier = "breaks"
 title = "A freed pointer left set"
 hint = "Set it to `nullptr` after `free`, unless its owner is zeroed next."
 protects = ["R24"]
-c = "`tidy`"
 
 [[entries]]
 id = "S21"
@@ -954,7 +441,6 @@ effort = "mechanical"
 title = "A shift of a signed literal, `1 << n`"
 hint = "Shift an unsigned value: `1u << n`."
 protects = ["R21"]
-c = "`tidy`"
 
 [[entries]]
 id = "S22"
@@ -964,7 +450,6 @@ effort = "mechanical"
 title = "An object-like `#define` constant"
 hint = "Use `constexpr` or an enum value."
 protects = ["R8"]
-c = "`tidy`"
 
 [[entries]]
 id = "S23"
@@ -973,10 +458,6 @@ tier = "breaks"
 title = "Indexing or slicing that can panic"
 hint = "Use `get` where an out-of-range index is input, not a bug."
 protects = ["R7"]
-rust = "Clippy"
-python = "Ruff"
-typescript = "`tsc`: `noUncheckedIndexedAccess`"
-swift = "Review: `array[index]` traps; `indices.contains` first where the index is input"
 
 [[entries]]
 id = "S24"
@@ -985,7 +466,6 @@ tier = "structure"
 title = "A delay that waits for something it doesn't name"
 hint = "Await the event itself; where a delay must stay, say what it waits for."
 protects = ["R25"]
-swift = "`lint`: `DispatchQueue.main.asyncAfter`"
 
 [[entries]]
 id = "S25"
@@ -994,4 +474,3 @@ tier = "structure"
 title = "Logic in a file that imports a UI framework"
 hint = "Move it to a target that doesn't import SwiftUI, where every rule applies."
 protects = ["R3", "R5"]
-swift = "`lint`: a type that isn't a view, with a function longer than the trivial length"

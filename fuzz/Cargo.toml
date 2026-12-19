@@ -44,31 +44,3 @@ path = "fuzz_targets/baseline.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "rust_lint"
-path = "fuzz_targets/rust_lint.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "python_lint"
-path = "fuzz_targets/python_lint.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "typescript_lint"
-path = "fuzz_targets/typescript_lint.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "swift_lint"
-path = "fuzz_targets/swift_lint.rs"
-test = false
-doc = false
-bench = false

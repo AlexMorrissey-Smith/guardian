@@ -1,1 +1,0 @@
-fn f() { unreachable!("the match above covers every kind"); }

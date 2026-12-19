@@ -1,1 +1,0 @@
-fn f() { let o = Options { a: 1, ..Default::default() }; }

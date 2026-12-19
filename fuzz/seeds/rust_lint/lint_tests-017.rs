@@ -1,1 +1,0 @@
-enum Tree { Leaf, Branch(Box<Self>) }

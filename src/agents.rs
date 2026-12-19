@@ -16,10 +16,6 @@ use std::fmt;
 
 const CORE: &str = include_str!("../rules/core.md");
 const ZIG: &str = include_str!("../rules/zig.md");
-const RUST: &str = include_str!("../rules/rust.md");
-const PYTHON: &str = include_str!("../rules/python.md");
-const TYPESCRIPT: &str = include_str!("../rules/typescript.md");
-const SWIFT: &str = include_str!("../rules/swift.md");
 const FIRST_MARKER: &str = "<!-- first -->";
 const REPLACE_MARKER: &str = "<!-- replace -->";
 /// More placeholders than this in one file means a runaway substitution.
@@ -75,10 +71,6 @@ impl fmt::Display for AgentsError {
 fn language_text(language: Language) -> &'static str {
     match language {
         Language::Zig => ZIG,
-        Language::Rust => RUST,
-        Language::Python => PYTHON,
-        Language::TypeScript => TYPESCRIPT,
-        Language::Swift => SWIFT,
     }
 }
 
@@ -98,8 +90,8 @@ pub fn render(registry: &Registry, language: Language) -> Result<String, AgentsE
     let mut output = String::with_capacity(core.len() + own.len());
     output.push_str(core_document.preamble.trim());
     for (index, section) in core_document.sections.iter().enumerate() {
-        // A rule some languages lack, such as SwiftUI's R26, is left out of the others,
-        // and a language can't add text to a rule it lacks.
+        // A retired rule, such as R21, is left out, and a language can't add text to a
+        // rule it lacks.
         let lacked = registry
             .find(section.key)
             .is_some_and(|entry| entry.checked_by(language).is_none());
@@ -515,7 +507,7 @@ mod tests {
     }
 
     /// The Zig file merges into the core: titles come from the registry, `first` sections
-    /// lead, rules that only C has are left out, and no placeholder survives.
+    /// lead, retired rules are left out, and no placeholder survives.
     #[test]
     fn zig_renders_merged() {
         let text = zig();
@@ -537,156 +529,6 @@ mod tests {
             .expect("core R1 text");
         let zig_r1 = text.find("@call(.always_tail").expect("Zig R1 text");
         assert!(core_r1 < zig_r1);
-    }
-
-    /// The Rust file merges the same way: its own sections land under the core ones, the
-    /// Clippy exception form joins the comment form, and rules only C has are left out.
-    #[test]
-    fn rust_renders_merged() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let text = render(&registry, Language::Rust).expect("the Rust AGENTS.md renders");
-        assert!(text.starts_with("# AGENTS.md: Rust engineering rules (guardian)"));
-        assert!(text.contains("### R9: One level of pointers"));
-        assert!(text.contains("#[expect(clippy::cast_possible_truncation"));
-        assert!(!text.contains("R21"));
-        assert!(!text.contains("| S11"));
-        assert!(text.contains("| S23"));
-        assert!(!text.contains("{{"));
-        let toolchain = text
-            .find("Run `rustc --version`")
-            .expect("the Rust toolchain step");
-        let read = text.find("Read the code around").expect("the core step");
-        assert!(toolchain < read);
-    }
-
-    /// `docs/AGENTS.rust.md` is current. If this fails, regenerate it with
-    /// `cargo run -- agents rust > docs/AGENTS.rust.md`.
-    /// Python's file replaces the core text of rules whose meaning changes, keeps the rest,
-    /// and writes exceptions with `#`.
-    #[test]
-    fn python_renders_with_replacements() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let text = render(&registry, Language::Python).expect("the Python AGENTS.md renders");
-        assert!(text.starts_with("# AGENTS.md: Python engineering rules (guardian)"));
-        assert!(!text.contains(REPLACE_MARKER));
-        assert!(!text.contains(FIRST_MARKER));
-        let r3 = &text[text.find("### R3:").expect("R3")..text.find("### R4:").expect("R4")];
-        assert!(r3.contains("bounded memory"), "{r3}");
-        let r3_body = r3.split_once('\n').expect("a heading line").1;
-        assert!(
-            !r3_body.contains("on the stack"),
-            "the core R3 text is replaced: {r3}"
-        );
-        let r1 = &text[text.find("### R1:").expect("R1")..text.find("### R2:").expect("R2")];
-        assert!(r1.contains("**Why:**"), "the core R1 text stays: {r1}");
-        assert!(text.contains("`# <ID> exception: <reason>`"));
-        assert!(
-            !text.contains("`// ") && !text.contains("`//!"),
-            "no C-style comments in Python's rules"
-        );
-    }
-
-    /// Swift's file replaces the core text of rules whose meaning changes, adds `SwiftUI`'s
-    /// layers, and is the only one with R26: a rule a language lacks is left out of its file.
-    #[test]
-    fn swift_renders_with_its_own_rules() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let text = render(&registry, Language::Swift).expect("the Swift AGENTS.md renders");
-        assert!(text.starts_with("# AGENTS.md: Swift engineering rules (guardian)"));
-        assert!(!text.contains(REPLACE_MARKER));
-        assert!(!text.contains(FIRST_MARKER));
-        let r3 = &text[text.find("### R3:").expect("R3")..text.find("### R4:").expect("R4")];
-        assert!(r3.contains("holds in core code"), "{r3}");
-        assert!(
-            !r3.contains("**Why:**"),
-            "the core R3 text is replaced: {r3}"
-        );
-        assert!(text.contains("### R26: Describing a view changes nothing"));
-        assert!(text.contains("### R21: No undefined behavior"));
-        assert!(text.contains("### SwiftUI"));
-        assert!(!text.contains("```ts"));
-        assert!(!text.contains("```rust"));
-        for other in [
-            Language::Zig,
-            Language::Rust,
-            Language::Python,
-            Language::TypeScript,
-        ] {
-            let rendered = render(&registry, other).expect("renders");
-            assert!(!rendered.contains("### R26"), "{other:?}");
-            assert!(!rendered.contains("### R21"), "{other:?}");
-        }
-    }
-
-    /// `docs/AGENTS.swift.md` is current. If this fails, regenerate it with
-    /// `cargo run -- agents swift > docs/AGENTS.swift.md`.
-    #[test]
-    fn generated_swift_agents_is_current() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let committed = include_str!("../docs/AGENTS.swift.md");
-        let current = render(&registry, Language::Swift).expect("the Swift AGENTS.md renders");
-        assert!(
-            committed == current,
-            "docs/AGENTS.swift.md is stale: regenerate it"
-        );
-    }
-
-    /// TypeScript's file replaces the core text of rules whose meaning changes, keeps the
-    /// rest, and its examples are TypeScript.
-    #[test]
-    fn typescript_renders_with_replacements() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let text =
-            render(&registry, Language::TypeScript).expect("the TypeScript AGENTS.md renders");
-        assert!(text.starts_with("# AGENTS.md: TypeScript engineering rules (guardian)"));
-        assert!(!text.contains(REPLACE_MARKER));
-        assert!(!text.contains(FIRST_MARKER));
-        let r9 = &text[text.find("### R9:").expect("R9")..text.find("### R10:").expect("R10")];
-        assert!(r9.contains("dispatch the reader can follow"), "{r9}");
-        assert!(
-            !r9.contains("**Why:**"),
-            "the core R9 text is replaced: {r9}"
-        );
-        let r1 = &text[text.find("### R1:").expect("R1")..text.find("### R2:").expect("R2")];
-        assert!(r1.contains("**Why:**"), "the core R1 text stays: {r1}");
-        assert!(text.contains("`// <ID> exception: <reason>`"));
-        assert!(!text.contains("```python") && !text.contains("```rust"));
-    }
-
-    /// `docs/AGENTS.typescript.md` is current. If this fails, regenerate it with
-    /// `cargo run -- agents typescript > docs/AGENTS.typescript.md`.
-    #[test]
-    fn generated_typescript_agents_is_current() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let committed = include_str!("../docs/AGENTS.typescript.md");
-        let current =
-            render(&registry, Language::TypeScript).expect("the TypeScript AGENTS.md renders");
-        assert!(
-            committed == current,
-            "docs/AGENTS.typescript.md is stale: regenerate it"
-        );
-    }
-
-    #[test]
-    fn generated_python_agents_is_current() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let committed = include_str!("../docs/AGENTS.python.md");
-        let current = render(&registry, Language::Python).expect("the Python AGENTS.md renders");
-        assert!(
-            committed == current,
-            "docs/AGENTS.python.md is stale: regenerate it"
-        );
-    }
-
-    #[test]
-    fn generated_rust_agents_is_current() {
-        let registry = registry::load().expect("the shipped registry is valid");
-        let committed = include_str!("../docs/AGENTS.rust.md");
-        let current = render(&registry, Language::Rust).expect("the Rust AGENTS.md renders");
-        assert!(
-            committed == current,
-            "docs/AGENTS.rust.md is stale: regenerate it"
-        );
     }
 
     /// `docs/AGENTS.zig.md` is what the generator produces now. If this fails, regenerate it

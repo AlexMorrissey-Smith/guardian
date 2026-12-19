@@ -30,8 +30,8 @@ const EMPTY_REASONS: [&str; 10] = [
     "necessary",
 ];
 /// Lines that hand an exception to a tool's own ignore comment, which guardian's lint can't
-/// judge stale: `swift-format-ignore`, `noqa`, `eslint-disable`.
-const TOOL_IGNORES: [&str; 4] = ["ignore", "noqa", "eslint-disable", "allow("];
+/// judge stale: `zig fmt: off`.
+const TOOL_IGNORES: [&str; 1] = ["zig fmt: off"];
 
 /// An `<ID> exception: <reason>` comment.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -97,7 +97,7 @@ pub fn audit_file(registry: &Registry, root: &Path, path: &str) -> Audited {
             };
         }
     };
-    let linted = languages::lint_waived(registry, language, path, &text);
+    let linted = languages::lint_waived(registry, language, &text);
     let mut exceptions = exception_comments(registry, language, path, &text, &linted.comments);
     file.findings = linted.findings;
     for exception in &mut exceptions {
@@ -283,7 +283,7 @@ pub fn functions_at(
         else {
             continue;
         };
-        let mutants = languages::mutants(language, path, &text);
+        let mutants = languages::mutants(language, &text);
         let lines: Vec<&str> = text.lines().collect();
         for (line, column) in wanted {
             let at = mutants
@@ -304,29 +304,18 @@ pub fn functions_at(
     named
 }
 
-/// The name a function's first line declares: after `fn`, `func`, `def` or `function`, or
-/// Swift's `init`.
+/// The name a function's first line declares: after `fn`.
 fn function_name(line: &str) -> Option<String> {
-    const KEYWORDS: [&str; 4] = ["fn ", "func ", "def ", "function "];
-    for keyword in KEYWORDS {
-        let Some((before, after)) = line.split_once(keyword) else {
-            continue;
-        };
-        if before.ends_with(|character: char| character.is_alphanumeric() || character == '_') {
-            continue;
-        }
-        let name: String = after
-            .trim_start()
-            .chars()
-            .take_while(|character| character.is_alphanumeric() || *character == '_')
-            .collect();
-        if !name.is_empty() {
-            return Some(name);
-        }
+    let (before, after) = line.split_once("fn ")?;
+    if before.ends_with(|character: char| character.is_alphanumeric() || character == '_') {
+        return None;
     }
-    line.split_whitespace()
-        .any(|word| word.starts_with("init(") || word == "init")
-        .then(|| "init".to_owned())
+    let name: String = after
+        .trim_start()
+        .chars()
+        .take_while(|character| character.is_alphanumeric() || *character == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// The rule findings of a file, for checks that only count rules.
@@ -342,7 +331,7 @@ mod tests {
 
     fn exception(reason: &str, used: bool, lint_checks: bool) -> Exception {
         Exception {
-            path: "a.rs".to_owned(),
+            path: "a.zig".to_owned(),
             line: 1,
             id: "R4",
             reason: reason.to_owned(),
@@ -421,21 +410,21 @@ const text = \"not an R99 exception: at all\";
     #[test]
     fn hotspots_weigh_findings_by_churn() {
         let findings = vec![
-            ("a.rs".to_owned(), Tier::Style),
-            ("a.rs".to_owned(), Tier::Style),
-            ("b.rs".to_owned(), Tier::Breaks),
-            ("c.rs".to_owned(), Tier::Breaks),
+            ("a.zig".to_owned(), Tier::Style),
+            ("a.zig".to_owned(), Tier::Style),
+            ("b.zig".to_owned(), Tier::Breaks),
+            ("c.zig".to_owned(), Tier::Breaks),
         ];
         let churn = BTreeMap::from([
-            ("a.rs".to_owned(), 10),
-            ("b.rs".to_owned(), 2),
-            ("c.rs".to_owned(), 1),
+            ("a.zig".to_owned(), 10),
+            ("b.zig".to_owned(), 2),
+            ("c.zig".to_owned(), 1),
         ]);
         let ranked: Vec<(String, usize)> = hotspots(&findings, &churn, 5)
             .into_iter()
             .map(|hotspot| (hotspot.path, hotspot.weight * hotspot.commits))
             .collect();
-        assert_eq!(ranked, [("a.rs".to_owned(), 20), ("b.rs".to_owned(), 6)]);
+        assert_eq!(ranked, [("a.zig".to_owned(), 20), ("b.zig".to_owned(), 6)]);
     }
 
     #[test]
@@ -445,20 +434,8 @@ const text = \"not an R99 exception: at all\";
             Some("push")
         );
         assert_eq!(
-            function_name("\tpublic func loadout(for target: Double) -> Loadout {").as_deref(),
-            Some("loadout")
-        );
-        assert_eq!(
-            function_name("    def parse(self, text):").as_deref(),
-            Some("parse")
-        );
-        assert_eq!(
-            function_name("export function main(): number {").as_deref(),
-            Some("main")
-        );
-        assert_eq!(
-            function_name("\tpublic init(barWeight: Double) {").as_deref(),
-            Some("init")
+            function_name("fn helper(a: u32) u32 {").as_deref(),
+            Some("helper")
         );
         assert_eq!(function_name("let refn x = 1"), None);
     }

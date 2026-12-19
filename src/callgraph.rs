@@ -8,11 +8,7 @@
 //!
 //! It also finds the deepest call chain that starts in project code outside the tests, with
 //! an estimate of its stack use. Debug frames are larger than release ones, so the figure is
-//! an upper estimate. The IR is LLVM's, so this serves any language that compiles through it;
-//! only producing the IR is per language.
-//!
-//! Python has no IR: its graph is read from the source (`languages::python::calls`), has no
-//! stack arrays, and its deepest chain is counted in calls.
+//! an upper estimate.
 
 use crate::finding::{Exceptions, Finding};
 use crate::graph;
@@ -28,8 +24,7 @@ const CYCLE_NAMES_SHOWN_MAX: usize = 4;
 const CHAIN_NAMES_SHOWN_MAX: usize = 8;
 /// A depth that recursion makes unbounded.
 const UNBOUNDED: u64 = u64::MAX;
-/// Where guardian writes the IR, inside the project: one `.ll` file per compiled crate or
-/// root file, and for Rust the target directory that builds it, apart from the project's.
+/// Where guardian writes the IR, inside the project: one `.ll` file per root file.
 pub const IR_DIRECTORY: &str = ".guardian/ir";
 
 /// One function defined in the IR.
@@ -52,16 +47,6 @@ struct Program<'a> {
     functions: Vec<IrFunction<'a>>,
     /// Each function's callees that are defined here, by index.
     calls: Vec<Vec<usize>>,
-    /// What a frame's size counts.
-    unit: FrameUnit,
-}
-
-/// What the deepest chain measures: bytes of debug frames from IR, or calls from source.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum FrameUnit {
-    #[default]
-    Bytes,
-    Calls,
 }
 
 /// One module's debug metadata, which numbers from `!0` in every module.
@@ -105,14 +90,6 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
-    match language {
-        crate::registry::Language::Python => return python(registry, project, build_root),
-        crate::registry::Language::TypeScript => {
-            return typescript(registry, project, build_root);
-        }
-        crate::registry::Language::Swift => return swift(registry, project, build_root),
-        crate::registry::Language::Zig | crate::registry::Language::Rust => {}
-    }
     let paths = crate::languages::emit_ir(language, build_root, &directory)?;
     let mut modules = Vec::with_capacity(paths.len());
     for path in &paths {
@@ -122,77 +99,6 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
         );
     }
     let program = parse(&modules);
-    Ok(analyze(&program, &registry.limits, project))
-}
-
-/// Python's graph, from the project's source under `build_root`. Each function is one frame.
-fn python(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
-    use crate::languages::python::{calls, tools};
-    let paths = tools::build_sources(project, build_root)?;
-    let files = read_sources(build_root, paths)?;
-    let graph = calls::build(&files);
-    let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);
-    Ok(analyze(&program, &registry.limits, project))
-}
-
-/// Each path relative to `build_root`, with its text.
-fn read_sources(build_root: &Path, paths: Vec<String>) -> Result<Vec<(String, String)>, String> {
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        let absolute = build_root.join(&path);
-        let text = std::fs::read_to_string(&absolute)
-            .map_err(|error| format!("{}: {error}", absolute.display()))?;
-        files.push((path, text));
-    }
-    Ok(files)
-}
-
-/// A graph read from source as a program: one frame per function, counted in calls.
-fn source_program<'a>(
-    build_root: &Path,
-    names: &'a [String],
-    sources: &[(String, usize)],
-    calls: Vec<Vec<usize>>,
-) -> Program<'a> {
-    let functions = names
-        .iter()
-        .zip(sources)
-        .map(|(name, (path, line))| IrFunction {
-            name,
-            source: Some((build_root.join(path).to_string_lossy().into_owned(), *line)),
-            frame_bytes: 1,
-            ..IrFunction::default()
-        })
-        .collect();
-    Program {
-        functions,
-        calls,
-        unit: FrameUnit::Calls,
-    }
-}
-
-/// TypeScript's and JavaScript's graph, from the build's source. Each function is one frame.
-fn typescript(
-    registry: &Registry,
-    project: &Project,
-    build_root: &Path,
-) -> Result<Outcome, String> {
-    use crate::languages::typescript::{calls, tools};
-    let paths = tools::sources(project, build_root)?;
-    let files = read_sources(build_root, paths)?;
-    let graph = calls::build(&files);
-    let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);
-    Ok(analyze(&program, &registry.limits, project))
-}
-
-/// Swift's graph, from the package's source. Each function is one frame.
-fn swift(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
-    use crate::languages::swift::calls;
-    let paths =
-        crate::languages::build_sources(project, build_root, crate::registry::Language::Swift)?;
-    let files = read_sources(build_root, paths)?;
-    let graph = calls::build(&files);
-    let program = source_program(build_root, &graph.names, &graph.sources, graph.calls);
     Ok(analyze(&program, &registry.limits, project))
 }
 
@@ -406,74 +312,10 @@ fn resolve_calls(program: &mut Program<'_>) {
 }
 
 /// True for a test, the test runner, or a test helper: a part of the qualified name is
-/// `test`, or starts with `test` or `Test` (`table.test.full`, `Store.TestContext.open`,
-/// Rust's `crate::tests::works`).
+/// `test`, or starts with `test` or `Test` (`table.test.full`, `Store.TestContext.open`).
 fn is_test_name(name: &str) -> bool {
-    display_name(name)
-        .split(['.', ':'])
+    name.split('.')
         .any(|part| part.starts_with("test") || part.starts_with("Test"))
-}
-
-/// A name short enough to read in a message: generic arguments dropped, and Rust's
-/// `<Type as Trait>::method` written `Type::method`. `<demo::Visitor as syn::Visit>::visit_expr`
-/// becomes `demo::Visitor::visit_expr`.
-fn short_name(name: &str) -> String {
-    let full = display_name(name);
-    let mut text = full.as_str();
-    let qualified;
-    if let Some(inner) = text.strip_prefix('<')
-        && let Some(close) = matching_close(inner)
-    {
-        let self_type = inner[..close]
-            .split(" as ")
-            .next()
-            .unwrap_or(&inner[..close]);
-        qualified = format!("{self_type}{}", &inner[close + 1..]);
-        text = &qualified;
-    }
-    let mut short = String::with_capacity(text.len());
-    let mut depth: usize = 0;
-    for character in text.chars() {
-        match character {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => short.push(character),
-            _ => {}
-        }
-    }
-    // A turbofish (`f::<T>`) leaves `f::` behind once its arguments are gone.
-    short
-        .replace("::::", "::")
-        .trim_end_matches("::")
-        .to_owned()
-}
-
-/// The index of the `>` that closes a `<` just before `text` starts.
-fn matching_close(text: &str) -> Option<usize> {
-    let mut depth: usize = 1;
-    for (index, character) in text.char_indices() {
-        match character {
-            '<' => depth += 1,
-            '>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// A symbol as people write it: Rust's mangled names (`_RNv...`, `_ZN...`) demangled without
-/// their hash, as `irdemo::even`; every other name as it is.
-fn display_name(name: &str) -> String {
-    if name.starts_with("_R") || name.starts_with("_ZN") {
-        format!("{:#}", rustc_demangle::demangle(name))
-    } else {
-        name.to_owned()
-    }
 }
 
 fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome {
@@ -491,7 +333,7 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
         // A generic function's instances share one short name: each name counts once.
         let mut names: Vec<String> = Vec::with_capacity(component.len());
         for &member in component {
-            let name = short_name(program.functions[member].name);
+            let name = program.functions[member].name.to_owned();
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -506,7 +348,7 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
             if let Some((path, line)) = &locations[member] {
                 let message = format!(
                     "{} is recursive (a cycle of {cycle})",
-                    short_name(program.functions[member].name)
+                    program.functions[member].name.to_owned()
                 );
                 findings
                     .entry(path.clone())
@@ -523,10 +365,7 @@ fn analyze(program: &Program<'_>, limits: &Limits, project: &Project) -> Outcome
             continue;
         };
         let id = if bytes >= maximum { "R3" } else { "S14" };
-        let message = format!(
-            "{} puts a {bytes}-byte array on the stack",
-            short_name(function.name)
-        );
+        let message = format!("{} puts a {bytes}-byte array on the stack", function.name);
         findings
             .entry(path.clone())
             .or_default()
@@ -561,16 +400,7 @@ fn waive(project: &Project, path: &str, findings: Vec<Finding>) -> Vec<Finding> 
     let Ok(text) = std::fs::read_to_string(project.root.join(path)) else {
         return findings;
     };
-    let exceptions = match crate::languages::detect(path) {
-        Some(crate::registry::Language::Python) => Exceptions::python(&text),
-        Some(crate::registry::Language::TypeScript) => Exceptions::typescript(&text),
-        Some(
-            crate::registry::Language::Zig
-            | crate::registry::Language::Rust
-            | crate::registry::Language::Swift,
-        )
-        | None => Exceptions::new(&text),
-    };
+    let exceptions = Exceptions::new(&text);
     findings
         .into_iter()
         .filter(|finding| !exceptions.waives(finding.id, finding.line))
@@ -644,14 +474,8 @@ fn deepest_chain(
             &mut text,
             format_args!(
                 "stack depth is unbounded: {} reaches recursion\n",
-                display_name(functions[first].name)
+                functions[first].name
             ),
-        );
-    } else if program.unit == FrameUnit::Calls {
-        let depth = depth[first];
-        append(
-            &mut text,
-            format_args!("deepest call chain outside the tests, {depth} function(s) deep:\n"),
         );
     } else {
         append(
@@ -667,14 +491,9 @@ fn deepest_chain(
         let Some(index) = cursor else {
             break;
         };
-        let name = display_name(functions[index].name);
-        match program.unit {
-            FrameUnit::Bytes => {
-                let bytes = functions[index].frame_bytes;
-                append(&mut text, format_args!("  {name} ({bytes} bytes)\n"));
-            }
-            FrameUnit::Calls => append(&mut text, format_args!("  {name}\n")),
-        }
+        let name = functions[index].name;
+        let bytes = functions[index].frame_bytes;
+        append(&mut text, format_args!("  {name} ({bytes} bytes)\n"));
         cursor = next[index];
     }
     text
@@ -755,10 +574,10 @@ define void @c() !dbg !3 {
     fn modules_keep_their_own_metadata() {
         let first = "define void @a() !dbg !1 {\n  call void @b()\n}\n\
             !1 = distinct !DISubprogram(name: \"a\", file: !2, line: 3)\n\
-            !2 = !DIFile(filename: \"src/a.rs\", directory: \"/p\")\n";
+            !2 = !DIFile(filename: \"src/a.zig\", directory: \"/p\")\n";
         let second = "define void @b() !dbg !1 {\n  call void @a()\n}\n\
             !1 = distinct !DISubprogram(name: \"b\", file: !2, line: 7)\n\
-            !2 = !DIFile(filename: \"src/b.rs\", directory: \"/p\")\n";
+            !2 = !DIFile(filename: \"src/b.zig\", directory: \"/p\")\n";
         let modules = [first.to_owned(), second.to_owned()];
         let program = parse(&modules);
         let sources: Vec<_> = program
@@ -769,25 +588,11 @@ define void @c() !dbg !3 {
         assert_eq!(
             sources,
             [
-                Some(("/p/src/a.rs".to_owned(), 3)),
-                Some(("/p/src/b.rs".to_owned(), 7))
+                Some(("/p/src/a.zig".to_owned(), 3)),
+                Some(("/p/src/b.zig".to_owned(), 7))
             ]
         );
         assert_eq!(graph::in_cycles(&program.calls), [true, true]);
-    }
-
-    /// Long Rust names shorten to type and method, without generic arguments.
-    #[test]
-    fn names_shorten_for_messages() {
-        assert_eq!(
-            short_name("<xtask::errors::ErrorVisitor as syn::gen::visit::Visit>::visit_meta_list"),
-            "xtask::errors::ErrorVisitor::visit_meta_list"
-        );
-        assert_eq!(
-            short_name("syn::gen::visit::visit_meta_list::<xtask::errors::ErrorVisitor>"),
-            "syn::gen::visit::visit_meta_list"
-        );
-        assert_eq!(short_name("root.Pool.init"), "root.Pool.init");
     }
 
     #[test]

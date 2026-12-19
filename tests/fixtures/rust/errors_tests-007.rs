@@ -1,1 +1,0 @@
-fn f() { match g() { Ok(x) => h(x), Err(E::Busy) => retry(), Err(E::Gone) => stop() } }

@@ -1,22 +1,14 @@
 //! Which language a file is in, and the checks for it. Each language finds its own comments
 //! (string syntax differs), and shares the checks that only need lines and comments.
 
-pub mod python;
-pub mod rust;
-pub mod swift;
-mod tree;
-pub mod typescript;
 mod zig;
 
 use crate::finding::{Exceptions, Finding};
 use crate::registry::{Language, Registry};
 
-/// Git pathspecs that cover every file a language here checks, for git commands that only
-/// need sources. `*` matches across directories in a pathspec.
-pub const PATHSPECS: [&str; 12] = [
-    "*.zig", "*.rs", "*.py", "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx", "*.mjs", "*.cjs",
-    "*.swift",
-];
+/// Git pathspecs that cover every file guardian checks, for git commands that only need
+/// sources. `*` matches across directories in a pathspec.
+pub const PATHSPECS: [&str; 1] = ["*.zig"];
 
 /// The language of a file guardian checks, or None for every other file.
 pub fn detect(path: &str) -> Option<Language> {
@@ -26,115 +18,42 @@ pub fn detect(path: &str) -> Option<Language> {
     if parts.any(|part| GENERATED_DIRECTORIES.contains(&part)) {
         return None;
     }
-    // build.zig and Package.swift are the project's build configuration, which the rules
-    // don't cover. A minified script is generated, whatever folder it is in.
-    if name == "build.zig" || name == "Package.swift" || name.contains(".min.") {
+    // build.zig is the project's build configuration, which the rules don't cover.
+    if name == "build.zig" {
         return None;
     }
     let extension = name.rsplit_once('.').map(|(_, extension)| extension)?;
-    match extension {
-        "zig" => Some(Language::Zig),
-        "rs" => Some(Language::Rust),
-        "py" => Some(Language::Python),
-        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => Some(Language::TypeScript),
-        "swift" => Some(Language::Swift),
-        _ => None,
-    }
+    (extension == "zig").then_some(Language::Zig)
 }
 
-/// The build caches a copy keeps, by their names in the copy.
+/// Zig's local build cache, by its name in a copy.
 const ZIG_CACHE: &str = ".zig-cache";
-const CARGO_TARGET: &str = "target";
-const SWIFT_BUILD: &str = ".build";
 /// Where Zig puts its local cache when the project moves it.
 const ZIG_LOCAL_CACHE: &str = "ZIG_LOCAL_CACHE_DIR";
 
 /// Folders that hold build outputs, caches, fetched dependencies and version control:
 /// nothing in them is the project's own source.
-pub const GENERATED_DIRECTORIES: [&str; 25] = [
-    ".git",
-    ".zig-cache",
-    "zig-out",
-    "zig-pkg",
-    "target",
-    "node_modules",
-    ".guardian",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "site-packages",
-    ".tox",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".pytest_cache",
-    "dist",
-    "coverage",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".turbo",
-    ".parcel-cache",
-    ".build",
-    ".swiftpm",
-    "DerivedData",
-];
+pub const GENERATED_DIRECTORIES: [&str; 5] =
+    [".git", ".zig-cache", "zig-out", "zig-pkg", ".guardian"];
 
-/// The files that mark the root of a build.
-pub const BUILD_FILES: [&str; 7] = [
-    "build.zig",
-    "Cargo.toml",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "package.json",
-    "Package.swift",
-];
+/// The file that marks the root of a build.
+pub const BUILD_FILE: &str = "build.zig";
 
-/// Whether `dir` is the root of a build: it has a build file, or an Xcode project.
+/// Whether `dir` is the root of a build: it has a `build.zig`.
 pub fn is_build_root(dir: &std::path::Path) -> bool {
-    BUILD_FILES.iter().any(|file| dir.join(file).is_file())
-        || swift::xcode::container(dir).is_some()
+    dir.join(BUILD_FILE).is_file()
 }
 
-/// The language a build root builds, from its build file.
+/// The language a build root builds: Zig when it has a `build.zig`, or a test root, since
+/// `zig test src/root.zig` needs no build file.
 pub fn language_of_build(root: &std::path::Path) -> Option<Language> {
-    if root.join("build.zig").is_file() {
-        Some(Language::Zig)
-    } else if root.join("Cargo.toml").is_file() {
-        Some(Language::Rust)
-    } else if ["pyproject.toml", "setup.py", "setup.cfg"]
+    let has_test_root = zig::TEST_ROOTS
         .iter()
-        .any(|file| root.join(file).is_file())
-    {
-        Some(Language::Python)
-    } else if root.join("Package.swift").is_file() || swift::xcode::container(root).is_some() {
-        Some(Language::Swift)
-    } else if root.join("package.json").is_file() {
-        Some(Language::TypeScript)
-    } else if zig::TEST_ROOTS
-        .iter()
-        .any(|entry| root.join(entry).is_file())
-    {
-        // `zig test src/root.zig` needs no build file.
-        Some(Language::Zig)
-    } else {
-        None
-    }
+        .any(|entry| root.join(entry).is_file());
+    (is_build_root(root) || has_test_root).then_some(Language::Zig)
 }
 
-/// The error for a step a language can't run yet; `capabilities` keeps callers from asking.
-const NO_STEP: &str = "guardian can't run this step for this language yet";
-
-/// Which whole-project steps guardian can run for a language yet. A step a language lacks
-/// is skipped, and the report says so.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Capabilities {
-    pub call_graph: bool,
-    pub mutation: bool,
-    pub fuzzing: bool,
-}
-
-/// A whole-project step that not every language has yet.
+/// A whole-project step: the call graph, mutation testing or fuzzing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     CallGraph,
@@ -142,50 +61,24 @@ pub enum Step {
     Fuzzing,
 }
 
-/// The language a step runs in for this build, or why it can't run there: no build file, or
-/// a language guardian can't run the step for yet.
+/// The language a step runs in for this build, or why it can't run there: no build file and
+/// no test root.
 pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
-    let language = language_of_build(build_root).ok_or_else(|| {
+    let name = match step {
+        Step::CallGraph => "the call graph",
+        Step::Mutation => "mutation testing",
+        Step::Fuzzing => "fuzzing",
+    };
+    language_of_build(build_root).ok_or_else(|| {
         format!(
-            "no build file (build.zig, Cargo.toml, pyproject.toml, package.json, Package.swift, \
-             .xcodeproj) \
-             in {}",
+            "no build.zig, src/root.zig or src/main.zig in {}, so {name} can't run",
             build_root.display()
         )
-    })?;
-    let capabilities = capabilities(language);
-    let (supported, name) = match step {
-        Step::CallGraph => (capabilities.call_graph, "the call graph"),
-        Step::Mutation => (capabilities.mutation, "mutation testing"),
-        Step::Fuzzing => (capabilities.fuzzing, "fuzzing"),
-    };
-    if supported {
-        Ok(language)
-    } else {
-        Err(format!(
-            "guardian doesn't run {name} for {} yet",
-            language.name()
-        ))
-    }
-}
-
-pub fn capabilities(language: Language) -> Capabilities {
-    match language {
-        // Every language guardian has so far runs every step; C may start with fewer.
-        Language::Zig
-        | Language::Rust
-        | Language::Python
-        | Language::TypeScript
-        | Language::Swift => Capabilities {
-            call_graph: true,
-            mutation: true,
-            fuzzing: true,
-        },
-    }
+    })
 }
 
 /// Builds the LLVM IR of the project's test build into `directory`, for the call graph, and
-/// returns the `.ll` files: one per root file or crate.
+/// returns the `.ll` files: one per root file.
 pub fn emit_ir(
     language: Language,
     root: &std::path::Path,
@@ -193,56 +86,19 @@ pub fn emit_ir(
 ) -> Result<Vec<std::path::PathBuf>, String> {
     match language {
         Language::Zig => zig::emit_ir(root, directory),
-        Language::Rust => rust::emit_ir(root, directory),
-        Language::Python | Language::TypeScript | Language::Swift => Err(NO_STEP.to_owned()),
     }
 }
 
-/// The one-token changes mutation testing tries in a file at `path`.
-pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate::Mutant> {
+/// The one-token changes mutation testing tries in a file.
+pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
-        Language::Rust => rust::mutants(path, text),
-        Language::Python => python::mutants(path, text),
-        Language::TypeScript => typescript::mutants(path, text),
-        Language::Swift => swift::mutants(path, text),
     }
 }
 
-/// Asserts that `mutant` points at the text it replaces: the token itself, or for a
-/// replaced body (labelled `fn <name> { … }`, `func <name> { … }` or `def <name>: …`), a
-/// braced block or a Python block. For fuzzing; `context` goes
-/// in the failure message, to replay it.
-pub fn check_mutant(text: &str, mutant: &crate::mutate::Mutant, context: &str) {
-    assert!(mutant.start < mutant.end, "{context}: {mutant:?}");
-    assert!(mutant.line >= 1, "{context}: {mutant:?}");
-    let replaced = text.get(mutant.start..mutant.end);
-    let is_braced_body = ["fn ", "function ", "func "]
-        .iter()
-        .any(|keyword| mutant.original.starts_with(keyword));
-    if is_braced_body {
-        assert!(
-            replaced.is_some_and(|body| body.starts_with('{') && body.ends_with('}')),
-            "{context}: {mutant:?}"
-        );
-    } else if mutant.original.starts_with("def ") {
-        assert!(
-            replaced.is_some_and(|body| !body.trim().is_empty()),
-            "{context}: {mutant:?}"
-        );
-    } else {
-        assert_eq!(
-            replaced,
-            Some(mutant.original.as_str()),
-            "{context}: {mutant:?}"
-        );
-    }
-}
-
-/// The build caches a project copy for mutation testing starts from: where the project keeps
-/// each, and its name in the copy. Zig's local cache and Cargo's target directory can be
-/// moved (`ZIG_LOCAL_CACHE_DIR`; `CARGO_TARGET_DIR` or `build.target-dir`), so each is
-/// looked up where the project's builds put it.
+/// The build cache a project copy for mutation testing starts from: where the project keeps
+/// it, and its name in the copy. Zig's local cache can be moved (`ZIG_LOCAL_CACHE_DIR`), so
+/// it is looked up where the project's builds put it.
 pub fn cache_directories(
     language: Language,
     build_root: &std::path::Path,
@@ -253,70 +109,26 @@ pub fn cache_directories(
                 .map_or_else(|| build_root.join(ZIG_CACHE), std::path::PathBuf::from);
             vec![(cache, ZIG_CACHE)]
         }
-        Language::Rust => vec![(rust::target_directory(build_root), CARGO_TARGET)],
-        Language::Python | Language::TypeScript => Vec::new(),
-        Language::Swift => vec![(build_root.join(SWIFT_BUILD), SWIFT_BUILD)],
     }
 }
 
 /// What makes a build in a project copy use the copy's own cache, from
 /// [`cache_directories`], even when the project moved its cache elsewhere: then every copy
 /// would build into the project's, and its mutants would change the project's build.
-/// `SwiftPM` always builds in the package's own `.build`, and Python and TypeScript have no
-/// build cache.
 pub fn copy_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
-    let variable = match language {
-        Language::Zig => (ZIG_LOCAL_CACHE, ZIG_CACHE),
-        Language::Rust => ("CARGO_TARGET_DIR", CARGO_TARGET),
-        Language::Python | Language::TypeScript | Language::Swift => return Vec::new(),
-    };
-    let (name, directory) = variable;
-    vec![(
-        name.to_owned(),
-        copy.join(directory).to_string_lossy().into_owned(),
-    )]
+    match language {
+        Language::Zig => vec![(
+            ZIG_LOCAL_CACHE.to_owned(),
+            copy.join(ZIG_CACHE).to_string_lossy().into_owned(),
+        )],
+    }
 }
 
-/// Whether a line of test output names a failed or hung test, in any language's test runner:
-///
-/// - Rust's libtest: `test a::b ... FAILED`, and `test a::b has been running for over 60
-///   seconds` for one that may be hung.
-/// - pytest's summary: `FAILED tests/test_a.py::test_b - ...` and `ERROR ...`.
-/// - Node's test runner: `not ok 3 - name` (TAP) and `✖ name` (spec).
-/// - Zig's test runner: `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b'
-///   failed`.
-/// - Swift: `XCTest`'s `Test Case '-[A b]' failed (...)`, and Swift Testing's `✘ Test b()`.
+/// Whether a line of test output names a failed test in Zig's test runner:
+/// `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b' failed`.
 pub fn is_failure_line(line: &str) -> bool {
     let line = line.trim_start();
-    let rust = line.starts_with("test ")
-        && (line.ends_with(" ... FAILED") || line.contains(" has been running for over "));
-    let python = line.starts_with("FAILED ") || line.starts_with("ERROR ");
-    let node = line.starts_with("not ok ") || line.starts_with("✖ ");
-    let zig =
-        line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"));
-    // `xcodebuild` marks Swift Testing's failures with an SF Symbols glyph, not `✘`.
-    let swift = (line.starts_with("Test Case '") && line.contains("' failed"))
-        || line.starts_with("✘ Test ")
-        || line.starts_with("\u{100884} Test ");
-    rust || python || node || zig || swift
-}
-
-/// What narrows a test command to the tests that can see the file at `path` (relative to
-/// `build_root`): for Rust, `-p <package>`; nothing for a file outside every package, and
-/// nothing in the other languages, whose tests run whole.
-pub fn test_scope(language: Language, build_root: &std::path::Path, path: &str) -> Vec<String> {
-    match language {
-        Language::Rust => {
-            let file = build_root.join(path);
-            let arguments = rust::package_arguments(build_root, &[&file]);
-            if arguments.first().is_some_and(|first| first == "-p") {
-                arguments
-            } else {
-                Vec::new()
-            }
-        }
-        Language::Zig | Language::Python | Language::TypeScript | Language::Swift => Vec::new(),
-    }
+    line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"))
 }
 
 /// The commands that run a project's tests, fastest first. Mutation testing uses the first
@@ -324,47 +136,6 @@ pub fn test_scope(language: Language, build_root: &std::path::Path, path: &str) 
 pub fn test_commands(language: Language, build_root: &std::path::Path) -> Vec<Vec<String>> {
     match language {
         Language::Zig => zig::test_commands(build_root),
-        Language::Rust => vec![vec!["cargo".to_owned(), "test".to_owned()]],
-        Language::Python => python::tools::Environment::find(build_root).map_or_else(
-            |_| Vec::new(),
-            |environment| vec![environment.test_command()],
-        ),
-        Language::TypeScript => {
-            let project = crate::project::Project::containing(build_root);
-            let environment = typescript::tools::Environment::find(&project, build_root);
-            environment.test_command(build_root).into_iter().collect()
-        }
-        // The debug build's tests: mutation testing builds each mutant once, in debug.
-        Language::Swift => swift::tools::test_commands(build_root)
-            .map(|[debug, _]| debug)
-            .into_iter()
-            .collect(),
-    }
-}
-
-/// Environment variables for a test run in a mutation worker's copy at `copy`. Python's
-/// tests import the copy, not an editable install of the original, and write no bytecode:
-/// a mutant the same size as the original, written in the same second, would otherwise run
-/// stale `.pyc` files.
-pub fn test_environment(language: Language, copy: &std::path::Path) -> Vec<(String, String)> {
-    match language {
-        Language::Zig | Language::Rust | Language::Swift => Vec::new(),
-        Language::TypeScript => typescript::tools::test_environment(),
-        Language::Python => {
-            let mut paths = Vec::new();
-            if copy.join("src").is_dir() {
-                paths.push(copy.join("src"));
-            }
-            paths.push(copy.to_path_buf());
-            let joined = std::env::join_paths(paths).map_or_else(
-                |_| String::new(),
-                |joined| joined.to_string_lossy().into_owned(),
-            );
-            vec![
-                ("PYTHONPATH".to_owned(), joined),
-                ("PYTHONDONTWRITEBYTECODE".to_owned(), "1".to_owned()),
-            ]
-        }
     }
 }
 
@@ -372,59 +143,28 @@ pub fn test_environment(language: Language, copy: &std::path::Path) -> Vec<(Stri
 pub fn is_compile_error(language: Language, output: &str) -> bool {
     match language {
         Language::Zig => zig::is_compile_error(output),
-        // rustc reports `error[E0308]: ...`, then Cargo says the crate didn't compile.
-        Language::Rust => output.contains("error[E") || output.contains("error: could not compile"),
-        // A mutant that doesn't parse fails at import.
-        Language::Python => output.contains("SyntaxError") || output.contains("IndentationError"),
-        // A mutant Node can't parse or strip the types from fails at import.
-        Language::TypeScript => {
-            output.contains("SyntaxError:")
-                || output.contains("ERR_INVALID_TYPESCRIPT_SYNTAX")
-                || output.contains("ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX")
-        }
-        // Swift Build says `SwiftCompile … failed` and `Build failed`; the native build
-        // system says `compile command failed` or `emit-module command failed`. A failing test
-        // says none of these.
-        Language::Swift => [
-            "error: Build failed",
-            "error: SwiftCompile ",
-            "error: compile command failed",
-            "error: emit-module command failed",
-        ]
-        .iter()
-        .any(|marker| output.contains(marker)),
     }
 }
 
-/// One fuzz run: a name for the report (empty when there is one run) and its command.
+/// One fuzz run's command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzCommand {
-    pub name: String,
     pub argv: Vec<String>,
 }
 
-/// The fuzz runs for a build at `root` whose sources are `sources`, each trying `runs`
-/// inputs; empty when it has no fuzz tests.
+/// The fuzz runs for a build whose sources are `files`, each trying `runs` inputs; empty when
+/// it has no fuzz tests.
 pub fn fuzz_commands(
     language: Language,
-    root: &std::path::Path,
     files: &[(std::path::PathBuf, String)],
     runs: u64,
 ) -> Vec<FuzzCommand> {
     let sources: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
-    let sources = sources.as_slice();
     match language {
-        Language::Zig => zig::fuzz_command(sources, runs)
-            .map(|argv| FuzzCommand {
-                name: String::new(),
-                argv,
-            })
+        Language::Zig => zig::fuzz_command(&sources, runs)
+            .map(|argv| FuzzCommand { argv })
             .into_iter()
             .collect(),
-        Language::Rust => rust::fuzz_commands(root, files, runs),
-        Language::Python => python::tools::fuzz_commands(root, sources),
-        Language::TypeScript => typescript::tools::fuzz_commands(root, sources),
-        Language::Swift => swift::tools::fuzz_commands(root, sources),
     }
 }
 
@@ -473,10 +213,9 @@ pub fn build_sources(
         .collect())
 }
 
-/// Every finding in one file's source, after exceptions, sorted by place. `path` is the
-/// file's project-relative path, which some languages read (Rust's test files).
-pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> Vec<Finding> {
-    lint_waived(registry, language, path, text).findings
+/// Every finding in one file's source, after exceptions, sorted by place.
+pub fn lint(registry: &Registry, language: Language, text: &str) -> Vec<Finding> {
+    lint_waived(registry, language, text).findings
 }
 
 /// A finding an exception comment waived, and the 1-based line of that comment.
@@ -492,33 +231,18 @@ pub struct Linted<'a> {
 }
 
 /// The findings, and those exception comments waived, with the comment that waived each.
-pub fn lint_waived<'a>(
-    registry: &Registry,
-    language: Language,
-    path: &str,
-    text: &'a str,
-) -> Linted<'a> {
+pub fn lint_waived<'a>(registry: &Registry, language: Language, text: &'a str) -> Linted<'a> {
     let (comments, mut findings) = match language {
         Language::Zig => {
             let comments = zig::comments(text);
             let findings = zig::check(registry, text, &comments);
             (comments, findings)
         }
-        Language::Rust => (rust::comments(text), rust::check(registry, path, text)),
-        // One parse gives Python's comments and its findings.
-        Language::Python => python::check(registry, path, text),
-        Language::TypeScript => typescript::check(registry, path, text),
-        Language::Swift => swift::check(registry, path, text),
     };
     check_line_length(registry, text, &mut findings);
     check_debt_markers(&comments, &mut findings);
 
-    let exceptions = match language {
-        Language::Python => Exceptions::python(text),
-        Language::TypeScript => Exceptions::typescript(text),
-        Language::Swift => Exceptions::swift(text),
-        Language::Zig | Language::Rust => Exceptions::new(text),
-    };
+    let exceptions = Exceptions::new(text);
     let mut waived = Vec::new();
     findings.retain(
         |finding| match exceptions.waiver(finding.id, finding.line) {
@@ -596,7 +320,7 @@ mod tests {
 
     fn ids(text: &str) -> Vec<&'static str> {
         let registry = registry::load().expect("the shipped registry is valid");
-        lint(&registry, Language::Zig, "src/fixture.zig", text)
+        lint(&registry, Language::Zig, text)
             .iter()
             .map(|finding| finding.id)
             .collect()
@@ -612,50 +336,16 @@ mod tests {
         assert_eq!(detect(".zig-cache/o/ab/dependencies.zig"), None);
         assert_eq!(detect("vendor/zig-pkg/lib/a.zig"), None);
         assert_eq!(detect("src/cache/a.zig"), Some(Language::Zig));
-        assert_eq!(detect("src/lib.rs"), Some(Language::Rust));
-        assert_eq!(detect("src/demo/core.py"), Some(Language::Python));
-        assert_eq!(detect(".venv/lib/python3.15/site-packages/a.py"), None);
-        assert_eq!(detect("src/demo/__pycache__/core.py"), None);
-        assert_eq!(detect("src/app.tsx"), Some(Language::TypeScript));
-        assert_eq!(detect("scripts/build.mjs"), Some(Language::TypeScript));
-        assert_eq!(detect("src/index.d.ts"), Some(Language::TypeScript));
-        assert_eq!(detect("node_modules/a/index.js"), None);
-        assert_eq!(detect("dist/index.js"), None);
-        assert_eq!(detect("public/vendor.min.js"), None);
-        assert_eq!(
-            detect("Sources/App/ContentView.swift"),
-            Some(Language::Swift)
-        );
-        assert_eq!(detect("Package.swift"), None);
-        assert_eq!(detect(".build/checkouts/a/Sources/a.swift"), None);
-        assert_eq!(detect("DerivedData/App/Build/a.swift"), None);
+        assert_eq!(detect("src/lib.rs"), None);
+        assert_eq!(detect("src/main.py"), None);
     }
 
-    /// git's pathspecs cover every language `detect` knows: a language missing from them
-    /// would be invisible to the check's fingerprint and to `--changed`.
+    /// git's pathspecs cover what `detect` knows: a file missing from them would be
+    /// invisible to the check's fingerprint and to `--changed`.
     #[test]
-    fn pathspecs_cover_every_language() {
-        for (path, language) in [
-            ("a.zig", Language::Zig),
-            ("a.rs", Language::Rust),
-            ("a.py", Language::Python),
-            ("a.ts", Language::TypeScript),
-            ("a.tsx", Language::TypeScript),
-            ("a.mts", Language::TypeScript),
-            ("a.cts", Language::TypeScript),
-            ("a.js", Language::TypeScript),
-            ("a.jsx", Language::TypeScript),
-            ("a.mjs", Language::TypeScript),
-            ("a.cjs", Language::TypeScript),
-            ("a.swift", Language::Swift),
-        ] {
-            assert_eq!(detect(path), Some(language));
-            let extension = path.rsplit_once('.').expect("an extension").1;
-            assert!(
-                PATHSPECS.contains(&format!("*.{extension}").as_str()),
-                "{path}"
-            );
-        }
+    fn pathspecs_cover_zig() {
+        assert_eq!(detect("a.zig"), Some(Language::Zig));
+        assert_eq!(PATHSPECS, ["*.zig"]);
     }
 
     /// Every ID a check reports is a registry entry for the language.
@@ -708,10 +398,10 @@ mod tests {
         );
     }
 
-    /// Lints every fixture in `tests/fixtures/<language>` as a file at `path`, and compares
+    /// Lints every fixture in `tests/fixtures/<language>`, and compares
     /// with `<name>.expected`: the legacy tool's findings on it, one `line ID` a line. Returns
     /// how many fixtures it checked, and a description of each that differs.
-    fn fixture_failures(language: Language, extension: &str, path: &str) -> (usize, Vec<String>) {
+    fn fixture_failures(language: Language, extension: &str) -> (usize, Vec<String>) {
         let registry = registry::load().expect("the shipped registry is valid");
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
@@ -729,7 +419,7 @@ mod tests {
             let expected_text = std::fs::read_to_string(fixture.with_extension("expected"))
                 .expect("each fixture has expectations");
             let mut expected: Vec<String> = expected_text.lines().map(str::to_owned).collect();
-            let mut found: Vec<String> = lint(&registry, language, path, &text)
+            let mut found: Vec<String> = lint(&registry, language, &text)
                 .iter()
                 .map(|finding| format!("{} {}", finding.line, finding.id))
                 .collect();
@@ -751,76 +441,8 @@ mod tests {
     /// Every Zig fixture gets exactly the legacy Zig tidy's findings, by line and ID.
     #[test]
     fn zig_fixtures_match_the_legacy_tidy() {
-        let (checked, failures) = fixture_failures(Language::Zig, "zig", "src/fixture.zig");
+        let (checked, failures) = fixture_failures(Language::Zig, "zig");
         assert!(checked >= 28, "only {checked} fixtures found");
-        assert!(
-            failures.is_empty(),
-            "{} fixture(s) differ:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// Every Rust fixture, taken from rust-guardrails' tests, gets exactly the legacy
-    /// `cargo xtask tidy`'s findings, by line and ID.
-    /// Every Swift check against fixtures marked by hand: each `// ← ID` in a `.swift` file
-    /// is one finding its line must give, listed in its `.expected` file, and no others.
-    #[test]
-    fn swift_fixtures_match_their_expectations() {
-        let (checked, failures) =
-            fixture_failures(Language::Swift, "swift", "Sources/Fixture/Fixture.swift");
-        assert!(checked >= 20, "only {checked} fixtures found");
-        assert!(
-            failures.is_empty(),
-            "{} fixture(s) differ:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// Every Python check against fixtures marked by hand: each `.expected` file lists the
-    /// line and ID of every finding its `.py` file must give, and no others.
-    #[test]
-    fn python_fixtures_match_their_expectations() {
-        let (checked, failures) = fixture_failures(Language::Python, "py", "src/pkg/fixture.py");
-        assert!(checked >= 20, "only {checked} fixtures found");
-        assert!(
-            failures.is_empty(),
-            "{} fixture(s) differ:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    /// Every TypeScript and JavaScript check against fixtures marked by hand: each
-    /// `.expected` file lists the line and ID of every finding its source must give, and no
-    /// others. TSX and JavaScript fixtures go through their own grammar and rules.
-    #[test]
-    fn typescript_fixtures_match_their_expectations() {
-        let mut checked = 0;
-        let mut failures = Vec::new();
-        for (extension, path) in [
-            ("ts", "src/fixture.ts"),
-            ("tsx", "src/fixture.tsx"),
-            ("js", "src/fixture.js"),
-        ] {
-            let (count, found) = fixture_failures(Language::TypeScript, extension, path);
-            checked += count;
-            failures.extend(found);
-        }
-        assert!(checked >= 20, "only {checked} fixtures found");
-        assert!(
-            failures.is_empty(),
-            "{} fixture(s) differ:\n{}",
-            failures.len(),
-            failures.join("\n")
-        );
-    }
-
-    #[test]
-    fn rust_fixtures_match_the_legacy_tidy() {
-        let (checked, failures) = fixture_failures(Language::Rust, "rs", "src/fixture.rs");
-        assert!(checked >= 100, "only {checked} fixtures found");
         assert!(
             failures.is_empty(),
             "{} fixture(s) differ:\n{}",
@@ -872,7 +494,7 @@ mod tests {
             let fixture = random.below(fixtures.len());
             let text = random.mutate(&fixtures[fixture], &PIECES);
             let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::Zig, "src/fixture.zig", &text) {
+            for finding in lint(&registry, Language::Zig, &text) {
                 assert!(
                     (1..=lines).contains(&finding.line),
                     "GUARDIAN_SEED={seed}: {finding:?}"
@@ -882,241 +504,11 @@ mod tests {
                     "GUARDIAN_SEED={seed}: {finding:?}"
                 );
             }
-            for mutant in mutants(Language::Zig, "src/fixture.zig", &text) {
+            for mutant in mutants(Language::Zig, &text) {
                 assert_eq!(
                     text.get(mutant.start..mutant.end),
                     Some(mutant.original.as_str()),
                     "GUARDIAN_SEED={seed}"
-                );
-            }
-        }
-    }
-
-    /// Seeded random edits of every Rust fixture, through the lexer, syn, the checks and the
-    /// mutant finder: nothing panics, findings point inside the file, and mutants at the text
-    /// they replace.
-    #[test]
-    fn fuzz_rust_lint() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
-        const PIECES: [&str; 14] = [
-            "fn ", "{", "}", "(", ")", "\"", "'", "//", "/*", "*/", "r#\"", "\\\n", "loop ",
-            "impl ",
-        ];
-        let registry = registry::load().expect("the shipped registry is valid");
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rust");
-        let fixtures: Vec<String> = std::fs::read_dir(&directory)
-            .expect("the fixtures exist")
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "rs")
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .collect();
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let mut random = Random::new(seed);
-            let fixture = random.below(fixtures.len());
-            let text = random.mutate(&fixtures[fixture], &PIECES);
-            let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::Rust, "src/fuzz.rs", &text) {
-                assert!(
-                    (1..=lines).contains(&finding.line),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-                assert!(
-                    finding.line_last >= finding.line,
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-            }
-            for mutant in mutants(Language::Rust, "src/fuzz.rs", &text) {
-                check_mutant(&text, &mutant, &format!("GUARDIAN_SEED={seed}"));
-            }
-        }
-    }
-
-    /// Seeded random edits of every Python fixture, through tree-sitter-python and the
-    /// checks: nothing panics, every finding points inside the file at a registered ID.
-    #[test]
-    fn fuzz_python_lint() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
-        const PIECES: [&str; 16] = [
-            "def ",
-            "class ",
-            ":",
-            "(",
-            ")",
-            "\"",
-            "'''",
-            "#",
-            "\n    ",
-            "\n",
-            "@",
-            "*",
-            "**",
-            "while True:",
-            "assert ",
-            "except",
-        ];
-        let registry = registry::load().expect("the shipped registry is valid");
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python");
-        let fixtures: Vec<String> = std::fs::read_dir(&directory)
-            .expect("the fixtures exist")
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "py")
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .collect();
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let mut random = Random::new(seed);
-            let fixture = random.below(fixtures.len());
-            let text = random.mutate(&fixtures[fixture], &PIECES);
-            let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::Python, "src/pkg/fuzz.py", &text) {
-                assert!(
-                    (1..=lines).contains(&finding.line),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-                assert!(finding.column >= 1, "GUARDIAN_SEED={seed}: {finding:?}");
-                assert!(
-                    registry.find(finding.id).is_some(),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-            }
-        }
-    }
-
-    /// Seeded random edits of every TypeScript, TSX and JavaScript fixture, through
-    /// tree-sitter-typescript and the checks: nothing panics, every finding points inside the
-    /// file at a registered ID.
-    #[test]
-    fn fuzz_typescript_lint() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
-        const PIECES: [&str; 18] = [
-            "function ",
-            "class ",
-            "{",
-            "}",
-            "(",
-            ")",
-            "\"",
-            "`${",
-            "//",
-            "/*",
-            "\n",
-            "=>",
-            "as unknown as ",
-            "!",
-            "<div>",
-            "while (true)",
-            "assert(",
-            "catch ",
-        ];
-        const PATHS: [&str; 3] = ["src/fuzz.ts", "src/fuzz.tsx", "src/fuzz.js"];
-        let registry = registry::load().expect("the shipped registry is valid");
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/typescript");
-        let fixtures: Vec<String> = std::fs::read_dir(&directory)
-            .expect("the fixtures exist")
-            .flatten()
-            .filter(|entry| {
-                entry.path().extension().is_some_and(|extension| {
-                    ["ts", "tsx", "js"].iter().any(|kind| extension == *kind)
-                })
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .collect();
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let mut random = Random::new(seed);
-            let fixture = random.below(fixtures.len());
-            let path = PATHS[random.below(PATHS.len())];
-            let text = random.mutate(&fixtures[fixture], &PIECES);
-            let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::TypeScript, path, &text) {
-                assert!(
-                    (1..=lines).contains(&finding.line),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-                assert!(finding.column >= 1, "GUARDIAN_SEED={seed}: {finding:?}");
-                assert!(
-                    registry.find(finding.id).is_some(),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-            }
-        }
-    }
-
-    /// Seeded random edits of every Swift fixture, through tree-sitter-swift and the checks,
-    /// in both layers: nothing panics, every finding points inside the file at a registered
-    /// ID.
-    #[test]
-    fn fuzz_swift_lint() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
-        const PIECES: [&str; 18] = [
-            "func ",
-            "struct V: View ",
-            "{",
-            "}",
-            "(",
-            ")",
-            "\"",
-            "\\(",
-            "//",
-            "/*",
-            "\n",
-            "import SwiftUI\n",
-            "try! ",
-            "!",
-            "var body: some View ",
-            "while true ",
-            "precondition(",
-            "catch ",
-        ];
-        const PATHS: [&str; 3] = ["Sources/a.swift", "Tests/a.swift", "main.swift"];
-        let registry = registry::load().expect("the shipped registry is valid");
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/swift");
-        let fixtures: Vec<String> = std::fs::read_dir(&directory)
-            .expect("the fixtures exist")
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|found| found == "swift")
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .collect();
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let mut random = Random::new(seed);
-            let fixture = random.below(fixtures.len());
-            let path = PATHS[random.below(PATHS.len())];
-            let text = random.mutate(&fixtures[fixture], &PIECES);
-            let lines = text.lines().count() + 1;
-            for finding in lint(&registry, Language::Swift, path, &text) {
-                assert!(
-                    (1..=lines).contains(&finding.line),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-                assert!(finding.column >= 1, "GUARDIAN_SEED={seed}: {finding:?}");
-                assert!(
-                    registry.find(finding.id).is_some(),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
                 );
             }
         }
@@ -1131,55 +523,31 @@ mod tests {
         );
     }
 
-    /// A copy's build uses the copy's own cache in every language that has one, whatever
-    /// the project set, so no mutant is ever built into the project's cache.
+    /// A copy's build uses the copy's own cache, whatever the project set, so no mutant is
+    /// ever built into the project's cache.
     #[test]
     fn copies_build_into_their_own_cache() {
         let copy = std::path::Path::new("/work/.guardian/mutate/0");
-        let in_copy = |name: &str| copy.join(name).to_string_lossy().into_owned();
-        assert_eq!(
-            copy_environment(Language::Rust, copy),
-            [("CARGO_TARGET_DIR".to_owned(), in_copy("target"))]
-        );
+        let in_copy = copy.join(".zig-cache").to_string_lossy().into_owned();
         assert_eq!(
             copy_environment(Language::Zig, copy),
-            [("ZIG_LOCAL_CACHE_DIR".to_owned(), in_copy(".zig-cache"))]
+            [("ZIG_LOCAL_CACHE_DIR".to_owned(), in_copy)]
         );
-        for language in [Language::Python, Language::TypeScript, Language::Swift] {
-            assert!(copy_environment(language, copy).is_empty(), "{language:?}");
-        }
-        // Each variable names the cache that `cache_directories` clones into the copy.
-        let root = std::path::Path::new("/work");
-        let swift = cache_directories(Language::Swift, root);
-        assert_eq!(swift, [(root.join(".build"), ".build")]);
-        assert_eq!(cache_directories(Language::Python, root), []);
     }
 
-    /// Each test runner's failed and hung tests are found; passing tests and summaries are
-    /// not.
+    /// Zig's failed tests are found; passing tests and summaries are not.
     #[test]
-    fn failure_lines_in_every_runner() {
+    fn failure_lines_in_the_zig_runner() {
         let failures = [
-            "test swap::ahead ... FAILED",
-            "test refine::fit has been running for over 60 seconds",
-            "FAILED tests/test_a.py::test_b - AssertionError",
-            "ERROR tests/test_a.py::test_c",
-            "not ok 3 - doubles",
-            "✖ doubles (1.2ms)",
             "1/3 root.test.even...FAIL (TestUnexpectedResult)",
             "error: 'root.test.even' failed: expected true",
-            "Test Case '-[DemoTests testDouble]' failed (0.002 seconds).",
-            "✘ Test doubles() recorded an issue",
-            "\u{100884} Test clampsBelow() recorded an issue at LibTests.swift:5:2",
         ];
         for line in failures {
             assert!(is_failure_line(line), "{line}");
         }
         let others = [
-            "test swap::ahead ... ok",
-            "test result: FAILED. 3 passed; 1 failed; 0 ignored",
-            "ok 2 - halves",
-            "Compiling demo v0.1.0",
+            "1/3 root.test.even...OK",
+            "Build Summary: 3/3 steps succeeded",
             "1 passed, 0 failed",
         ];
         for line in others {

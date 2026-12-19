@@ -1,1 +1,0 @@
-static NAME: &str = "name";

@@ -50,32 +50,17 @@ impl Project {
     }
 
     /// The folder whose build `start` belongs to: the nearest one, from `start` up to the
-    /// root, with a build file (`build.zig`, `Cargo.toml`, `package.json`, ...). A package
-    /// inside a workspace belongs to the workspace, which builds and tests as one: for Cargo,
-    /// the nearest `Cargo.toml` above it with a `[workspace]` table; for npm, Yarn and Bun, the
-    /// nearest `package.json` with a `workspaces` field; for pnpm, `pnpm-workspace.yaml`. A
-    /// Swift package is its own build: one it depends on by path builds as part of it, but is
-    /// checked from its own `Package.swift`. A folder with an Xcode project and no
-    /// `Package.swift` is a build root too.
+    /// root, with a `build.zig`; else the project root.
     pub fn build_root(&self, start: &Path) -> std::path::PathBuf {
         let inside: Vec<&Path> = start
             .ancestors()
             .take(ANCESTORS_MAX)
             .take_while(|dir| dir.starts_with(&self.root))
             .collect();
-        let Some(&found) = inside.iter().find(|dir| languages::is_build_root(dir)) else {
-            return self.root.clone();
-        };
-        let is_workspace: fn(&Path) -> bool = match languages::language_of_build(found) {
-            Some(crate::registry::Language::Rust) => is_cargo_workspace,
-            Some(crate::registry::Language::TypeScript) => is_node_workspace,
-            _ => return found.to_path_buf(),
-        };
-        let workspace = inside
+        inside
             .iter()
-            .skip_while(|dir| **dir != found)
-            .find(|dir| is_workspace(dir));
-        workspace.copied().unwrap_or(found).to_path_buf()
+            .find(|dir| languages::is_build_root(dir))
+            .map_or_else(|| self.root.clone(), |found| found.to_path_buf())
     }
 
     /// `path` relative to the root, or None when it lies outside the project.
@@ -175,24 +160,6 @@ fn is_opted_in(dir: &Path) -> bool {
         .is_some_and(|first| first.contains("(guardian)"))
 }
 
-/// A `Cargo.toml` with a `[workspace]` table.
-fn is_cargo_workspace(directory: &Path) -> bool {
-    std::fs::read_to_string(directory.join("Cargo.toml"))
-        .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
-}
-
-/// A `package.json` with a `workspaces` field (npm, Yarn, Bun), or a `pnpm-workspace.yaml`.
-fn is_node_workspace(directory: &Path) -> bool {
-    if directory.join("pnpm-workspace.yaml").is_file() {
-        return true;
-    }
-    let Ok(text) = std::fs::read_to_string(directory.join("package.json")) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&text)
-        .is_ok_and(|manifest| manifest.get("workspaces").is_some())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,94 +200,6 @@ mod tests {
         assert_eq!(
             project.sources(&["vendor".to_owned()]),
             Ok(vec!["vendor/lib/b.zig".to_owned()])
-        );
-    }
-
-    /// A Cargo package's build root is its workspace, when it has one; otherwise itself.
-    #[test]
-    fn cargo_packages_build_in_their_workspace() {
-        let dir = TempDir::new("cargo");
-        dir.write("Cargo.toml", "[workspace]\nmembers = [\"crates/a\"]\n");
-        dir.write("crates/a/Cargo.toml", "[package]\nname = \"a\"\n");
-        dir.write("crates/a/src/lib.rs", "");
-        dir.write("alone/Cargo.toml", "[package]\nname = \"alone\"\n");
-        dir.write("zig/build.zig", "");
-        let project = Project {
-            root: dir.path().to_path_buf(),
-            git: false,
-        };
-        assert_eq!(
-            project.build_root(&dir.path().join("crates/a/src")),
-            dir.path()
-        );
-        assert_eq!(
-            project.build_root(&dir.path().join("zig")),
-            dir.path().join("zig")
-        );
-        let lone = Project {
-            root: dir.path().join("alone"),
-            git: false,
-        };
-        assert_eq!(
-            lone.build_root(&dir.path().join("alone")),
-            dir.path().join("alone")
-        );
-    }
-
-    /// A package's build root is its npm or pnpm workspace, when it has one; otherwise
-    /// itself. A `package.json` without `workspaces` is just a package.
-    #[test]
-    fn node_packages_build_in_their_workspace() {
-        let dir = TempDir::new("node");
-        dir.write(
-            "package.json",
-            "{\"private\": true, \"workspaces\": [\"packages/*\"]}",
-        );
-        dir.write("packages/a/package.json", "{\"name\": \"a\"}");
-        dir.write("packages/a/src/index.ts", "");
-        dir.write("pnpm/pnpm-workspace.yaml", "packages:\n  - \"apps/*\"\n");
-        dir.write("pnpm/package.json", "{\"name\": \"root\"}");
-        dir.write("pnpm/apps/web/package.json", "{\"name\": \"web\"}");
-        dir.write("lone/package.json", "{\"name\": \"lone\"}");
-        dir.write("lone/inner/package.json", "{\"name\": \"inner\"}");
-        let project = Project {
-            root: dir.path().to_path_buf(),
-            git: false,
-        };
-        let root = |path: &str| project.build_root(&dir.path().join(path));
-        assert_eq!(root("packages/a/src"), dir.path());
-        assert_eq!(root("pnpm/apps/web"), dir.path().join("pnpm"));
-        // The outer workspace holds `lone` too, but not through `lone`'s own package.json.
-        assert_eq!(root("lone/inner"), dir.path());
-        let alone = Project {
-            root: dir.path().join("lone"),
-            git: false,
-        };
-        assert_eq!(
-            alone.build_root(&dir.path().join("lone/inner")),
-            dir.path().join("lone/inner")
-        );
-    }
-
-    /// A Swift package builds from its own `Package.swift`, even inside an app folder or
-    /// another package.
-    #[test]
-    fn swift_packages_build_alone() {
-        let dir = TempDir::new("swift");
-        dir.write("Package.swift", "// swift-tools-version: 6.2\n");
-        dir.write("Sources/App/App.swift", "");
-        dir.write("AppKit/Package.swift", "// swift-tools-version: 6.2\n");
-        dir.write("AppKit/Sources/Core/Store.swift", "");
-        let project = Project {
-            root: dir.path().to_path_buf(),
-            git: false,
-        };
-        let root = |path: &str| project.build_root(&dir.path().join(path));
-        assert_eq!(root("Sources/App"), dir.path());
-        assert_eq!(root("AppKit/Sources/Core"), dir.path().join("AppKit"));
-        assert_eq!(
-            languages::language_of_build(dir.path()),
-            Some(crate::registry::Language::Swift)
         );
     }
 

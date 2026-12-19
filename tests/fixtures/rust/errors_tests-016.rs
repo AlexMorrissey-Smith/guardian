@@ -1,1 +1,0 @@
-fn f(s: &str) -> Result<(), E> { let mut n = 0; n += 1; parse(s)?; Ok(()) }

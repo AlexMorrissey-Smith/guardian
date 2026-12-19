@@ -1,1 +1,0 @@
-static mut COUNT: u32 = 0;

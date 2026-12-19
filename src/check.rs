@@ -54,22 +54,13 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let build_root = project.build_root(&cwd);
     let mut steps = String::new();
     let language = crate::languages::language_of_build(&build_root);
-    let (tested, compiler_clean) = match language {
-        Some(Language::Python) => python_steps(registry, &project, &build_root, &mut steps),
-        Some(Language::Rust) => (
-            run_tests(language, &build_root, &mut steps),
-            rust_lints(registry, &project, &build_root, &mut steps),
-        ),
-        Some(Language::TypeScript) => typescript_steps(registry, &project, &build_root, &mut steps),
-        Some(Language::Swift) => swift_steps(registry, &project, &build_root, &mut steps),
-        Some(Language::Zig) | None => (run_tests(language, &build_root, &mut steps), true),
-    };
+    let tested = run_tests(language, &build_root, &mut steps);
     let linted = lint_changed(registry, &project, &base, &mut steps)?;
     let graphed = callgraph(registry, &project, &build_root, &mut steps);
     let mutated = mutate_changed(registry, &project, &build_root, &base, &mut steps)?;
     let fuzzed = crate::fuzz::run(&project, &build_root, crate::fuzz::RUNS_DEFAULT, &mut steps)?;
 
-    let passed = tested && compiler_clean && linted && graphed && mutated && fuzzed;
+    let passed = tested && linted && graphed && mutated && fuzzed;
     let report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
         fingerprint: fingerprint(&project.root),
@@ -92,16 +83,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 fn run_tests(language: Option<Language>, root: &Path, steps: &mut String) -> bool {
     match language {
         None => {
-            steps.push_str(
-                "test: skipped: no build.zig, Cargo.toml, pyproject.toml, package.json or \
-                 Package.swift\n",
-            );
+            steps.push_str("test: skipped: no build.zig, src/root.zig or src/main.zig\n");
             true
         }
-        // Python's, TypeScript's and Swift's tests run with their other tools.
-        Some(Language::Python | Language::TypeScript | Language::Swift) => true,
         Some(Language::Zig) => run_zig_tests(root, steps),
-        Some(Language::Rust) => run_rust_tests(root, steps),
     }
 }
 
@@ -120,27 +105,6 @@ fn run_zig_tests(root: &Path, steps: &mut String) -> bool {
     passed
 }
 
-/// `cargo test` in `dev`, and in `release-safe` (what ships) when the project defines it.
-/// `--no-fail-fast` runs every crate's tests, so one failing crate hides no other's results.
-fn run_rust_tests(root: &Path, steps: &mut String) -> bool {
-    let argv = ["cargo", "test", "--all-targets", "--no-fail-fast"];
-    let mut passed = run_step(root, "test-dev", &argv, steps);
-    if languages::rust::has_release_safe(root) {
-        let safe = [
-            "cargo",
-            "test",
-            "--all-targets",
-            "--no-fail-fast",
-            "--profile",
-            "release-safe",
-        ];
-        passed &= run_step(root, "test-release-safe", &safe, steps);
-    } else {
-        steps.push_str("test-release-safe: skipped: Cargo.toml defines no release-safe profile\n");
-    }
-    passed
-}
-
 /// True when the build takes `-Doptimize`, as `b.standardOptimizeOption` with no preferred
 /// mode gives it.
 fn offers_optimize(root: &Path) -> bool {
@@ -155,23 +119,11 @@ fn run_step(root: &Path, name: &str, argv: &[&str], steps: &mut String) -> bool 
     run_checked(root, name, argv, |status| status == Some(0), steps)
 }
 
+/// Runs `argv` as a step that passes when `passes` accepts its exit status.
 fn run_checked<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
     root: &Path,
     name: &str,
     argv: &[S],
-    passes: impl Fn(Option<i32>) -> bool,
-    steps: &mut String,
-) -> bool {
-    run_in(root, name, argv, &[], passes, steps)
-}
-
-/// Runs `argv` as a step, with `environment` set, that passes when `passes` accepts its exit
-/// status. `PYTHONOPTIMIZE` is cleared: it would strip the assertions the tests rely on.
-fn run_in<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
-    root: &Path,
-    name: &str,
-    argv: &[S],
-    environment: &[(String, String)],
     passes: impl Fn(Option<i32>) -> bool,
     steps: &mut String,
 ) -> bool {
@@ -182,11 +134,7 @@ fn run_in<S: AsRef<std::ffi::OsStr> + AsRef<str>>(
         .join(STEP_LOGS)
         .join(format!("{name}.log"));
     let mut command = Command::new(&argv[0]);
-    command
-        .args(&argv[1..])
-        .env_remove("PYTHONOPTIMIZE")
-        .envs(environment.iter().map(|(key, value)| (key, value)))
-        .current_dir(root);
+    command.args(&argv[1..]).current_dir(root);
     let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
     let (ok, detail) = match ended {
         crate::process::Ended::Exited(status) if passes(status.code()) => (true, String::new()),
@@ -223,214 +171,6 @@ fn lint_changed(
     steps.push_str(&rendered.text);
     eprint!("{}", rendered.text);
     Ok(passed)
-}
-
-/// `cargo fmt --check`, then Clippy with guardian's lint set. Clippy's rule findings fail the
-/// check, wherever they are, as `-D warnings` did; its suggestions are listed.
-fn rust_lints(
-    registry: &Registry,
-    project: &Project,
-    build_root: &Path,
-    steps: &mut String,
-) -> bool {
-    let formatted = run_step(build_root, "fmt", &["cargo", "fmt", "--check"], steps);
-    eprintln!("guardian: cargo clippy");
-    let files = crate::languages::rust::clippy::run(registry, project, build_root);
-    let clean = tool_findings(registry, steps, "clippy", files);
-    formatted && clean
-}
-
-/// Python's tools, in the project's environment: the tests under `-X dev -W error`, then
-/// `ruff format --check`, Ruff and mypy. Returns whether the tests passed, and whether the
-/// rest was clean. Ruff's and mypy's rule findings fail the check wherever they are, as
-/// Clippy's do; Ruff's suggestions are listed.
-fn python_steps(
-    registry: &Registry,
-    project: &Project,
-    build_root: &Path,
-    steps: &mut String,
-) -> (bool, bool) {
-    use crate::languages::python::tools;
-    let environment = match tools::Environment::find(build_root) {
-        Ok(environment) => environment,
-        Err(reason) => {
-            append(steps, format_args!("python: fail: {reason}\n"));
-            eprintln!("guardian: {reason}");
-            return (false, false);
-        }
-    };
-    let test_argv = environment.test_command();
-    let tested = run_checked(build_root, "test", &test_argv, tools::tests_passed, steps);
-    let formatted = match tools::format_command(registry, &environment, build_root) {
-        Ok(argv) => run_checked(
-            build_root,
-            "format",
-            &argv,
-            |status| status == Some(0),
-            steps,
-        ),
-        Err(reason) => failed_step(steps, "format", &reason),
-    };
-    eprintln!("guardian: ruff check");
-    let ruff = tools::ruff(registry, &environment, project, build_root);
-    let ruff_clean = tool_findings(registry, steps, "ruff", ruff);
-    eprintln!("guardian: mypy");
-    let mypy = tools::mypy(registry, &environment, project, build_root);
-    let mypy_clean = tool_findings(registry, steps, "mypy", mypy);
-    (tested, formatted && ruff_clean && mypy_clean)
-}
-
-/// TypeScript's tools, from the project's `node_modules`: its `test` script with deprecations
-/// thrown, then `oxfmt --check`, oxlint with `--type-aware`, and `tsc --noEmit` when there is
-/// a `tsconfig.json`. Returns whether the tests passed, and whether the rest was clean.
-fn typescript_steps(
-    registry: &Registry,
-    project: &Project,
-    build_root: &Path,
-    steps: &mut String,
-) -> (bool, bool) {
-    use crate::languages::typescript::tools;
-    let environment = tools::Environment::find(project, build_root);
-    let files = match tools::sources(project, build_root) {
-        Ok(files) => files,
-        Err(reason) => {
-            failed_step(steps, "typescript", &reason);
-            return (false, false);
-        }
-    };
-    let tested = match environment.test_command(build_root) {
-        Ok(argv) => run_in(
-            build_root,
-            "test",
-            &argv,
-            &tools::test_environment(),
-            |status| status == Some(0),
-            steps,
-        ),
-        Err(reason) => failed_step(steps, "test", &reason),
-    };
-    let formatted = match tools::format_command(registry, &environment, project, build_root, &files)
-    {
-        Ok(argv) => run_checked(
-            build_root,
-            "format",
-            &argv,
-            |status| status == Some(0),
-            steps,
-        ),
-        Err(reason) => failed_step(steps, "format", &reason),
-    };
-    eprintln!("guardian: oxlint --type-aware");
-    let oxlint = tools::oxlint(registry, &environment, project, build_root, &files);
-    let oxlint_clean = tool_findings(registry, steps, "oxlint", oxlint);
-    let typed = if tools::has_tsconfig(build_root) {
-        eprintln!("guardian: tsc --noEmit");
-        let tsc = tools::tsc(registry, &environment, project, build_root);
-        tool_findings(registry, steps, "tsc", tsc)
-    } else if files.iter().any(|path| is_typescript(path)) {
-        failed_step(
-            steps,
-            "tsc",
-            "TypeScript sources and no tsconfig.json: add one",
-        )
-    } else {
-        steps.push_str("tsc: skipped: JavaScript only, no tsconfig.json\n");
-        true
-    };
-    (tested, formatted && oxlint_clean && typed)
-}
-
-/// Swift's steps: the strict build, `swift format lint`, and the tests in debug and release.
-/// Returns whether the tests passed, and whether the build and the formatter are clean.
-fn swift_steps(
-    registry: &Registry,
-    project: &Project,
-    build_root: &Path,
-    steps: &mut String,
-) -> (bool, bool) {
-    use crate::languages::swift::tools;
-    eprintln!("guardian: strict build");
-    let built = tool_findings(
-        registry,
-        steps,
-        "build",
-        tools::build(registry, project, build_root),
-    );
-    eprintln!("guardian: swift format lint");
-    let formatted = match crate::languages::build_sources(project, build_root, Language::Swift) {
-        Ok(files) => tool_findings(
-            registry,
-            steps,
-            "format",
-            tools::format_lint(registry, project, build_root, &files),
-        ),
-        Err(reason) => failed_step(steps, "format", &reason),
-    };
-    let tested = match tools::test_commands(build_root) {
-        Ok([debug, release]) => {
-            let passed = run_checked(
-                build_root,
-                "test-debug",
-                &debug,
-                |status| status == Some(0),
-                steps,
-            );
-            passed
-                & run_checked(
-                    build_root,
-                    "test-release",
-                    &release,
-                    |status| status == Some(0),
-                    steps,
-                )
-        }
-        Err(reason) => {
-            append(steps, format_args!("test: skipped: {reason}\n"));
-            true
-        }
-    };
-    (tested, built && formatted)
-}
-
-/// Whether a file is TypeScript, as opposed to JavaScript. Declaration files (`.d.ts`) don't
-/// count: a JavaScript package ships them for its users.
-fn is_typescript(path: &str) -> bool {
-    let is_declaration = [".d.ts", ".d.mts", ".d.cts"]
-        .iter()
-        .any(|extension| path.ends_with(extension));
-    !is_declaration
-        && [".ts", ".tsx", ".mts", ".cts"]
-            .iter()
-            .any(|extension| path.ends_with(extension))
-}
-
-fn failed_step(steps: &mut String, name: &str, reason: &str) -> bool {
-    append(steps, format_args!("{name}: fail: {reason}\n"));
-    eprintln!("guardian: {reason}");
-    false
-}
-
-/// Reports a linter's findings as a step: it passes with no rule findings.
-fn tool_findings(
-    registry: &Registry,
-    steps: &mut String,
-    name: &str,
-    files: Result<Vec<crate::report::FileFindings>, String>,
-) -> bool {
-    let files = match files {
-        Ok(files) => files,
-        Err(reason) => return failed_step(steps, name, &reason),
-    };
-    let rendered = report::render(registry, &files, Show::Both, None);
-    let clean = rendered.rules == 0;
-    let result = if clean { "pass" } else { "fail" };
-    append(
-        steps,
-        format_args!("{name}: {result} ({} rule violation(s))\n", rendered.rules),
-    );
-    steps.push_str(&rendered.text);
-    eprint!("{}", rendered.text);
-    clean
 }
 
 /// Recursion across files and stack arrays, from the IR of the test build. Every finding in
@@ -495,14 +235,8 @@ fn mutate_changed(
     }
     if crate::languages::test_commands(language, build_root).is_empty() {
         let reason = match language {
-            Language::Swift => crate::languages::swift::tools::test_commands(build_root)
-                .err()
-                .unwrap_or_else(|| "there are no tests to run".to_owned()),
             Language::Zig => {
-                "no src/root.zig or src/main.zig, so there are no tests to run".to_owned()
-            }
-            Language::Rust | Language::Python | Language::TypeScript => {
-                "there are no tests to run".to_owned()
+                "no src/root.zig, src/main.zig or build.zig, so there are no tests to run"
             }
         };
         append(steps, format_args!("mutate: skipped: {reason}\n"));

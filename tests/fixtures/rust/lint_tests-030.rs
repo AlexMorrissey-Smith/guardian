@@ -1,1 +1,0 @@
-fn push() { let v: Vec<u8> = Vec::with_capacity(4); }

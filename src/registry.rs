@@ -61,23 +61,14 @@ pub struct Entry {
     /// Suggestions only: the rules this one protects.
     #[serde(default)]
     pub protects: Vec<String>,
-    /// How each language checks the entry. None: the entry doesn't apply to that language.
+    /// How Zig checks the entry. None: the entry doesn't apply to Zig.
     pub zig: Option<String>,
-    pub rust: Option<String>,
-    pub python: Option<String>,
-    pub typescript: Option<String>,
-    pub swift: Option<String>,
-    pub c: Option<String>,
 }
 
 impl Entry {
     pub fn checked_by(&self, language: Language) -> Option<&str> {
         match language {
             Language::Zig => self.zig.as_deref(),
-            Language::Rust => self.rust.as_deref(),
-            Language::Python => self.python.as_deref(),
-            Language::TypeScript => self.typescript.as_deref(),
-            Language::Swift => self.swift.as_deref(),
         }
     }
 }
@@ -119,22 +110,6 @@ pub struct Commands {
     pub format: String,
 }
 
-/// A compiler linter's settings, such as Clippy's: the lint levels guardian passes, its
-/// configuration file, and the rule each lint checks.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LintSettings {
-    pub warn: Vec<String>,
-    pub deny: Vec<String>,
-    pub allow: Vec<String>,
-    /// Lints whose findings are suggestions: they never fail the check.
-    pub advice: Vec<String>,
-    /// The rule or suggestion each lint checks. A lint missing here counts as R10.
-    pub ids: std::collections::BTreeMap<String, String>,
-    /// The linter's configuration file, unless the project has its own.
-    pub config: toml::Table,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LanguageInfo {
@@ -151,35 +126,12 @@ pub struct LanguageInfo {
     /// The effort a fix takes in this language, where it differs from the entry's.
     #[serde(default)]
     pub effort: std::collections::BTreeMap<String, Effort>,
-    /// The compiler linter `guardian check` runs, for languages that have one.
-    #[serde(default)]
-    pub lints: Option<LintSettings>,
-    /// The type checker `guardian check` runs, for languages that have one apart from the
-    /// compiler.
-    #[serde(default)]
-    pub types: Option<TypeSettings>,
-}
-
-/// A type checker's settings: mypy's, for Python.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TypeSettings {
-    /// Passed on every run, on top of the project's own configuration.
-    pub flags: Vec<String>,
-    /// The ID for an error code missing from `ids`.
-    pub default: String,
-    /// The rule or suggestion each error code checks.
-    pub ids: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Languages {
     pub zig: LanguageInfo,
-    pub rust: LanguageInfo,
-    pub python: LanguageInfo,
-    pub typescript: LanguageInfo,
-    pub swift: LanguageInfo,
 }
 
 fn line_comment() -> String {
@@ -202,10 +154,6 @@ impl Registry {
     pub fn language(&self, language: Language) -> &LanguageInfo {
         match language {
             Language::Zig => &self.languages.zig,
-            Language::Rust => &self.languages.rust,
-            Language::Python => &self.languages.python,
-            Language::TypeScript => &self.languages.typescript,
-            Language::Swift => &self.languages.swift,
         }
     }
 
@@ -215,32 +163,18 @@ impl Registry {
     }
 }
 
-/// The languages guardian has rules for. TypeScript covers JavaScript too. C follows Swift.
+/// The languages guardian has rules for: Zig only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     Zig,
-    Rust,
-    Python,
-    TypeScript,
-    Swift,
 }
 
 impl Language {
-    pub const ALL: [Language; 5] = [
-        Language::Zig,
-        Language::Rust,
-        Language::Python,
-        Language::TypeScript,
-        Language::Swift,
-    ];
+    pub const ALL: [Language; 1] = [Language::Zig];
 
     pub fn from_name(name: &str) -> Option<Language> {
         match name {
             "zig" => Some(Language::Zig),
-            "rust" => Some(Language::Rust),
-            "python" => Some(Language::Python),
-            "typescript" | "ts" => Some(Language::TypeScript),
-            "swift" => Some(Language::Swift),
             _ => None,
         }
     }
@@ -248,10 +182,6 @@ impl Language {
     pub fn name(self) -> &'static str {
         match self {
             Language::Zig => "zig",
-            Language::Rust => "rust",
-            Language::Python => "python",
-            Language::TypeScript => "typescript",
-            Language::Swift => "swift",
         }
     }
 }
@@ -267,8 +197,7 @@ pub enum RegistryError {
     SuggestionProtectsNothing(String),
     ProtectsUnknownRule { id: String, protected: String },
     LimitOrder(&'static str),
-    UnknownLintId { lint: String, id: String },
-    AdviceNotSuggestion(String),
+    UnknownEffortId { language: String, id: String },
 }
 
 impl fmt::Display for RegistryError {
@@ -297,16 +226,10 @@ impl fmt::Display for RegistryError {
                 )
             }
             RegistryError::LimitOrder(what) => write!(formatter, "registry limits: {what}"),
-            RegistryError::UnknownLintId { lint, id } => {
+            RegistryError::UnknownEffortId { language, id } => {
                 write!(
                     formatter,
-                    "registry: lint {lint} maps to {id}, which isn't an entry"
-                )
-            }
-            RegistryError::AdviceNotSuggestion(lint) => {
-                write!(
-                    formatter,
-                    "registry: advice lint {lint} doesn't map to a suggestion"
+                    "registry: {language} effort names {id}, which isn't an entry"
                 )
             }
         }
@@ -321,13 +244,10 @@ pub fn load() -> Result<Registry, RegistryError> {
     validate_limits(&registry.limits)?;
     for language in Language::ALL {
         let info = registry.language(language);
-        if let Some(lints) = &info.lints {
-            validate_lints(&registry.entries, lints)?;
-        }
         for id in info.effort.keys() {
             if registry.find(id).is_none() {
-                return Err(RegistryError::UnknownLintId {
-                    lint: format!("{} effort", info.name),
+                return Err(RegistryError::UnknownEffortId {
+                    language: info.name.clone(),
                     id: id.clone(),
                 });
             }
@@ -404,25 +324,6 @@ fn validate(entries: &[Entry]) -> Result<(), RegistryError> {
     Ok(())
 }
 
-/// Each lint's ID is a registry entry, and each advice lint is a suggestion.
-fn validate_lints(entries: &[Entry], lints: &LintSettings) -> Result<(), RegistryError> {
-    for (lint, id) in &lints.ids {
-        if !entries.iter().any(|entry| entry.id == *id) {
-            return Err(RegistryError::UnknownLintId {
-                lint: lint.clone(),
-                id: id.clone(),
-            });
-        }
-    }
-    for lint in &lints.advice {
-        let id = lints.ids.get(lint).map(String::as_str);
-        if id.and_then(id_kind) != Some(Kind::Suggestion) {
-            return Err(RegistryError::AdviceNotSuggestion(lint.clone()));
-        }
-    }
-    Ok(())
-}
-
 fn validate_limits(limits: &Limits) -> Result<(), RegistryError> {
     if limits.function_lines_near >= limits.function_lines_max {
         return Err(RegistryError::LimitOrder(
@@ -459,11 +360,6 @@ mod tests {
                 .map(|&protected| protected.to_owned())
                 .collect(),
             zig: None,
-            rust: None,
-            python: None,
-            typescript: None,
-            swift: None,
-            c: None,
         }
     }
 

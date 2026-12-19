@@ -1,1 +1,0 @@
-struct Node { next: Option<u16> }

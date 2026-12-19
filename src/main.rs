@@ -1,5 +1,5 @@
-//! guardian: Power of Ten rules for Zig, Rust, Python, TypeScript and Swift, checked by one
-//! analyser that runs on any source tree. Nothing is copied into the project being checked.
+//! guardian: Power of Ten rules for Zig, checked by one analyser that runs on any source
+//! tree. Nothing is copied into the project being checked.
 //!
 //! S13 exception: a command-line tool; it writes its output to stdout and errors to stderr.
 
@@ -10,8 +10,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: guardian <command> [options]
 
-  init <zig|rust|python|typescript|swift> [<dir>] [--no-check] [--no-git]
-           A project with guardian's rules: AGENTS.md, the build files, starter code
+  init zig [<dir>] [--no-check] [--no-git]
+           A Zig project with guardian's rules: AGENTS.md, the build files, starter code
            and the git pre-commit hook. Existing files are kept, never overwritten.
   hooks [--install]
            Shows the Claude Code hooks guardian needs in your user settings; --install adds
@@ -31,20 +31,16 @@ usage: guardian <command> [options]
            changed since the last report. Writes .guardian/report.md and a snapshot in
            .guardian/history/. --refresh runs check first; --json prints it all as JSON.
   callgraph
-           Recursion across files, stack arrays and the deepest call chain: from the
-           compiler's LLVM IR for Zig and Rust, from the source for the others.
+           Recursion across files, stack arrays and the deepest call chain, from the
+           compiler's LLVM IR.
   mutate [--changed[=<ref>]] [--workers <n>] [<file>...]
            Mutation testing: one-token changes the tests should notice. --changed keeps
            only functions changed since <ref>, in files changed since it.
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
-  clippy   Clippy with guardian's lint set, on a Cargo project. Its rule findings fail;
-           a lint guardian doesn't map to a rule counts as R10.
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
-  agents <zig|rust|python|typescript|swift> [--verify <path>]
-           Print the language's AGENTS.md. With --verify, check that <path> matches it.
-
-languages: zig, rust, python, typescript (and javascript), swift";
+  agents zig [--verify <path>]
+           Print Zig's AGENTS.md. With --verify, check that <path> matches it.";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -68,9 +64,6 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "mutate" => mutate::command(&registry, rest),
         Some((command, rest)) if command == "fuzz" => fuzz::command(rest),
         Some((command, _)) if command == "hook" => hook::command(&registry),
-        Some((command, _)) if command == "clippy" => {
-            guardian::languages::rust::clippy::command(&registry)
-        }
         Some((command, rest)) if command == "hooks" => hook::hooks_command(rest),
         Some((command, rest)) if command == "init" => init::command(&registry, rest),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),

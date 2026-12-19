@@ -1,1 +1,0 @@
-fn f() { loop {} } // R12 exception: no.

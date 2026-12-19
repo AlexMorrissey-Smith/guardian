@@ -35,7 +35,7 @@ const HEADER_FIELDS: [&str; 4] = ["commit", "fingerprint", "base", "result"];
 /// `check`'s step for changed lines: the fresh lint covers every line.
 const LINT_CHANGED_STEP: &str = "lint-changed";
 const LINT_SOURCE: &str = "lint";
-/// The steps that run the language's formatter (`fmt` is Rust's).
+/// The steps that run a formatter.
 const FORMAT_STEPS: [&str; 2] = ["format", "fmt"];
 /// A mutant no test noticed.
 const SURVIVOR: &str = "S15";
@@ -501,7 +501,7 @@ fn triage(
 }
 
 /// A step that failed with nothing to show (tests, fuzzing, a tool that didn't run). A
-/// formatter that failed (`cargo fmt --check`) is fixed by running it.
+/// formatter that failed (`zig fmt --check`) is fixed by running it.
 fn failed_item(registry: &Registry, step: &Step) -> Item {
     Item {
         id: "R10",
@@ -1086,21 +1086,16 @@ commit: 2e250e081f6a28efe35cac1641bb79f768192244
 fingerprint: 3c9e270a8d15b1b1
 base: 2e250e081f6a28efe35cac1641bb79f768192244
 result: fail
-build: fail (2 rule violation(s))
-Sources/A/A.swift:18:31: R21 expression uses unsafe constructs but is not marked \
-with 'unsafe' [#StrictMemorySafety]
-Sources/A/B.swift:3:5: R21 expression uses unsafe constructs but is not marked \
-with 'unsafe' [#StrictMemorySafety]
-  R21 No undefined behavior: Write the version whose behavior you are sure is defined.
 format: fail (1 rule violation(s))
-Sources/A/A.swift:4:1: R11 line is 107 columns; the limit is 100
+src/a.zig:4:1: R11 line is 107 columns; the limit is 100
+  R11 Lines are 100 columns or fewer: Wrap with a trailing comma, or name a long expression.
 test-debug: fail
-    Test run with 1 test failed: example
+    1/3 a.test.even...FAIL (TestUnexpectedResult)
 lint-changed: fail (1 rule violation(s))
-Sources/A/A.swift:9:1: R6 a global `var` is state anything can change; pass it in
+src/a.zig:9:1: R6 a global `var` is state anything can change; pass it in
 callgraph: pass (0 rule violation(s))
-deepest call chain outside the tests, 5 function(s) deep:
-  A.b
+deepest chain outside the tests, about 96 bytes in debug frames:
+  a.b (96 bytes)
 mutate: nothing changed to mutate
 fuzz 100000 runs: pass
 ";
@@ -1124,7 +1119,6 @@ fuzz 100000 runs: pass
         assert_eq!(
             steps,
             [
-                ("build", "fail", 2),
                 ("format", "fail", 1),
                 ("test-debug", "fail", 0),
                 ("lint-changed", "fail", 1),
@@ -1134,8 +1128,8 @@ fuzz 100000 runs: pass
             ]
         );
         let (id, first) = &checked.steps[0].findings[0];
-        assert_eq!((*id, first.line, first.column), ("R21", 18, 31));
-        assert_eq!(first.path, "Sources/A/A.swift");
+        assert_eq!((*id, first.line, first.column), ("R11", 4, 1));
+        assert_eq!(first.path, "src/a.zig");
     }
 
     #[test]
@@ -1197,7 +1191,7 @@ fuzz 100000 runs: pass
             (
                 "R6",
                 Site {
-                    path: "Sources/A/A.swift".to_owned(),
+                    path: "src/a.zig".to_owned(),
                     line: 9,
                     column: 1,
                     message: "a global `var` is state anything can change; pass it in".to_owned(),
@@ -1206,7 +1200,7 @@ fuzz 100000 runs: pass
             (
                 "R4",
                 Site {
-                    path: "Sources/A/B.swift".to_owned(),
+                    path: "src/b.zig".to_owned(),
                     line: 1,
                     column: 1,
                     message: "function is 61 lines; the limit is 60".to_owned(),
@@ -1221,7 +1215,6 @@ fuzz 100000 runs: pass
         assert_eq!(
             order,
             [
-                ("R21", "build", Effort::Mechanical, 2),
                 ("R10", "test-debug", Effort::Design, 0),
                 ("R4", "lint", Effort::Design, 1),
                 ("R6", "lint", Effort::Design, 1),
@@ -1229,8 +1222,8 @@ fuzz 100000 runs: pass
             ],
             "the lint-changed R6 is the fresh lint's, found twice"
         );
-        assert_eq!(items[1].tier, Tier::Breaks);
-        assert!(fix(&registry, &items[4]).contains("swift format --in-place"));
+        assert_eq!(items[0].tier, Tier::Breaks);
+        assert!(fix(&registry, &items[3]).contains("zig fmt"));
     }
 
     /// Random edits of a report never panic the reader, and every finding it keeps has a
@@ -1238,7 +1231,7 @@ fuzz 100000 runs: pass
     #[test]
     fn fuzz_check_report_reader() {
         use crate::testing::{Random, fuzz_runs, fuzz_seed};
-        const PIECES: [&str; 8] = [": ", ":1:2: ", "R21 ", "fail", "\n", "  ", "result: ", "#"];
+        const PIECES: [&str; 8] = [": ", ":1:2: ", "R11 ", "fail", "\n", "  ", "result: ", "#"];
         let base = fuzz_seed();
         for run in 0..fuzz_runs() {
             let seed = base.wrapping_add(run);
