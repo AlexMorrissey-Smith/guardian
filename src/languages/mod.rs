@@ -375,10 +375,10 @@ fn check_debt_markers(comments: &[Comment<'_>], findings: &mut Vec<Finding>) {
 
 /// Every check ID Zig's lint can report, so a test can confirm each is in the registry.
 #[cfg(test)]
-pub const REPORTED_IDS: [&str; 30] = [
+pub const REPORTED_IDS: [&str; 34] = [
     "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R11", "R12", "R20", "S1", "S2", "S3",
     "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S16", "S17", "S26", "S27",
-    "R10",
+    "R10", "R24", "S18", "S28", "S29",
 ];
 
 #[cfg(test)]
@@ -523,7 +523,7 @@ mod tests {
     /// nothing panics, findings point inside the file, and mutants hold their tokens.
     #[test]
     fn fuzz_lint_and_mutants() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        use crate::testing::{check, ensure};
         const PIECES: [&str; 16] = [
             "fn ",
             "{",
@@ -555,34 +555,30 @@ mod tests {
             })
             .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
             .collect();
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let mut random = Random::new(seed);
-            let fixture = random.below(fixtures.len());
-            let text = random.mutate(&fixtures[fixture], &PIECES);
+        check("lint and mutants", |generator| {
+            let fixture = generator.pick(&fixtures)?;
+            let text = generator.mutate(fixture, &PIECES)?;
             let lines = text.lines().count() + 1;
             for finding in lint(&registry, Language::Zig, &text) {
-                assert!(
-                    (1..=lines).contains(&finding.line),
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
-                assert!(
-                    finding.line_last >= finding.line,
-                    "GUARDIAN_SEED={seed}: {finding:?}"
-                );
+                ensure(
+                    (1..=lines).contains(&finding.line) && finding.line_last >= finding.line,
+                    || format!("{finding:?} in {text:?}"),
+                )?;
             }
             // What a mutant says it changes is in what it changes: the same, or for a removed
             // statement, its line.
             for mutant in mutants(Language::Zig, &text) {
                 let changed = text.get(mutant.start..mutant.end);
-                assert!(
-                    changed.is_some_and(|changed| changed == mutant.original
-                        || (mutant.replacement.is_empty() && changed.contains(&mutant.original))),
-                    "GUARDIAN_SEED={seed}: {mutant:?}"
-                );
+                ensure(
+                    changed.is_some_and(|changed| {
+                        changed == mutant.original
+                            || (mutant.replacement.is_empty() && changed.contains(&mutant.original))
+                    }),
+                    || format!("{mutant:?} in {text:?}"),
+                )?;
             }
-        }
+            Ok(())
+        });
     }
 
     /// An exception comment waives the finding it names.

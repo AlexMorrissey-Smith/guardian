@@ -33,9 +33,10 @@ usage: guardian <command> [options]
   callgraph
            Recursion across files, stack arrays and the deepest call chain, from the
            compiler's LLVM IR.
-  mutate [--changed[=<ref>]] [--workers <n>] [<file>...]
+  mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] [<file>...]
            Mutation testing: one-token changes the tests should notice. --changed keeps
-           only functions changed since <ref>, in files changed since it.
+           only functions changed since <ref>, in files changed since it. --seed gives
+           the tests the seed a report named, to replay it.
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.

@@ -33,7 +33,7 @@ const BUILTINS_REFLECTION: [&str; 7] = [
 /// for a wrong result.
 const CHECKING_WORDS: [&str; 5] = ["expect", "check", "fuzz", "assert", "verify"];
 /// R3: allocators in globals, which reach memory without being passed in.
-const GLOBAL_ALLOCATORS: [&str; 4] = [
+pub const GLOBAL_ALLOCATORS: [&str; 4] = [
     "page_allocator",
     "c_allocator",
     "raw_c_allocator",
@@ -129,7 +129,7 @@ impl<'s, 'a> Context<'s, 'a> {
     }
 }
 
-fn limit(value: u32) -> usize {
+pub fn limit(value: u32) -> usize {
     usize::try_from(value).expect("a u32 limit fits in usize on every supported target")
 }
 
@@ -319,12 +319,14 @@ fn check_many_pointer(context: &mut Context<'_, '_>, index: usize) {
     }
 }
 
-/// S27: `.?` and `unreachable` stop the program when they are wrong. `catch unreachable` and
-/// an error switch's `else => unreachable` are R7's.
+/// S27: `.?` and `unreachable` stop the program when they are wrong. After
+/// `catch` or `orelse`, and in an error switch's `else`, `unreachable` is R7's.
 fn check_assumption(context: &mut Context<'_, '_>, index: usize) {
     let syntax = context.syntax;
     let token = syntax.tokens[index];
-    let is_handled = index > 0 && syntax.is(index - 1, "catch")
+    let is_handled = index > 0
+        && (syntax.is(index - 1, "catch")
+            || token.kind == "unreachable" && syntax.is(index - 1, "orelse"))
         || syntax.switches.iter().any(|switch| {
             super::errors::is_error_switch(syntax, switch.token)
                 && switch
@@ -514,7 +516,7 @@ fn is_assert_call(syntax: &Syntax<'_>, index: usize) -> bool {
 }
 
 /// The `)` that closes the `(` at `open`, or the last token if the file ends first.
-fn closing_paren(syntax: &Syntax<'_>, open: usize) -> usize {
+pub fn closing_paren(syntax: &Syntax<'_>, open: usize) -> usize {
     let mut depth: usize = 0;
     for (index, token) in syntax.tokens.iter().enumerate().skip(open) {
         match token.kind {
@@ -695,7 +697,7 @@ fn own_lines(syntax: &Syntax<'_>, function: &Function<'_>) -> usize {
     function.lines().saturating_sub(theirs).max(1)
 }
 
-fn is_setup_function(context: &Context<'_, '_>, name: &str) -> bool {
+pub fn has_setup_name(context: &Context<'_, '_>, name: &str) -> bool {
     name == "main"
         || context
             .setup_prefixes
@@ -707,7 +709,7 @@ fn is_setup_function(context: &Context<'_, '_>, name: &str) -> bool {
 fn check_signature(context: &mut Context<'_, '_>, function: &Function<'_>) {
     let syntax = context.syntax;
     let line = function.line_fn;
-    if !is_setup_function(context, function.name) {
+    if !has_setup_name(context, function.name) {
         for range in &function.parameter_types {
             if (range.first..=range.last).any(|index| syntax.text_is(index, "Allocator")) {
                 let message = format!(
@@ -866,7 +868,7 @@ fn check_global_allocators(context: &mut Context<'_, '_>) {
             .iter()
             .filter(|function| function.body.holds(index))
             .max_by_key(|function| function.body.first);
-        if enclosing.is_some_and(|function| is_setup_function(context, function.name)) {
+        if enclosing.is_some_and(|function| has_setup_name(context, function.name)) {
             continue;
         }
         let message = format!("`{name}` gets memory outside setup; reserve it in an init function");

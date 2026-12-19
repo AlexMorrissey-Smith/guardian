@@ -135,6 +135,54 @@ mod tests {
     }
 
     /// A rendered baseline parses back to the same counts, and leaves suggestions out.
+    /// Every baseline of up to two rules and every set of up to four findings: a rule's
+    /// findings all show when there are more than it allows, and none show otherwise.
+    #[test]
+    fn apply_matches_counting_for_every_small_case() {
+        use crate::testing::{ensure, exhaustive};
+        const IDS: [&str; 2] = ["R4", "R7"];
+        let (_, is_all) = exhaustive("apply", 8, 1_000_000, |generator| {
+            let mut baseline = Baseline::new();
+            for id in IDS {
+                let allowed = generator.below(4)?;
+                if allowed > 0 {
+                    baseline.insert((id.to_owned(), "a.zig".to_owned()), allowed);
+                }
+            }
+            let mut findings = Vec::new();
+            for line in 1..=generator.below(5)? {
+                findings.push(finding(IDS[generator.below(2)?], line));
+            }
+            let applied = apply(&baseline, "a.zig", findings.clone());
+            for id in IDS {
+                let count = findings.iter().filter(|finding| finding.id == id).count();
+                let allowed = baseline
+                    .get(&(id.to_owned(), "a.zig".to_owned()))
+                    .copied()
+                    .unwrap_or(0);
+                let shown = applied
+                    .shown
+                    .iter()
+                    .filter(|finding| finding.id == id)
+                    .count();
+                let expected = if count > allowed { count } else { 0 };
+                ensure(shown == expected, || {
+                    format!("{id}: {count} found, {allowed} allowed, {shown} shown")
+                })?;
+            }
+            let improved = IDS.iter().any(|&id| {
+                let count = findings.iter().filter(|finding| finding.id == id).count();
+                baseline
+                    .get(&(id.to_owned(), "a.zig".to_owned()))
+                    .is_some_and(|&allowed| count < allowed)
+            });
+            ensure(applied.improved == improved, || {
+                format!("improved is {} for {baseline:?}", applied.improved)
+            })
+        });
+        assert!(is_all, "the bound covers every case");
+    }
+
     #[test]
     fn baselines_round_trip() {
         let registry = registry::load().expect("the shipped registry is valid");

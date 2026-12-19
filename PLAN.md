@@ -38,8 +38,11 @@ The details are in the git history.
 - **`guardian init zig`** and the Claude Code hooks.
 - **`guardian report`:** findings grouped by cause and ranked by tier and effort, hotspots, survivors by function, the exception audit, baseline progress, snapshots in `.guardian/history/` and `--json`.
 
+- **From `docs/project-ideas.md`, sections 1 to 4:** seeds recorded and replayable (`mutate --seed`), "caught by chance", "no coverage" and a score, the count of mutants outside the combined build with `[mutate] static = "skip"`, `if` conditions as `true` and `false`, failing fuzz inputs kept and no longer passing, property tests that shrink and exhaustive small-input tests of guardian itself, metamorphic tests of the lint, and checks from zlinter and zwanzig with S28 and S29.
+
 ## Next
 
+- **The rest of `docs/project-ideas.md`:** a symbol table, then per-function summaries carrying ownership checks (section 5); a stack bound per entry point (6); `guardian reduce` (7); a token-level fallback in unparsed regions (8).
 - **Report suggestions:** fuzz tests for parsers, heap tests, repeated patterns.
 - **A format step in `check`:** `zig fmt --check`, so R11 layout findings come back as one `auto` item, as the report already supports.
 

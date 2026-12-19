@@ -254,6 +254,8 @@ struct Binary {
     run: Invocation,
     /// The same with the second seed, if that could make a difference.
     again: Option<Invocation>,
+    /// The seeds of `run` and `again`.
+    seeds: [u32; 2],
     elapsed: Duration,
     limits: Limits,
     /// The functions it called, by the number of their first mutant.
@@ -337,7 +339,8 @@ impl Build<'_> {
             let expanded = write(self.copy, self.targets, copyables, active)?;
             let (outcome, output) = self.build_once();
             match outcome {
-                Outcome::Survived | Outcome::Caught => return Some(output),
+                // A run never says NoCoverage: that comes from what it reached.
+                Outcome::Survived | Outcome::Caught | Outcome::NoCoverage => return Some(output),
                 Outcome::NoCompile => {}
                 Outcome::TimedOut => {
                     eprintln!(
@@ -429,6 +432,14 @@ impl Build<'_> {
         let mut runs = Log::read(output).runs;
         if runs.is_empty() {
             runs = self.emit()?;
+            // The workers' places were cloned before this binary was made, so each needs a copy.
+            let binary = self.copy.join("guardian-test");
+            if !runs.is_empty() {
+                for place in places {
+                    std::fs::copy(&binary, place.join("guardian-test"))
+                        .map_err(|error| format!("{}: {error}", binary.display()))?;
+                }
+            }
         }
         let next = AtomicUsize::new(0);
         let mut binaries: Vec<Binary> = std::thread::scope(|scope| {
@@ -538,6 +549,7 @@ impl Build<'_> {
             name: name.to_owned(),
             run,
             again: (draws && self.chosen.skips_proven).then_some(again),
+            seeds: self.chosen.seeds,
             tests,
             elapsed: timed.elapsed,
             limits: Limits::from_baseline(&timed),
@@ -604,7 +616,7 @@ impl Build<'_> {
                     super::clone_cache(self.copy, place);
                     None
                 }
-                Outcome::NoCompile => None,
+                Outcome::NoCompile | Outcome::NoCoverage => None,
             }
         })
     }
@@ -689,7 +701,9 @@ fn run_direct(
         let again = callers
             .iter()
             .filter_map(|binary| Some((binary, binary.again.as_ref()?)));
-        for (binary, run) in tries.chain(again) {
+        let tries = tries.map(|(binary, run)| (binary, run, false));
+        let again = again.map(|(binary, run)| (binary, run, true));
+        for (binary, run, is_second) in tries.chain(again) {
             let outcome = match binary.try_mutant(run, entry.choice.number, first, place) {
                 End::Passed => continue,
                 End::Failed => Outcome::Caught,
@@ -703,9 +717,12 @@ fn run_direct(
                     break;
                 }
             };
+            let [seed, other] = binary.seeds;
             verdict = Some(Verdict {
                 outcome,
                 by: Some(binary.name.clone()),
+                seed: Some(if is_second { other } else { seed }),
+                by_chance: is_second && outcome == Outcome::Caught,
             });
             break;
         }

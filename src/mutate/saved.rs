@@ -129,9 +129,14 @@ fn line(key: &str, hash: &str, verdict: &Verdict) -> String {
         Outcome::Survived => "survived",
         Outcome::NoCompile => "no-compile",
         Outcome::TimedOut => "timed-out",
+        Outcome::NoCoverage => "no-coverage",
     };
     let by = verdict.by.as_deref().unwrap_or("");
-    format!("{key}\t{hash}\t{outcome}\t{by}\n")
+    let seed = verdict
+        .seed
+        .map_or_else(String::new, |seed| format!("{seed:#x}"));
+    let chance = if verdict.by_chance { "by-chance" } else { "" };
+    format!("{key}\t{hash}\t{outcome}\t{by}\t{seed}\t{chance}\n")
 }
 
 fn parse(lines: &str) -> BTreeMap<String, (String, Verdict)> {
@@ -141,7 +146,7 @@ fn parse(lines: &str) -> BTreeMap<String, (String, Verdict)> {
             break; // Cut short.
         };
         let parts: Vec<&str> = line.split('\t').collect();
-        let [key, hash, outcome, by] = parts[..] else {
+        let [key, hash, outcome, by, seed, chance] = parts[..] else {
             continue;
         };
         let outcome = match outcome {
@@ -149,10 +154,20 @@ fn parse(lines: &str) -> BTreeMap<String, (String, Verdict)> {
             "survived" => Outcome::Survived,
             "no-compile" => Outcome::NoCompile,
             "timed-out" => Outcome::TimedOut,
+            "no-coverage" => Outcome::NoCoverage,
             _ => continue,
         };
         let by = (!by.is_empty()).then(|| by.to_owned());
-        known.insert(key.to_owned(), (hash.to_owned(), Verdict { outcome, by }));
+        let seed = seed
+            .strip_prefix("0x")
+            .and_then(|hex| u32::from_str_radix(hex, 16).ok());
+        let verdict = Verdict {
+            outcome,
+            by,
+            seed,
+            by_chance: chance == "by-chance",
+        };
+        known.insert(key.to_owned(), (hash.to_owned(), verdict));
     }
     known
 }
@@ -192,7 +207,7 @@ mod tests {
     }
 
     fn verdict(outcome: Outcome) -> Verdict {
-        Verdict { outcome, by: None }
+        Verdict::of(outcome)
     }
 
     fn open(dir: &Path, identity: &str, sources: &str) -> Saved {
@@ -220,6 +235,24 @@ mod tests {
         assert_eq!(next.get("a.zig", &mutant(2)), None, "cut short");
         assert_eq!(next.get("b.zig", &mutant(1)), None);
         drop(next);
+        // The seed and whether the second seed caught it come back too.
+        let lucky = Verdict {
+            outcome: Outcome::Caught,
+            by: Some("test".to_owned()),
+            seed: Some(0xbeef),
+            by_chance: true,
+        };
+        let seeded = open(dir.path(), "a", "1");
+        seeded.put("a.zig", &mutant(3), &lucky);
+        seeded.put("a.zig", &mutant(4), &verdict(Outcome::NoCoverage));
+        drop(seeded);
+        let reread = open(dir.path(), "a", "1");
+        assert_eq!(reread.get("a.zig", &mutant(3)), Some(lucky));
+        assert_eq!(
+            reread.get("a.zig", &mutant(4)),
+            Some(verdict(Outcome::NoCoverage))
+        );
+        drop(reread);
         let edited = open(dir.path(), "a", "2");
         assert_eq!(edited.get("a.zig", &mutant(1)), None);
         drop(edited);

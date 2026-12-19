@@ -506,17 +506,18 @@ mod tests {
     /// Seeded random edits of IR, through parsing and the graph analysis: nothing panics.
     #[test]
     fn fuzz_ir() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        use crate::testing::{check, ensure};
         const SEED: &str = "define void @a() !dbg !1 {\n  %1 = alloca [64 x [8 x i8]], align 1\n  call void @b(ptr @c)\n}\ndefine void @b() !dbg !2 {\n  call void @a()\n}\n!1 = distinct !DISubprogram(name: \"a\", file: !3, line: 4)\n!3 = !DIFile(filename: \"a.zig\", directory: \"/p\")\n";
         const PIECES: [&str; 9] = [
             "define ", "@", "\"", "[", " x ", "]", "call ", "!dbg !", "}\n",
         ];
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let (functions, cyclic) = shape(&Random::new(seed).mutate(SEED, &PIECES));
-            assert!(cyclic <= functions, "GUARDIAN_SEED={seed}");
-        }
+        check("IR reader", |generator| {
+            let text = generator.mutate(SEED, &PIECES)?;
+            let (functions, cyclic) = shape(&text);
+            ensure(cyclic <= functions, || {
+                format!("{cyclic} of {functions} in {text:?}")
+            })
+        });
     }
 
     #[test]

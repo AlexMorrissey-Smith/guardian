@@ -11,7 +11,7 @@
 //! The Stop hook reads the report. A check that is stopped writes what it has, marked
 //! `INCOMPLETE`, which is no pass.
 
-use crate::fuzz::RUNS_DEFAULT;
+use crate::fuzz::{Fuzzed, RUNS_DEFAULT};
 use crate::git::{self, Fingerprint};
 use crate::languages;
 use crate::lint;
@@ -119,7 +119,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         tests.clear();
         tested = run_tests(language, &build_root, &mut tests);
     }
-    if !fuzzed {
+    // An input that fails is a bug, even if another run doesn't come across it.
+    if fuzzed == Fuzzed::Failed {
         eprintln!("guardian: fuzzing again by itself");
         fuzzing.clear();
         let _step = Step::start("fuzz");
@@ -127,7 +128,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     }
     let steps = tests + &steps + &fuzzing;
 
-    let passed = tested && linted && graphed && mutated && fuzzed;
+    let passed = tested && linted && graphed && mutated && fuzzed == Fuzzed::Passed;
     report.passed = passed;
     // The commit and fingerprint stay those of the start: an edit made since isn't checked.
     if passed {
@@ -313,7 +314,7 @@ fn mutate_changed(
         return Ok(true);
     }
     let workers = crate::mutate::default_workers();
-    let tallies = match crate::mutate::run(language, build_root, &targets, workers, false) {
+    let tallies = match crate::mutate::run(language, build_root, &targets, workers, false, None) {
         Ok(tallies) => tallies,
         Err(reason) => {
             append(steps, format_args!("mutate: fail: {reason}\n"));

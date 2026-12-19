@@ -116,6 +116,8 @@ pub enum Kind {
     Constant,
     /// A `!` taken out of a condition.
     Negation,
+    /// An `if`'s whole condition replaced with `true` or `false`.
+    Condition,
     /// A statement taken out.
     Statement,
     /// A function's body replaced with a plain value of its return type.
@@ -143,7 +145,7 @@ impl Kind {
                 "no test uses values where the result differs (try non-zero, non-one)"
             }
             Kind::Constant => "no test checks this starting value",
-            Kind::Negation => "no test has this condition both true and false",
+            Kind::Negation | Kind::Condition => "no test has this condition both true and false",
             Kind::Statement => "no test sees this line's effect",
             Kind::DefaultReturn => "no test checks this function's result or effect",
             Kind::Unreachable => "no test reaches the null or error path",
@@ -159,7 +161,8 @@ impl Kind {
     pub fn can_orphan(self) -> bool {
         matches!(
             self,
-            Kind::Statement
+            Kind::Condition
+                | Kind::Statement
                 | Kind::DefaultReturn
                 | Kind::Unreachable
                 | Kind::Errdefer
@@ -192,18 +195,31 @@ enum Outcome {
     Survived,
     NoCompile,
     TimedOut,
+    /// It survived, and no test calls its function while the tests run: Stryker's "no
+    /// coverage". It says to write a test, not to sharpen one.
+    NoCoverage,
 }
 
-/// What became of a mutant, and which test binary decided it, when one did.
+/// What became of a mutant, which test binary decided it, when one did, and with which seed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
     outcome: Outcome,
     by: Option<String>,
+    /// The seed the tests ran with when they decided it, if a binary ran directly.
+    seed: Option<u32>,
+    /// Caught with the second seed after the first missed it: the test's random inputs only
+    /// sometimes reach the change.
+    by_chance: bool,
 }
 
 impl Verdict {
     fn of(outcome: Outcome) -> Verdict {
-        Verdict { outcome, by: None }
+        Verdict {
+            outcome,
+            by: None,
+            seed: None,
+            by_chance: false,
+        }
     }
 }
 
@@ -218,12 +234,41 @@ pub struct Tally {
     pub survivors: Vec<Mutant>,
     /// The caught mutants, to find entries of the accepted list that are now caught.
     pub caught_mutants: Vec<Mutant>,
+    /// Of those, the ones only timing out caught.
+    pub timed_out: usize,
+    /// Of those, the ones a second seed caught after the first missed, with that seed.
+    pub by_chance: Vec<(Mutant, u32)>,
+    /// Mutants in functions no test calls: not run, or run and not noticed.
+    pub no_coverage: Vec<Mutant>,
+    /// Mutants that can't go in the combined build (outside a function, or in one that runs
+    /// only at compile time), so each costs a build of its own.
+    pub alone_static: usize,
+    /// Of those, the ones `[mutate] static = "skip"` left out.
+    pub skipped_static: usize,
+    /// The seeds that decided this file's results, to replay them with `--seed`.
+    pub seeds: std::collections::BTreeSet<u32>,
+}
+
+impl Tally {
+    /// Detected over valid, as Stryker defines its score: caught and timed out over those and
+    /// the survivors and the mutants no test covers. What didn't compile, and what the project
+    /// accepted, don't count. None with nothing valid.
+    pub fn score(&self, accepted: usize) -> Option<f64> {
+        let valid = self.caught + self.survivors.len() - accepted + self.no_coverage.len();
+        (valid > 0).then(|| {
+            let detected = u32::try_from(self.caught).map_or(f64::MAX, f64::from);
+            let valid = u32::try_from(valid).map_or(f64::MAX, f64::from);
+            100.0 * detected / valid
+        })
+    }
 }
 
 #[derive(Debug, Default)]
 struct Options {
     changed: Option<String>,
     workers: Option<usize>,
+    /// The tests' first seed, to replay a run; the second is derived from it.
+    seed: Option<u32>,
     paths: Vec<String>,
 }
 
@@ -254,7 +299,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     if paths.is_empty() {
         let Some(changed) = &changed else {
             return Err(
-                "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [<file>...]".to_owned(),
+                "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] [<file>...]"
+                    .to_owned(),
             );
         };
         paths = changed.keys().cloned().collect();
@@ -267,6 +313,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         &targets,
         options.workers.unwrap_or_else(default_workers),
         !options.paths.is_empty(),
+        options.seed,
     )?;
     let (summary, files) = summarize(&project, &build_root, &targets, &tallies)?;
     let rendered = crate::report::render(registry, &files, Show::Suggestions, None);
@@ -293,6 +340,10 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     .filter(|&count| count > 0);
                 options.workers = Some(count.ok_or("--workers needs a number above 0")?);
             }
+            "--seed" => {
+                let seed = rest.next().and_then(|seed| parse_seed(seed));
+                options.seed = Some(seed.ok_or("--seed needs a number, decimal or 0x hex")?);
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("mutate: unknown option `{flag}`"));
             }
@@ -300,6 +351,20 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         }
     }
     Ok(options)
+}
+
+/// A seed as `--seed` and the reports write it: decimal, or hex after `0x`.
+fn parse_seed(text: &str) -> Option<u32> {
+    match text.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => text.parse().ok(),
+    }
+}
+
+/// The two seeds a run's tests get: the second far from the first, since a test can count up
+/// from its seed.
+fn seeds_from(seed: u32) -> [u32; 2] {
+    [seed, seed ^ 0x5555_5555]
 }
 
 pub fn default_workers() -> usize {
@@ -478,6 +543,7 @@ pub fn run(
     given: &[Target],
     workers: usize,
     keeps_tests: bool,
+    seed: Option<u32>,
 ) -> Result<Vec<Tally>, String> {
     let mut tallies: Vec<Tally> = given
         .iter()
@@ -507,7 +573,7 @@ pub fn run(
         remove_directory(&cache);
     }
     progress::phase("running the unchanged tests", 0.0);
-    let chosen = choose_command(language, build_root, &files)?;
+    let chosen = choose_command(language, build_root, &files, seed)?;
     let mut owned = if keeps_tests {
         given.iter().map(Target::copy).collect()
     } else {
@@ -517,6 +583,18 @@ pub fn run(
     let left_out = first_pass::drop_failing(language, build_root, &mut owned);
     for (tally, count) in tallies.iter_mut().zip(left_out) {
         tally.left_out = count;
+    }
+    let skips_static = skips_static(build_root)?;
+    for (target, tally) in owned.iter_mut().zip(tallies.iter_mut()) {
+        let copyables = crate::languages::combine::copyable(&target.text);
+        let is_static = |mutant: &Mutant| {
+            crate::languages::combine::function_of(&copyables, mutant.start, mutant.end).is_none()
+        };
+        tally.alone_static = target.mutants.iter().filter(|&m| is_static(m)).count();
+        if skips_static {
+            target.mutants.retain(|mutant| !is_static(mutant));
+            tally.skipped_static = tally.alone_static;
+        }
     }
     let targets = owned.as_slice();
     // Counted once the files that only tests use, and what can't compile, are left out.
@@ -589,13 +667,22 @@ pub fn run(
         let tally = &mut tallies[file];
         for (mutant, verdict) in verdicts.iter().enumerate() {
             let mutant = targets[file].mutants[mutant].clone();
-            match verdict.as_ref().expect("every mutant ran").outcome {
+            let verdict = verdict.as_ref().expect("every mutant ran");
+            tally.seeds.extend(verdict.seed);
+            match verdict.outcome {
                 Outcome::Caught | Outcome::TimedOut => {
                     tally.caught += 1;
+                    if verdict.outcome == Outcome::TimedOut {
+                        tally.timed_out += 1;
+                    }
+                    if let (true, Some(second)) = (verdict.by_chance, verdict.seed) {
+                        tally.by_chance.push((mutant.clone(), second));
+                    }
                     tally.caught_mutants.push(mutant);
                 }
                 Outcome::NoCompile => tally.no_compile += 1,
                 Outcome::Survived => tally.survivors.push(mutant),
+                Outcome::NoCoverage => tally.no_coverage.push(mutant),
             }
         }
     }
@@ -651,8 +738,12 @@ impl Recorder<'_> {
         if let Some(log) = &self.log {
             let by = verdict.by.as_deref().unwrap_or("-");
             let kept = if is_reused { " (kept)" } else { "" };
+            let seed = verdict
+                .seed
+                .map_or_else(String::new, |seed| format!(" seed {seed:#x}"));
+            let chance = if verdict.by_chance { " by chance" } else { "" };
             let line = format!(
-                "{}:{}:{}: {}: {} by {by}{kept}\n",
+                "{}:{}:{}: {}: {}{chance} by {by}{seed}{kept}\n",
                 target.path,
                 mutant.line,
                 mutant.column,
@@ -666,7 +757,7 @@ impl Recorder<'_> {
         }
         let kind = match verdict.outcome {
             Outcome::Caught => progress::Kind::Caught,
-            Outcome::Survived => progress::Kind::Survived,
+            Outcome::Survived | Outcome::NoCoverage => progress::Kind::Survived,
             Outcome::NoCompile => progress::Kind::NoCompile,
             Outcome::TimedOut => progress::Kind::TimedOut,
         };
@@ -804,7 +895,9 @@ impl Alone<'_> {
                             }
                             let target = &targets[file];
                             let mutant = &target.mutants[mutant];
-                            let verdict = self.run_mutant(copy, target, mutant, &needed[index]);
+                            let callers = self.unnoticed.get(&jobs[index]);
+                            let verdict =
+                                self.run_mutant(copy, target, mutant, &needed[index], callers);
                             recorder.found(target, mutant, &verdict);
                             if needed[index] != Needed::Proven {
                                 progress::worked(1.0);
@@ -831,9 +924,17 @@ impl Alone<'_> {
         target: &Target,
         mutant: &Mutant,
         needed: &Needed,
+        callers: Option<&std::collections::BTreeSet<String>>,
     ) -> Verdict {
+        // The combined build ran it, and no test binary called its function.
+        let is_uncalled = callers.is_some_and(std::collections::BTreeSet::is_empty);
+        let survived = if is_uncalled {
+            Outcome::NoCoverage
+        } else {
+            Outcome::Survived
+        };
         if *needed == Needed::Proven {
-            return Verdict::of(Outcome::Survived);
+            return Verdict::of(survived);
         }
         let path = copy.join(&target.path);
         let mutated = format!(
@@ -851,12 +952,15 @@ impl Alone<'_> {
             }
             Ok(_) | Err(_) => None,
         };
-        let verdict = verdict.unwrap_or_else(|| {
+        let mut verdict = verdict.unwrap_or_else(|| {
             let errors = copy.with_extension("stderr");
             let (command, timeout) = (&self.chosen.command, self.chosen.timeout);
             let (outcome, _) = run_tests(self.language, copy, command, timeout, None, &errors);
             Verdict::of(outcome)
         });
+        if verdict.outcome == Outcome::Survived {
+            verdict.outcome = survived;
+        }
         if let Err(error) = std::fs::write(&path, &target.text) {
             eprintln!("guardian: couldn't restore {}: {error}", path.display());
         }
@@ -894,7 +998,7 @@ impl Alone<'_> {
             let mut command = compile.command(copy);
             let (outcome, _) = run_command(self.language, copy, &mut command, timeout, &errors);
             match outcome {
-                Outcome::Survived => {}
+                Outcome::Survived | Outcome::NoCoverage => {}
                 Outcome::NoCompile | Outcome::TimedOut => return Some(Verdict::of(outcome)),
                 Outcome::Caught => return None, // It failed, but not at the project's code.
             }
@@ -910,9 +1014,13 @@ impl Alone<'_> {
                     End::TimedOut => Outcome::TimedOut,
                     End::NotRun(_) => return None,
                 };
+                // One that the combined build missed is caught here for running while compiling,
+                // not by the chance of a seed: that build tried both.
                 return Some(Verdict {
                     outcome: noticed,
                     by: Some(unit.name.clone()),
+                    seed: Some(self.chosen.seeds[1]),
+                    by_chance: false,
                 });
             }
         }
@@ -973,6 +1081,7 @@ fn describe(mutant: &Mutant) -> String {
         | Kind::Arithmetic
         | Kind::Constant
         | Kind::Negation
+        | Kind::Condition
         | Kind::Statement
         | Kind::Boundary
         | Kind::Prong => {
@@ -1006,6 +1115,7 @@ fn label(outcome: Outcome) -> &'static str {
         Outcome::Survived => "SURVIVED",
         Outcome::NoCompile => "did not compile",
         Outcome::TimedOut => "caught (timed out)",
+        Outcome::NoCoverage => "SURVIVED (no test calls its function)",
     }
 }
 
@@ -1017,6 +1127,7 @@ fn choose_command(
     language: Language,
     build_root: &Path,
     files: &[String],
+    seed: Option<u32>,
 ) -> Result<Chosen, String> {
     let skips_proven = skips_proven(build_root)?;
     let mut last_error = String::new();
@@ -1048,13 +1159,12 @@ fn choose_command(
             crate::process::Ended::Exited(status) if status.success() => {
                 let units = units::units(build_root, &command, &ran, &history);
                 let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
-                let seed = since.subsec_nanos();
+                let seed = seed.unwrap_or_else(|| since.subsec_nanos());
                 return Ok(Chosen {
                     command,
                     timeout: (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN),
                     units,
-                    // A test can count up from its seed, so the second is far from the first.
-                    seeds: [seed, seed ^ 0x5555_5555],
+                    seeds: seeds_from(seed),
                     skips_proven,
                 });
             }
@@ -1112,6 +1222,22 @@ pub fn configured_command(build_root: &Path) -> Result<Option<Vec<String>>, Stri
 
 /// Which mutants that survived the combined build are run again in plain code, from
 /// `[mutate] recheck`: only the `"unproven"` ones, as when it isn't set, or `"all"` of them.
+/// Whether `[mutate] static = "skip"` leaves out the mutants that can't go in the combined
+/// build: Stryker's `ignoreStatic`. Each costs a build of its own.
+fn skips_static(build_root: &Path) -> Result<bool, String> {
+    match config::nearest(build_root, "mutate", "static")? {
+        None => Ok(false),
+        Some(value) => match value.as_str() {
+            Some("skip") => Ok(true),
+            Some("run") => Ok(false),
+            Some(_) | None => Err(format!(
+                "{}: `[mutate] static` must be \"run\" or \"skip\"",
+                config::FILE
+            )),
+        },
+    }
+}
+
 fn skips_proven(build_root: &Path) -> Result<bool, String> {
     match config::nearest(build_root, "mutate", "recheck")? {
         None => Ok(true),
@@ -1361,11 +1487,32 @@ pub fn summarize(
             .survivors
             .iter()
             .partition(|&mutant| accepted.holds(&key(mutant)));
-        let compiled = tally.caught + tally.survivors.len();
+        let compiled = tally.caught + tally.survivors.len() + tally.no_coverage.len();
         append(
             &mut summary,
             format_args!("mutate {path}: {} of {compiled} caught", tally.caught),
         );
+        if let Some(score) = tally.score(kept.len()) {
+            append(&mut summary, format_args!(", score {score:.0}%"));
+        }
+        if tally.timed_out > 0 {
+            append(
+                &mut summary,
+                format_args!("; {} timed out", tally.timed_out),
+            );
+        }
+        if !tally.by_chance.is_empty() {
+            append(
+                &mut summary,
+                format_args!("; {} caught by chance", tally.by_chance.len()),
+            );
+        }
+        if !tally.no_coverage.is_empty() {
+            append(
+                &mut summary,
+                format_args!("; {} in functions no test calls", tally.no_coverage.len()),
+            );
+        }
         if !kept.is_empty() {
             append(&mut summary, format_args!("; {} accepted", kept.len()));
         }
@@ -1380,6 +1527,32 @@ pub fn summarize(
                 &mut summary,
                 format_args!("; {} left out: wouldn't compile", tally.left_out),
             );
+        }
+        if tally.skipped_static > 0 {
+            append(
+                &mut summary,
+                format_args!(
+                    "; {} left out: outside the combined build (`[mutate] static`)",
+                    tally.skipped_static
+                ),
+            );
+        } else if tally.alone_static > 0 {
+            append(
+                &mut summary,
+                format_args!(
+                    "; {} outside the combined build, each built alone \
+                     (`[mutate] static = \"skip\"` leaves them out)",
+                    tally.alone_static
+                ),
+            );
+        }
+        if !tally.seeds.is_empty() {
+            let seeds: Vec<String> = tally
+                .seeds
+                .iter()
+                .map(|seed| format!("{seed:#x}"))
+                .collect();
+            append(&mut summary, format_args!("; seeds {}", seeds.join(", ")));
         }
         summary.push('\n');
         for mutant in &tally.caught_mutants {
@@ -1406,6 +1579,17 @@ pub fn summarize(
                 );
                 Finding::at("S15", mutant.line, mutant.column, message)
             })
+            .chain(tally.by_chance.iter().map(|(mutant, seed)| {
+                let message = format!(
+                    "{} was caught only by the second seed ({seed:#x}): the test's random \
+                     inputs rarely reach this line, so another run may miss it. Test the \
+                     case directly; `guardian mutate --seed {:#x}` replays it",
+                    describe(mutant),
+                    seed ^ 0x5555_5555
+                );
+                Finding::at("S15", mutant.line, mutant.column, message)
+            }))
+            .chain(uncovered(&tally.no_coverage))
             .collect();
         files.push(FileFindings {
             path,
@@ -1414,6 +1598,30 @@ pub fn summarize(
         });
     }
     Ok((summary, files))
+}
+
+/// One S15 finding per function that no test calls, however many of its mutants survived:
+/// Stryker's "no coverage", which needs a test, not a sharper one.
+fn uncovered(mutants: &[Mutant]) -> impl Iterator<Item = Finding> + '_ {
+    let mut by_function: BTreeMap<(usize, &str), Vec<&Mutant>> = BTreeMap::new();
+    for mutant in mutants {
+        let first = mutant.function.map_or(mutant.line, |(first, _)| first);
+        by_function
+            .entry((first, mutant.owner.as_str()))
+            .or_default()
+            .push(mutant);
+    }
+    by_function.into_iter().map(|((line, owner), found)| {
+        let message = format!(
+            "no test calls `{owner}`, so none of its {} mutant(s) can be caught; test it",
+            found.len()
+        );
+        let mut finding = Finding::at("S15", line, 1, message);
+        if let Some((_, last)) = found[0].function {
+            finding.line_last = last;
+        }
+        finding
+    })
 }
 
 #[cfg(test)]
@@ -1432,6 +1640,62 @@ mod tests {
         assert!(!is_call_to("catalog.debug", "log.debug"));
         assert!(!is_call_to("std.log.debugger", "log.debug"));
         assert!(!is_call_to("self.debug", "log.debug"));
+    }
+
+    /// Seeds read as the reports write them, and the second is far from the first.
+    #[test]
+    fn seeds_parse_in_hex_and_decimal() {
+        assert_eq!(parse_seed("0x1234"), Some(0x1234));
+        assert_eq!(parse_seed("4660"), Some(0x1234));
+        assert_eq!(parse_seed("0xnope"), None);
+        let [first, second] = seeds_from(0x1234);
+        assert_eq!(first, 0x1234);
+        assert_eq!(second ^ 0x5555_5555, first);
+    }
+
+    /// Survivors in a function no test calls make one finding for the function.
+    #[test]
+    fn uncalled_functions_are_reported_once() {
+        let mutant = |line| Mutant {
+            line,
+            column: 5,
+            start: line,
+            end: line + 1,
+            original: "+".to_owned(),
+            replacement: "-".to_owned(),
+            kind: Kind::Arithmetic,
+            function: Some((3, 9)),
+            owner: "halve".to_owned(),
+        };
+        let found: Vec<Finding> = uncovered(&[mutant(4), mutant(6), mutant(7)]).collect();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].line, found[0].line_last), (3, 9));
+        assert!(found[0].message.contains("its 3 mutant(s)"), "{found:?}");
+    }
+
+    /// The score is detected over valid: what didn't compile and what is accepted don't count.
+    #[test]
+    fn the_score_counts_only_valid_mutants() {
+        let mut tally = Tally {
+            caught: 3,
+            no_compile: 5,
+            ..Tally::default()
+        };
+        assert_eq!(tally.score(0), Some(100.0));
+        tally.survivors = vec![Mutant {
+            line: 1,
+            column: 1,
+            start: 0,
+            end: 1,
+            original: "<".to_owned(),
+            replacement: "<=".to_owned(),
+            kind: Kind::Comparison,
+            function: None,
+            owner: "file".to_owned(),
+        }];
+        assert_eq!(tally.score(0), Some(75.0));
+        assert_eq!(tally.score(1), Some(100.0));
+        assert_eq!(Tally::default().score(0), None);
     }
 
     /// The defaults apply unless turned off, and the project's names are added.
@@ -1547,7 +1811,15 @@ mod tests {
         remove_leftovers(dir.path());
         assert!(copies.is_dir(), "a run is using them");
         drop(held);
-        remove_leftovers(dir.path());
+        // A process that another test is starting can hold the lock's file for a moment, and
+        // then the next call tries again.
+        for _ in 0..REMOVES_MAX {
+            remove_leftovers(dir.path());
+            if !copies.exists() {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
         assert!(!copies.exists());
     }
 

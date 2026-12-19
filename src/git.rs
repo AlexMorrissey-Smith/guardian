@@ -202,7 +202,7 @@ mod tests {
     /// order.
     #[test]
     fn fuzz_parse_diff() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        use crate::testing::{check, ensure};
         const SEED: &str = "--- a.zig\n+++ a.zig\n@@ -1,0 +2,3 @@\n@@ -9 +11,0 @@\n--- /dev/null\n+++ b.zig\n@@ -0,0 +1,2 @@\n";
         const PIECES: [&str; 8] = [
             "@@ ",
@@ -214,20 +214,64 @@ mod tests {
             "+++ ",
             "\n",
         ];
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let text = Random::new(seed).mutate(SEED, &PIECES);
+        check("diff parser", |generator| {
+            let text = generator.mutate(SEED, &PIECES)?;
             let Ok(changed) = parse_diff(&text) else {
-                continue;
+                return Ok(());
             };
             for lines in changed.values() {
                 for &(first, last) in &lines.ranges {
-                    assert!(first >= 1, "GUARDIAN_SEED={seed}");
-                    assert!(first <= last, "GUARDIAN_SEED={seed}");
+                    ensure(1 <= first && first <= last, || {
+                        format!("{first}..{last} from {text:?}")
+                    })?;
                 }
             }
+            Ok(())
+        });
+    }
+
+    /// Every set of up to two changed ranges and two findings on a five-line file: a finding
+    /// is kept exactly when a line it covers changed. The oracle checks line by line.
+    #[test]
+    fn keep_changed_matches_line_by_line_for_every_small_case() {
+        use crate::testing::{Gen, Stop, ensure, exhaustive};
+        const LINES: usize = 5;
+        fn span(generator: &mut Gen) -> Result<(usize, usize), Stop> {
+            let first = generator.below(LINES)? + 1;
+            let last = first + generator.below(LINES + 1 - first)?;
+            Ok((first, last))
         }
+        let (_, is_all) = exhaustive("keep_changed", 12, 2_000_000, |generator| {
+            let new_file = generator.below(2)? == 1;
+            let mut ranges = Vec::new();
+            for _ in 0..generator.below(3)? {
+                ranges.push(span(generator)?);
+            }
+            let mut findings = Vec::new();
+            for _ in 0..generator.below(3)? {
+                let (line, line_last) = span(generator)?;
+                let mut finding = Finding::at("R4", line, 1, String::new());
+                finding.line_last = line_last;
+                finding.whole_file = generator.below(2)? == 1;
+                findings.push(finding);
+            }
+            let changed = |line: usize| ranges.iter().any(|&(a, b)| (a..=b).contains(&line));
+            let expected: Vec<Finding> = findings
+                .iter()
+                .filter(|finding| {
+                    new_file
+                        || !finding.whole_file && (finding.line..=finding.line_last).any(changed)
+                })
+                .cloned()
+                .collect();
+            let lines = ChangedLines {
+                new_file,
+                ranges: ranges.clone(),
+            };
+            let kept = keep_changed(findings, &lines);
+            ensure(kept == expected, || format!("{ranges:?}: {kept:?}"))
+        });
+        assert!(is_all, "the bound covers every case");
     }
 
     #[test]

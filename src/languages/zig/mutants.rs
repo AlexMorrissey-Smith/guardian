@@ -378,6 +378,7 @@ fn walk<'t>(root: Node<'t>, text: &str) -> Found<'t> {
                 }
             }
             "switch_expression" => found.prongs.extend(prongs(node, text)),
+            "if_statement" | "if_expression" => found.replaced.extend(conditions(node, text)),
             _ => {}
         }
         let in_block = node.parent().is_some_and(|parent| parent.kind() == "block");
@@ -509,6 +510,36 @@ fn prongs<'t>(node: Node<'t>, text: &str) -> Vec<Node<'t>> {
         .collect()
 }
 
+/// An `if`'s condition as `true` and as `false`, which swapping `<` for `<=` doesn't reach. One
+/// with a capture has no plain condition, and one about the build has one value in any test.
+/// `false` is left out where taking the whole `if` out does the same.
+fn conditions(node: Node<'_>, text: &str) -> Vec<(usize, usize, String, Kind)> {
+    let parts = children(node);
+    let [_, open, condition, close, after, ..] = &parts[..] else {
+        return Vec::new();
+    };
+    let source = &text[condition.byte_range()];
+    if open.kind() != "("
+        || close.kind() != ")"
+        || after.kind() == "payload"
+        || ["true", "false"].contains(&source)
+        || source.contains("builtin")
+        || source.contains("comptime")
+    {
+        return Vec::new();
+    }
+    let values: &[&str] = if is_removable(node, text) {
+        &["true"]
+    } else {
+        &["true", "false"]
+    };
+    let change = |value: &&str| {
+        let (start, end) = (condition.start_byte(), condition.end_byte());
+        (start, end, (*value).to_owned(), Kind::Condition)
+    };
+    values.iter().map(change).collect()
+}
+
 fn is_removable(node: Node<'_>, text: &str) -> bool {
     match node.kind() {
         "expression_statement" => node.child(0).is_some_and(|expression| {
@@ -556,8 +587,8 @@ fn replacement(
         "!=" => ("==", Kind::Equality),
         "and" => ("or", Kind::Logic),
         "or" => ("and", Kind::Logic),
-        "+" if is_binary(syntax, index) => ("-", Kind::Arithmetic),
-        "-" if is_binary(syntax, index) => ("+", Kind::Arithmetic),
+        "+" if is_operator() => ("-", Kind::Arithmetic),
+        "-" if is_operator() => ("+", Kind::Arithmetic),
         "*" if is_operator() => ("/", Kind::Arithmetic),
         "/" if is_operator() => ("*", Kind::Arithmetic),
         "+=" => ("-=", Kind::Arithmetic),
@@ -572,15 +603,6 @@ fn replacement(
         _ => return None,
     };
     Some(found)
-}
-
-/// True when the operator has an operand on its left, so it isn't a unary minus.
-fn is_binary(syntax: &Syntax<'_>, index: usize) -> bool {
-    index > 0
-        && matches!(
-            syntax.tokens[index - 1].kind,
-            "identifier" | "integer" | ")" | "]" | "}"
-        )
 }
 
 /// A `!` that negates a condition, not one of an error union: after `if (`, `while (`, `and`,
@@ -690,10 +712,53 @@ fn f(self: *S, a: []*u8, b: u32) !u32 {
                 (5, "try g(x);", ""),
                 (7, "if (!ok) return 3;", ""),
                 (7, "!", ""),
+                (7, "!ok", "true"),
                 (9, "@max", "@min"),
                 (9, "/", "*"),
             ]
         );
+    }
+
+    /// Found over std: a minus after an `if`'s `)` is a sign, and `+y` isn't Zig.
+    #[test]
+    fn a_sign_after_a_parenthesis_is_not_swapped() {
+        let source = "fn f(y: f64, c: bool) f64 { return if (c) -y else (y) - 2; }\n";
+        let swapped: Vec<Mutant> = mutants(source)
+            .into_iter()
+            .filter(|mutant| mutant.kind == Kind::Arithmetic)
+            .collect();
+        assert_eq!(swapped.len(), 1);
+        assert_eq!(&source[swapped[0].start..], "- 2; }\n");
+    }
+
+    /// A whole `if` condition becomes `true` and `false`, unless it has a capture, is about the
+    /// build, or `false` would be the same as taking the `if` out.
+    #[test]
+    fn mutants_replace_if_conditions() {
+        let source = "\
+fn f(a: bool, o: ?u32) void {
+    if (a) return;
+    if (a) {
+        g();
+    } else h();
+    if (o) |x| use(x);
+    if (builtin.is_test) g();
+    k(if (a) 2 else 3);
+}
+";
+        let found: Vec<(usize, String)> = mutants(source)
+            .into_iter()
+            .filter(|mutant| mutant.kind == Kind::Condition)
+            .map(|mutant| (mutant.line, mutant.replacement))
+            .collect();
+        let expected = [
+            (2, "true"),
+            (3, "true"),
+            (3, "false"),
+            (8, "true"),
+            (8, "false"),
+        ];
+        assert_eq!(found, expected.map(|(line, text)| (line, text.to_owned())));
     }
 
     /// The kinds that change more than a token: a body, what `orelse`, `catch` and `errdefer`
@@ -771,11 +836,13 @@ fn other() Point {
             (5, Kind::Constant, "0", "1"),
             (5, Kind::RangeEnd, "n", "n + 1"),
             (6, Kind::Statement, "if (n < 10) return 1;", ""),
+            (6, Kind::Condition, "n < 10", "true"),
             (6, Kind::Comparison, "<", "<="),
             (6, Kind::Boundary, "10", "9"),
             (6, Kind::Constant, "1", "0"),
             (7, Kind::Statement, "if (8 >= n) return 0;", ""),
             (7, Kind::Boundary, "8", "9"),
+            (7, Kind::Condition, "8 >= n", "true"),
             (7, Kind::Comparison, ">=", ">"),
             (7, Kind::Constant, "0", "1"),
             (9, Kind::Prong, "1 => 2", ""),

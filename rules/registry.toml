@@ -12,6 +12,7 @@ line_columns_max = 100
 tab_columns = 4
 assertions_per_function_min = 2
 proof_words_min = 4
+parameters_max = 5
 stack_array_bytes_max = 4096
 stack_array_bytes_near = 1024
 
@@ -52,7 +53,7 @@ kind = "rule"
 tier = "structure"
 title = "No allocation after initialization; no large stack frames"
 hint = "Reserve the worst case during setup; take no allocator after it."
-zig = "`lint`: allocators outside setup, arrays with a literal size; `callgraph`: every stack array"
+zig = "`lint`: allocators and allocating calls outside setup, arrays with a literal size; `callgraph`: every stack array"
 
 [[entries]]
 id = "R4"
@@ -84,7 +85,7 @@ kind = "rule"
 tier = "breaks"
 title = "Handle every error; validate every parameter"
 hint = "Handle the error, return it, or prove in a comment that it can't happen."
-zig = "`lint`: `catch {}`, error switches, `_ = f()`, proofs, error sets"
+zig = "`lint`: `catch {}`, `orelse unreachable`, error switches, `_ = f()`, proofs, error sets"
 
 [[entries]]
 id = "R8"
@@ -229,7 +230,7 @@ kind = "rule"
 tier = "breaks"
 title = "Ownership and lifetime are explicit"
 hint = "Name each resource's single owner, and release it once, in `deinit`."
-zig = "Review; `std.testing.allocator` finds leaks"
+zig = "`lint`: a returned local, a sentinel lost before `free`; review; `std.testing.allocator` finds leaks"
 
 [[entries]]
 id = "R25"
@@ -309,7 +310,7 @@ zig = "`lint`: `.{}` (format calls excepted)"
 id = "S7"
 kind = "suggestion"
 tier = "structure"
-title = "Two adjacent parameters of the same number or `bool` type"
+title = "Parameters a call can mix up: two adjacent of one number or `bool` type, or too many"
 hint = "Take an options struct, so the call site names them."
 protects = ["R15"]
 zig = "`lint`"
@@ -397,7 +398,7 @@ tier = "structure"
 title = "A catch-all over errors or enum values"
 hint = "Name every case, so a new one fails to compile where it must be handled."
 protects = ["R7"]
-zig = "`lint`: `else` in an error switch"
+zig = "`lint`: `else` in an error switch, or over values of an enum in the same file"
 
 [[entries]]
 id = "S17"
@@ -415,7 +416,7 @@ tier = "breaks"
 title = "A failure path that leaves state half-changed"
 hint = "Undo the earlier step on failure, or do the fallible work first."
 protects = ["R7", "R24"]
-zig = "`lint`: a `try` after an acquisition, with no `errdefer`"
+zig = "`lint`: a `try` or `return error.X` after an acquisition, with no `errdefer`"
 
 [[entries]]
 id = "S19"
@@ -492,3 +493,21 @@ title = "An assumption with no reason given"
 hint = "Say in a comment why it can't be wrong, or handle the case."
 protects = ["R7"]
 zig = "`lint`: `.?` and `unreachable`"
+
+[[entries]]
+id = "S28"
+kind = "suggestion"
+tier = "structure"
+title = "A clock, random source or I/O that a test can't replace"
+hint = "Take an `std.Io`, or a random source, from the caller. A module for I/O says so in a file-wide exception."
+protects = ["R10"]
+zig = "`lint`: `std.time` and `std.crypto.random` reads, system calls, outside `main`"
+
+[[entries]]
+id = "S29"
+kind = "suggestion"
+tier = "structure"
+title = "A round trip that no test makes"
+hint = "Test that decoding what was encoded gives it back, for random or fuzzed values."
+protects = ["R10"]
+zig = "`lint`: `encode`/`decode` and the like, in a file with tests"

@@ -132,7 +132,7 @@ fn names_error(syntax: &Syntax<'_>, body: Range, name: &str) -> bool {
     })
 }
 
-/// S18: after a `try` that acquires something, a later `try` needs an `errdefer` (or a
+/// S18: after a `try` that acquires something, a later `try` or `return error.X` needs an `errdefer` (or a
 /// `defer`) in between, or the acquisition leaks when that later `try` fails.
 fn check_errdefer(context: &mut Context<'_, '_>, function: &Function<'_>) {
     let syntax = context.syntax;
@@ -150,6 +150,13 @@ fn check_errdefer(context: &mut Context<'_, '_>, function: &Function<'_>) {
                 depth = depth.saturating_sub(1);
             }
             "errdefer" | "defer" => acquired = None,
+            "return" if syntax.is(index + 1, "error") && syntax.is(index + 2, ".") => {
+                if let Some(name) = acquired {
+                    let message =
+                        format!("this error leaves what `{name}` acquired; add an errdefer");
+                    context.at_token("S18", index, message);
+                }
+            }
             "try" => {
                 if let Some(name) = acquired {
                     let message =

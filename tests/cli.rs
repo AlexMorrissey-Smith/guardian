@@ -375,16 +375,26 @@ fn mutate_reports_untested_boundaries() {
          test \"clamp\" {\n    try std.testing.expect(clamp(20) == 10);\n    \
          try std.testing.expect(clamp(11) == 10);\n    try std.testing.expect(clamp(3) == 3);\n}\n",
     );
-    let output = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
+    let output = repo.guardian(&[
+        "mutate",
+        "--workers",
+        "2",
+        "--seed",
+        "0x1234",
+        "src/root.zig",
+    ]);
     assert!(output.status.success(), "{}", stderr(&output));
     let report = stdout(&output);
     let progress = stderr(&output);
-    // `>`, the statement, 10 -> 11, and the body as `return 0;` and `return 1;`.
-    assert!(progress.contains("5 mutant(s) in one build"), "{progress}");
+    // The seed given is the one the tests ran with, and the summary says so.
+    assert!(report.contains("score 83%"), "{report}");
+    assert!(report.contains("seeds 0x1234"), "{report}");
+    // `>`, the condition as `true`, the statement, 10 -> 11, and the body as `return 0;` and `return 1;`.
+    assert!(progress.contains("6 mutant(s) in one build"), "{progress}");
     // Only the survivor is built again by itself, to be sure of it.
     assert!(progress.contains("1 mutant(s) one by one"), "{progress}");
     assert!(
-        report.contains("mutate src/root.zig: 4 of 5 caught"),
+        report.contains("mutate src/root.zig: 5 of 6 caught"),
         "{report}"
     );
     assert!(
@@ -404,12 +414,43 @@ fn mutate_reports_untested_boundaries() {
     );
     let accepted = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
     let summary = stdout(&accepted);
-    assert!(summary.contains("4 of 5 caught; 1 accepted"), "{summary}");
+    assert!(
+        summary.contains("5 of 6 caught, score 100%; 1 accepted"),
+        "{summary}"
+    );
     assert!(!summary.contains("S15"), "{summary}");
     assert!(
         summary.contains("now caught, so take it out of accepted-mutants.txt: src/root.zig clamp: if (x > 10) return 10; => (gone)"),
         "{summary}"
     );
+}
+
+/// A function no test calls gets one finding, not one per mutant, and its mutants count against
+/// the score without being run again by themselves.
+#[test]
+fn mutate_reports_a_function_no_test_calls_once() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("mutate-uncalled");
+    repo.write(
+        "src/root.zig",
+        "const std = @import(\"std\");\n\n\
+         pub fn double(x: u32) u32 {\n    return x * 2;\n}\n\n\
+         pub fn halve(x: u32) u32 {\n    return x / 2;\n}\n\n\
+         test \"double\" {\n    try std.testing.expect(double(3) == 6);\n}\n",
+    );
+    let output = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(report.contains("in functions no test calls"), "{report}");
+    assert_eq!(
+        report.matches("no test calls `halve`").count(),
+        1,
+        "{report}"
+    );
+    assert!(!report.contains("`/` -> `*` survived"), "{report}");
 }
 
 /// A project with two test binaries: `upper` is built from `base` and tests it better. Each
@@ -589,4 +630,37 @@ fn init_zig_passes_its_own_tests() {
     }
     let lint = repo.guardian(&["lint"]);
     assert!(lint.status.success(), "{}{}", stdout(&lint), stderr(&lint));
+}
+
+/// Zig's fuzzer ends with success when an input fails. guardian doesn't, and keeps the input.
+#[test]
+fn fuzz_fails_on_a_failing_input_and_keeps_it() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("fuzz");
+    repo.write(
+        "build.zig",
+        "const std = @import(\"std\");\n\
+         pub fn build(b: *std.Build) void {\n    \
+         const tests = b.addTest(.{ .root_module = b.createModule(.{\n        \
+         .root_source_file = b.path(\"src/root.zig\"),\n        .target = b.graph.host,\n    }) });\n    \
+         b.step(\"test\", \"Test\").dependOn(&b.addRunArtifact(tests).step);\n}\n",
+    );
+    repo.write(
+        "src/root.zig",
+        "const std = @import(\"std\");\n\
+         fn one(_: void, smith: *std.testing.Smith) anyerror!void {\n    \
+         if (smith.value(u8) == 77) return error.Bad;\n}\n\
+         test \"one\" {\n    try std.testing.fuzz({}, one, .{});\n}\n",
+    );
+    let output = repo.guardian(&["fuzz", "--runs", "20000"]);
+    let report = stdout(&output);
+    assert!(!output.status.success(), "{report}");
+    assert!(report.contains("fuzz 20000 runs: fail"), "{report}");
+    assert!(
+        report.contains("1 failing input(s) in .guardian/fuzz"),
+        "{report}"
+    );
 }

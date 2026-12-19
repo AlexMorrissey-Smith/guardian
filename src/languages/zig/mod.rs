@@ -4,7 +4,10 @@ mod checks;
 pub mod combine;
 mod errors;
 mod lexer;
+#[cfg(test)]
+mod metamorphic;
 mod mutants;
+mod patterns;
 pub mod probe;
 mod syntax;
 pub mod units;
@@ -72,6 +75,7 @@ pub fn check(registry: &Registry, text: &str, comments: &[Comment<'_>]) -> Vec<F
     );
     checks::check(&mut context);
     errors::check(&mut context);
+    patterns::check(&mut context);
     let mut findings = context.findings;
     findings.retain(|finding| finding.whole_file || !syntax.is_unparsed(finding.line));
     findings

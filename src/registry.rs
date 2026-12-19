@@ -88,6 +88,8 @@ pub struct Limits {
     pub assertions_per_function_min: u32,
     /// A proof that something can't happen needs at least this many words.
     pub proof_words_min: u32,
+    /// S7 fires above this many, not counting `self`.
+    pub parameters_max: u32,
     pub stack_array_bytes_max: u32,
     /// S14 fires from here.
     pub stack_array_bytes_near: u32,
@@ -257,11 +259,11 @@ pub fn load() -> Result<Registry, RegistryError> {
 }
 
 /// Every registry ID, as the `&'static str` findings carry. A test checks it holds them all.
-const IDS: [&str; 53] = [
+const IDS: [&str; 55] = [
     "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
     "R16", "R17", "R18", "R19", "R20", "R21", "R22", "R23", "R24", "R25", "R26", "S1", "S2", "S3",
     "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S11", "S12", "S13", "S14", "S15", "S16", "S17",
-    "S18", "S19", "S20", "S21", "S22", "S23", "S24", "S25", "S26", "S27",
+    "S18", "S19", "S20", "S21", "S22", "S23", "S24", "S25", "S26", "S27", "S28", "S29",
 ];
 
 /// The `&'static str` for a registry ID read at run time, such as from the lint table.

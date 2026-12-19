@@ -85,7 +85,7 @@ comptime {
 ### R7
 
 - No `catch {}`, no `else => {}` in an error switch, and no `error.X => {}` or `_ = fallible();` without a comment.
-- `catch unreachable` and `else => unreachable` need a proof comment. So do `.?` and any other `unreachable` (S27); for `.?`, a null check on that line or the one above is enough.
+- `catch unreachable`, `orelse unreachable` and `else => unreachable` need a proof comment. So do `.?` and any other `unreachable` (S27); for `.?`, a null check on that line or the one above is enough.
 - Every `pub fn` except `main` returns an explicit error set: `error{QueueFull}!void`, not `!void`.
 - `else => |e| return e` is fine; naming every error is better.
 - Prove `errdefer` cleanup with `std.testing.checkAllAllocationFailures`.

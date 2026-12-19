@@ -280,6 +280,14 @@ fn first_number(chosen: &[&Choice]) -> u32 {
     numbers.min().expect("the function has a mutant")
 }
 
+/// What the copy for a mutant is called: `add__3`, and `@"type__3"` for `@"type"`.
+fn copy_name(name: &str, number: u32) -> String {
+    match name.strip_suffix('"') {
+        Some(open) => format!("{open}__{number}\""),
+        None => format!("{name}__{number}"),
+    }
+}
+
 /// The function of the old name, which calls the chosen copy.
 fn chooser(text: &str, function: &Copyable, chosen: &[&Choice], ordinal: usize) -> String {
     let first = first_number(chosen);
@@ -291,12 +299,12 @@ fn chooser(text: &str, function: &Copyable, chosen: &[&Choice], ordinal: usize) 
         at = place + 1;
     }
     signature.push_str(&text[at..function.body_start]);
-    let name = &function.name;
+    let original = copy_name(&function.name, 0);
     let values = function.arguments.join(", ");
     let indent = &function.indent;
     let mut out = format!("{signature}{{\n");
     let lines = [
-        format!("    if (@inComptime()) return {name}__0({values});"),
+        format!("    if (@inComptime()) return {original}({values});"),
         format!("    return switch (guardian_mutant({ordinal}, {first})) {{"),
     ];
     for line in lines {
@@ -304,15 +312,13 @@ fn chooser(text: &str, function: &Copyable, chosen: &[&Choice], ordinal: usize) 
     }
     for choice in chosen {
         let number = choice.number;
-        let case = writeln!(
-            out,
-            "{indent}        {number} => {name}__{number}({values}),"
-        );
+        let copied = copy_name(&function.name, number);
+        let case = writeln!(out, "{indent}        {number} => {copied}({values}),");
         case.expect("writing to a String doesn't fail");
     }
     let end = writeln!(
         out,
-        "{indent}        else => {name}__0({values}),\n{indent}    }};"
+        "{indent}        else => {original}({values}),\n{indent}    }};"
     );
     end.expect("writing to a String doesn't fail");
     out.push_str(indent);
@@ -334,8 +340,9 @@ fn copy(text: &str, function: &Copyable, number: u32, choice: Option<&Choice>) -
         None => text[function.name_end..function.end].to_owned(),
     };
     format!(
-        "\n{}{prefix}{}__{number}{body}",
-        function.indent, function.name
+        "\n{}{prefix}{}{body}",
+        function.indent,
+        copy_name(&function.name, number)
     )
 }
 
@@ -425,6 +432,13 @@ fn outer() void {
 }
 export fn c() void {}
 ";
+
+    /// A quoted name keeps its quotes around the number.
+    #[test]
+    fn quoted_names_are_copied() {
+        assert_eq!(copy_name("add", 3), "add__3");
+        assert_eq!(copy_name("@\"type\"", 3), "@\"type__3\"");
+    }
 
     /// Functions that return a type, are exported or hold another can't be copied; a
     /// function inside a type-returning one can.

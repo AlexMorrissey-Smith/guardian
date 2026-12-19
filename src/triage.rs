@@ -1232,24 +1232,22 @@ fuzz 100000 runs: pass
     /// place.
     #[test]
     fn fuzz_check_report_reader() {
-        use crate::testing::{Random, fuzz_runs, fuzz_seed};
+        use crate::testing::{check, ensure};
         const PIECES: [&str; 8] = [": ", ":1:2: ", "R11 ", "fail", "\n", "  ", "result: ", "#"];
-        let base = fuzz_seed();
-        for run in 0..fuzz_runs() {
-            let seed = base.wrapping_add(run);
-            let mut random = Random::new(seed);
-            let text = random.mutate(REPORT_TEXT, &PIECES);
+        check("check report reader", |generator| {
+            let text = generator.mutate(REPORT_TEXT, &PIECES)?;
             let checked = parse_check(&text);
             for step in &checked.steps {
-                assert!(!step.name.is_empty(), "GUARDIAN_SEED={seed}");
+                ensure(!step.name.is_empty(), || {
+                    format!("a step with no name in {text:?}")
+                })?;
                 for (_, found) in &step.findings {
-                    assert!(!found.path.is_empty(), "GUARDIAN_SEED={seed}");
+                    ensure(!found.path.is_empty(), || format!("no path in {text:?}"))?;
                 }
             }
-            assert!(
-                !pattern(&text).is_empty() || text.is_empty(),
-                "GUARDIAN_SEED={seed}"
-            );
-        }
+            ensure(!pattern(&text).is_empty() || text.is_empty(), || {
+                format!("no pattern for {text:?}")
+            })
+        });
     }
 }

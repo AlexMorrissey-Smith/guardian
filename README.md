@@ -34,7 +34,7 @@ cargo install --path .
 | `guardian check [--base=ref]`                               | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
 | `guardian report [--refresh] [--json]`                      | Everything guardian found, ranked as a plan of work: findings grouped by cause and ordered by what they break and what fixing them takes, plus hotspots, surviving mutants by function, weak and stale exceptions, baseline progress, and what changed since the last report. Writes `.guardian/report.md` and a snapshot in `.guardian/history/`. It never fails; `--refresh` runs `check` first |
 | `guardian callgraph`                                        | Recursion across files, stack arrays and the deepest call chain, from the compiler's LLVM IR                                                                                                                                                                                                                                                                                                      |
-| `guardian mutate [--changed[=ref]] [--workers n] [file...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported                                                                                                                                                        |
+| `guardian mutate [--changed[=ref]] [--workers n] [--seed n] [file...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported                                                                                                                                                        |
 | `guardian fuzz [--runs n]`                                  | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                                                                                                                                                           |
 | `guardian hook`                                             | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                                                                                                                                                       |
 | `guardian agents zig`                                       | Prints the Zig AGENTS.md                                                                                                                                                                                                                                                                                                                                                                          |
@@ -62,7 +62,16 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
 - **One build.** Each function with mutants becomes one copy of itself per mutant, and `GUARDIAN_MUTANT` picks the copy at run time, so the project compiles once. A mutant that can't go in that build (outside a function, in one that returns a type) runs by itself, and so does one the build's tests don't notice, unless that build proves the plain code would do the same.
 - **Only the tests that matter.** guardian runs the build's test binaries itself, with the folder, arguments and environment the build gives them. For each mutant it runs the tests that call the changed function, quickest first, and stops at the first failure. A mutant survives only once every binary that calls it has passed. Where a binary can't be run this way, guardian says why and runs the whole test command.
 - **Hangs.** A test that takes 10 times as long as it does unchanged, and at least 3 seconds, counts as hung, which catches the mutant. Where something compiles first, the limit is at least a minute.
-- **Random tests.** A run picks one seed for all mutants, and tries a mutant that it doesn't catch with a second. A test of random inputs can still miss a mutant that another run catches.
+- **Random tests.** A run picks one seed for all mutants, and tries a mutant that it doesn't catch with a second. A test of random inputs can still miss a mutant that another run catches. One that only the second seed catches is reported as caught by chance: the test rarely reaches that line. Each file's line gives the seeds behind its results, the log gives each mutant's, and `guardian mutate --seed <n> <file>` runs with that seed again. A kept result isn't run again, so to replay one, remove `.guardian/mutants.txt` first.
+- **No coverage.** A mutant that survives in a function no test calls is counted by itself, and the function gets one finding, "no test calls `name`", in place of one per mutant.
+- **Score.** Each file's score is the mutants caught or timed out, over those and the survivors, the ones in uncalled functions included. What didn't compile, and what the project accepted, don't count.
+- **Outside the combined build.** Mutants outside a function, or in one that returns a type, each cost a build. Their count is in the file's line. To leave them out:
+
+    ```toml
+    [mutate]
+    static = "skip"
+    ```
+
 - **Kept results.** Each result goes in `.guardian/mutants.txt` as it comes, with a hash of the files its test binaries are made from. The next run uses those that still hold, whether the last one finished or not. Another Zig, guardian or test command drops them all.
 - **Which survivors run again.** A survivor that the one build proves isn't compiled again by itself: it ran in every binary that calls it, in a function that nothing runs while compiling. In gui that was 500 to 540 of 5,038 mutants and more than half of the time, and running them again changed no result. To run every survivor again in the plain code, as guardian once did:
 
@@ -72,7 +81,7 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
     ```
 
 - **Only product code.** `check` and `mutate --changed` leave out files that only tests use: files with tests and nothing `pub`, and files that are only imported from test code (a test, or a declaration named `test*`, such as `pub const testing = @import("samples.zig")`). The root of a module the build compiles always counts as product code. A file named on the command line is mutated whatever it is.
-- **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, and statements taken out: assignments, calls and early `if (...) return`. Also:
+- **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, an `if`'s whole condition replaced with `true` or `false`, and statements taken out: assignments, calls and early `if (...) return`. Also:
     - a function's body replaced with a plain value of its return type: `return 0;` and `return 1;`, `true` and `false`, `null`, `&.{}` for a slice, nothing for `void`, and `error.GuardianMutant` for an inferred error set;
     - what `orelse` or `catch` does replaced with `unreachable`, and what an `errdefer` does taken out;
     - a number compared with moved by one, the way that swapping `<` for `<=` doesn't cover;
@@ -114,6 +123,8 @@ test = ["zig", "build", "fuzz"]
 ```
 
 `check` and `fuzz` run every step to the end, so one failure hides no other. A step that prints nothing for 15 minutes is stopped as hung, with everything it started; `GUARDIAN_IDLE_MINUTES` changes the limit.
+
+`zig build test --fuzz` ends with success even when an input fails, so guardian reads its output. Each failing input is kept in `.guardian/fuzz/`. Zig can't be told to try one first, so put it beside its test and in the test's options, `.corpus = &.{@embedFile("<name>")}`. Every test run then tries it.
 
 ### Starting a project
 
@@ -168,7 +179,7 @@ cargo run -q -- agents zig > docs/AGENTS.zig.md
 cargo test
 ```
 
-The unit and end-to-end tests include seeded random-input tests of guardian's parsers. Each failure prints a seed that `GUARDIAN_SEED=<seed>` replays, and `GUARDIAN_FUZZ_RUNS=<n>` runs more inputs.
+The unit and end-to-end tests include random-input tests of guardian's parsers. Each failure is first made as small as it can be, then prints a seed that `GUARDIAN_SEED=<seed>` replays, with the name of its test to run that test alone. `GUARDIAN_FUZZ_RUNS=<n>` runs more inputs. `cargo test --release std_relations -- --ignored` checks over Zig's std that a blank line, a rename or a mutant changes only what it should.
 
 For deep, coverage-guided fuzzing there is a cargo-fuzz harness in `fuzz/`. It needs nightly Rust and `cargo install cargo-fuzz`:
 
@@ -188,4 +199,4 @@ cargo +nightly fuzz run zig_lint corpus/zig_lint seeds/zig_lint -- -max_total_ti
 
 ## Rule IDs
 
-An ID means one thing and is never reused. Rules are R1–R26 and suggestions S1–S27. Zig has no R21 (undefined behavior), R23 (headers) or R26 (SwiftUI views), and no S19–S25: those IDs belonged to languages guardian no longer checks, and stay retired.
+An ID means one thing and is never reused. Rules are R1–R26 and suggestions S1–S29. Zig has no R21 (undefined behavior), R23 (headers) or R26 (SwiftUI views), and no S19–S25: those IDs belonged to languages guardian no longer checks, and stay retired.
