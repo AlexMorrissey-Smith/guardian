@@ -108,9 +108,7 @@ pub fn is_proof(text: Option<String>, words_min: usize) -> bool {
 }
 
 /// The first argument of a macro call, when it is a string literal: `unreachable!("why")`.
-pub fn first_string_literal(mac: &syn::Macro) -> Option<String> {
-    let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
-    let arguments = parser.parse2(mac.tokens.clone()).ok()?;
+pub fn first_string_literal(arguments: &Arguments) -> Option<String> {
     if let Some(Expr::Lit(literal)) = arguments.first()
         && let syn::Lit::Str(text) = &literal.lit
     {
@@ -145,13 +143,10 @@ pub fn has_proof_comment(lines: &[&str], line: u32, words_min: usize) -> bool {
 
 /// R5: why an assertion can't fail, or `None`. Catches the obvious cases only: `true`,
 /// both sides the same, `|| true`, and a length compared `>= 0`.
-pub fn tautology(name: &str, tokens: &proc_macro2::TokenStream) -> Option<&'static str> {
-    let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
-    let arguments = parser.parse2(tokens.clone()).ok()?;
-    let text = |expr: &Expr| expr.to_token_stream().to_string();
+pub fn tautology(name: &str, arguments: &Arguments) -> Option<&'static str> {
     if name.ends_with("_eq") {
         let (left, right) = (arguments.first()?, arguments.get(1)?);
-        return (text(left) == text(right)).then_some("both sides are the same expression");
+        return same_tokens(left, right).then_some("both sides are the same expression");
     }
     let mut condition = arguments.first()?;
     if let Expr::Paren(inner) = condition {
@@ -172,12 +167,66 @@ pub fn tautology(name: &str, tokens: &proc_macro2::TokenStream) -> Option<&'stat
     if is_or && (is_true_literal(&binary.left) || is_true_literal(&binary.right)) {
         return Some("`|| true` is always true");
     }
-    if is_reflexive && text(&binary.left) == text(&binary.right) {
+    if is_reflexive && same_tokens(&binary.left, &binary.right) {
         return Some("both sides are the same expression");
     }
     let is_length_at_least_zero = is_zero(&binary.right) && is_len_call(&binary.left);
     (is_at_least && is_length_at_least_zero).then_some("a length is never negative")
 }
+
+/// A macro's arguments, as an expression list.
+pub type Arguments = Punctuated<Expr, syn::Token![,]>;
+
+/// A macro's arguments, parsed once for every check that reads them. None when they aren't an
+/// expression list, like `vec![0; n]`.
+pub fn macro_arguments(mac: &syn::Macro) -> Option<Arguments> {
+    Arguments::parse_terminated.parse2(mac.tokens.clone()).ok()
+}
+
+/// Whether two expressions are written with the same tokens, spacing aside. Compares the
+/// tokens in place, rather than printing both.
+fn same_tokens(first: &Expr, second: &Expr) -> bool {
+    use proc_macro2::TokenTree;
+    let mut pending = vec![(first.to_token_stream(), second.to_token_stream())];
+    for _ in 0..TOKEN_GROUPS_MAX {
+        let Some((left, right)) = pending.pop() else {
+            return true;
+        };
+        let (mut lefts, mut rights) = (left.into_iter(), right.into_iter());
+        let mut ended = false;
+        for _ in 0..TOKENS_IN_GROUP_MAX {
+            let same = match (lefts.next(), rights.next()) {
+                (None, None) => {
+                    ended = true;
+                    break;
+                }
+                (Some(TokenTree::Ident(a)), Some(TokenTree::Ident(b))) => a == b,
+                (Some(TokenTree::Punct(a)), Some(TokenTree::Punct(b))) => {
+                    a.as_char() == b.as_char() && a.spacing() == b.spacing()
+                }
+                (Some(TokenTree::Literal(a)), Some(TokenTree::Literal(b))) => {
+                    a.to_string() == b.to_string()
+                }
+                (Some(TokenTree::Group(a)), Some(TokenTree::Group(b))) => {
+                    let same = a.delimiter() == b.delimiter();
+                    pending.push((a.stream(), b.stream()));
+                    same
+                }
+                _ => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        if !ended {
+            return false; // Longer than any real expression: call them different.
+        }
+    }
+    false
+}
+
+/// More tokens in one group than any real expression has.
+const TOKENS_IN_GROUP_MAX: usize = 1_000_000;
 
 fn is_true_literal(expr: &Expr) -> bool {
     let Expr::Lit(literal) = expr else {

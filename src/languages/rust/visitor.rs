@@ -12,12 +12,11 @@
 
 use super::checks::{Check, Finding, Place, Settings, place_of};
 use super::expressions::{
-    expect_names_a_rule, first_string_literal, is_proof, local_words, tautology, words,
+    Arguments, expect_names_a_rule, first_string_literal, is_proof, local_words, macro_arguments,
+    tautology, words,
 };
 use quote::ToTokens;
 use std::collections::{BTreeMap, BTreeSet};
-use syn::parse::Parser;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Block, Expr, Signature, Type, Visibility};
@@ -467,17 +466,15 @@ impl Visitor {
         }
     }
 
-    fn visit_macro_arguments(&mut self, mac: &syn::Macro) {
-        let parser = Punctuated::<Expr, syn::Token![,]>::parse_terminated;
-        let Ok(arguments) = parser.parse2(mac.tokens.clone()) else {
-            return; // Not an expression list, like `vec![0; n]`: its contents go unchecked.
+    /// Not an expression list, like `vec![0; n]`: its contents go unchecked.
+    fn visit_macro_arguments(&mut self, arguments: Option<&Arguments>, is_assert: bool) {
+        let Some(arguments) = arguments else {
+            return;
         };
-        let name = mac.path.segments.last().map(|last| last.ident.to_string());
-        let is_assert = name.is_some_and(|name| ASSERT_MACROS.contains(&name.as_str()));
         if is_assert {
             check_compound_assertion(self, arguments.first());
         }
-        for argument in &arguments {
+        for argument in arguments {
             self.visit_expr(argument);
         }
     }
@@ -736,8 +733,10 @@ impl<'ast> Visit<'ast> for Visitor {
         let name = node.path.segments.last().map(|last| last.ident.to_string());
         let name = name.unwrap_or_default();
         let place = place_of(node.path.span());
-        if ASSERT_MACROS.contains(&name.as_str()) {
-            if let Some(reason) = tautology(&name, &node.tokens) {
+        let arguments = macro_arguments(node);
+        let is_assert = ASSERT_MACROS.contains(&name.as_str());
+        if is_assert {
+            if let Some(reason) = arguments.as_ref().and_then(|found| tautology(&name, found)) {
                 self.report(
                     place,
                     Check::R5,
@@ -747,14 +746,16 @@ impl<'ast> Visit<'ast> for Visitor {
                 frame.assertion_count += 1;
             }
         }
-        let proven = is_proof(first_string_literal(node), self.settings.proof_words_min);
-        if name == "unreachable" && !self.in_test() && !proven {
-            self.unproven_unreachable.push(place);
+        if name == "unreachable" && !self.in_test() {
+            let message = arguments.as_ref().and_then(first_string_literal);
+            if !is_proof(message, self.settings.proof_words_min) {
+                self.unproven_unreachable.push(place);
+            }
         }
         if ALLOCATING_MACROS.contains(&name.as_str()) {
             self.check_allocation(place, &format!("{name}!"));
         }
-        self.visit_macro_arguments(node);
+        self.visit_macro_arguments(arguments.as_ref(), is_assert);
         visit::visit_macro(self, node);
     }
 

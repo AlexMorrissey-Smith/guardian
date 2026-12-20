@@ -243,9 +243,28 @@ fn comment(text: &str, line: usize, line_start: usize, start: usize, end: usize)
     }
 }
 
+/// How many bytes at the start of `rest` hold nothing that could end a comment or string in
+/// `state`, or start a line: they are passed in one step. Each byte that could is ASCII, so
+/// the run ends on a character boundary. In code, none.
+fn quiet_run(rest: &str, state: State) -> usize {
+    let stops: &[u8] = match state {
+        State::LineComment => b"\n",
+        State::BlockComment(_) => b"\n/*",
+        State::String => b"\n\\\"",
+        State::RawString(_) => b"\n\"",
+        State::Code => return 0,
+    };
+    let run = rest.bytes().position(|byte| stops.contains(&byte));
+    run.unwrap_or(rest.len())
+}
+
 /// The state after the character at `index`, and how many bytes to move past it.
 fn step(text: &str, index: usize, state: State) -> (State, usize) {
     let rest = &text[index..];
+    let run = quiet_run(rest, state);
+    if run > 0 {
+        return (state, run);
+    }
     let width = rest.chars().next().map_or(1, char::len_utf8);
     match state {
         State::LineComment => (State::LineComment, width),

@@ -121,6 +121,13 @@ impl Project {
         let ignored = crate::config::ignored(&self.root)?;
         let mut paths = Vec::new();
         for pathspec in pathspecs {
+            // A file named plainly is that file, whatever git says of it: git would list it,
+            // or, ignoring it, leave it to the walk below. Asking git costs 5 ms in a large
+            // repository, most of what linting one file takes.
+            if is_plain_file(&self.root, pathspec) {
+                paths.push(pathspec.clone());
+                continue;
+            }
             let mut found = if self.git {
                 self.listed(pathspec)?
             } else {
@@ -206,6 +213,17 @@ fn agents_title(dir: &Path) -> Option<String> {
     let agents = std::fs::read_to_string(dir.join("AGENTS.md")).ok()?;
     let first = agents.lines().next()?;
     first.contains("(guardian)").then(|| first.to_owned())
+}
+
+/// Whether `pathspec` names a file under `root` in the form git gives paths: relative, with
+/// no `.`, `..` or pattern in it.
+fn is_plain_file(root: &Path, pathspec: &str) -> bool {
+    let path = Path::new(pathspec);
+    let is_plain = path
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)));
+    let is_pattern = pathspec.contains(['*', '?', '[', ':']) || pathspec.ends_with('/');
+    is_plain && !is_pattern && root.join(path).is_file()
 }
 
 #[cfg(test)]
