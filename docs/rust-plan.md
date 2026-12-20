@@ -366,7 +366,7 @@ What the next phases need to know:
 - **Another build** that holds changed files gets its tests, and Rust's its lints; the call graph, mutation testing and fuzzing stay for the main build.
 - **`#[expect]` reasons** are exceptions for the approved list (`languages::attribute_exceptions`); none goes stale there, as rustc reports an expectation that is no longer met.
 - **`init rust`** writes the old template, with one pre-commit template for both languages. In a project with guardian's Zig AGENTS.md it keeps that and writes `guardian.toml` with both languages. `guardian agents zig rust`, one AGENTS.md for both, isn't built.
-- **Not verified:** how long Clippy's first build in `.guardian/rust/target` takes on a workspace the size of `Alter`.
+- **Clippy on `Alter`:** see below; it now builds in the project's `target` when it runs at the project's own levels.
 
 **Phase 4 is done** (20 December 2026), on `rust-phase-4`, merged to `main`. `guardian check` passes on guardian: tests, doctests, `cargo fmt --check`, Clippy at guardian's own levels and lint on changed lines, and `git status` is clean after it. What was done, against section 7's table:
 
@@ -377,6 +377,13 @@ What the next phases need to know:
 - **Found by running it on guardian:** `cargo test --all-targets` selects every binary, even one marked `test = false`, so `check` ran `fuzz/`'s five libFuzzer targets as tests, and each fuzzed with no end. The tests now run as plain `cargo test --no-fail-fast`, which keeps such targets out and runs the doctests too, so the `rust-doctest` step is gone (`rust_tests_keep_to_cargos_own_targets`).
 - **New:** `ignore` in `guardian.toml`, for `tests/fixtures`, `fuzz/seeds` and `templates` (whose `Cargo.toml` has placeholders, and which `init_rust_passes_its_own_check` checks as written), tested in `lint_leaves_ignored_folders_out`.
 - **Not done:** guardian has no `release-safe` profile; its `release` profile already keeps overflow checks and debug assertions, so `rust-test-release-safe` is skipped. Clippy's 923 suggestions are advice and weren't acted on.
+
+**On `Alter`** (20 December 2026). Lint: 43,058 rule violations, matching the old version's counts, in 1.05 s; one file at the 99th percentile in 15.5 ms, the largest in 41.9 ms; with a baseline it passes. In 40 sampled findings, 6 were false: R2 takes `std::array::from_fn` for `iter::from_fn` (257 findings) and a two-argument `repeat` helper for `iter::repeat` (up to 70), R8 takes an enum variant named `Any` for `std::any::Any`, and R1 takes a local closure named like a function for a call to it. `check` was too slow, for two reasons of guardian's, now fixed:
+
+- **Clippy built from cold for nothing:** every package has its own `[lints]`, so Clippy ran as the project's own `cargo clippy`, yet built in `.guardian/rust/target`: 12 min 24 s. Without guardian's flags it now builds in the project's `target`, as the tests do: 121 s the first time, 0.93 s warm.
+- **A vendored path dependency's warning failed it.** Clippy lints path dependencies too; only the workspace's own packages count now (`clippy_keeps_to_the_workspace_in_its_own_target`).
+
+The rest is Alter's own suite: `cargo test --workspace` took 15 min 29 s to compile and ran past 13 min, one binary for 396 s. Alter's CONTRIBUTING.md tests one crate at a time. `check` has no setting for its test command, for either language.
 
 Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) should be set from phase 6's timings, not promised now.
 

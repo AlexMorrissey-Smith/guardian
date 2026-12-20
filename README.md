@@ -149,7 +149,7 @@ This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy l
 
 The tests run with `cargo test --no-fail-fast`, doctests included, in `dev` and in `release-safe` if `Cargo.toml` defines it, then `cargo fmt --check` and Clippy, all across the workspace. No target is named, so one marked `test = false`, as each cargo-fuzz target is, stays out. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
 
-Nothing of the project's changes. Clippy builds in `.guardian/rust/target`. With a `Cargo.lock`, every command passes `--locked` and the tests use the project's own target; with none, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
+Nothing of the project's changes. With a `Cargo.lock`, every command passes `--locked`, and the tests use the project's own target. So does Clippy at the project's own levels, since that is the project's own `cargo clippy`; with guardian's flags, which would rebuild that output, it builds in `.guardian/rust/target`. Clippy's findings in a path dependency that isn't a workspace member, such as a vendored crate, don't count. With no `Cargo.lock`, with none, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
 
 In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
 

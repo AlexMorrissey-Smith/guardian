@@ -222,7 +222,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
 | `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
 
-guardian doesn't build a call graph, test mutants or fuzz for Rust yet: those commands say so and stop. It builds Clippy in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
+guardian doesn't build a call graph, test mutants or fuzz for Rust yet: those commands say so and stop. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
 
 ## Rust notes
 

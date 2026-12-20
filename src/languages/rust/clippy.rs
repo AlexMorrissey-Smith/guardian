@@ -55,7 +55,7 @@ pub fn run(
         }
         let whole = group.len() == packages.len();
         let stdout = clippy(project, build, lints, group, whole, is_ours, &log(number))?;
-        found.extend(parse(&stdout, lints));
+        found.extend(parse(&stdout, lints, |manifest| is_member(build, manifest)));
     }
     let files = crate::report::group(project, &build.workspace.root, dedup(found))
         .into_iter()
@@ -92,7 +92,15 @@ fn clippy(
         arguments.extend(flags(lints));
     }
     let shown: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    let mut command = build.command(Some(&build.place.lint_target), &shown);
+    // With no flags of guardian's, this is the project's own `cargo clippy`, so it builds where
+    // the project's tests do, and its Clippy output is already there. guardian's flags would
+    // rebuild that output, so those runs build in `.guardian/`.
+    let target = if is_ours {
+        Some(build.place.lint_target.as_path())
+    } else {
+        build.place.test_target.as_deref()
+    };
+    let mut command = build.command(target, &shown);
     if is_ours && !has_own_config(&workspace.root) {
         let directory = project.root.join(CONFIG_DIRECTORY);
         write_config(&directory, lints)?;
@@ -110,12 +118,27 @@ fn clippy(
         }
         crate::process::Ended::NotRun(error) => return Err(format!("cargo clippy: {error}")),
     };
-    if !ok && parse(&output, lints).is_empty() {
+    if !ok && parse(&output, lints, |_| true).is_empty() {
         let tail: Vec<&str> = output.lines().rev().take(20).collect();
         let tail: Vec<&str> = tail.into_iter().rev().collect();
         return Err(format!("cargo clippy failed:\n{}", tail.join("\n")));
     }
     Ok(output)
+}
+
+/// Whether `manifest`, an absolute path from Clippy's output, is one of the workspace's own
+/// packages. Clippy lints path dependencies too, such as a vendored crate, which isn't the
+/// project's code to fix.
+fn is_member(build: &Build, manifest: &str) -> bool {
+    // Both sides as the system names them, since a temporary folder can have two names.
+    let path = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.into());
+    let directory = &build.place.directory;
+    let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.clone());
+    let Ok(relative) = path.strip_prefix(&directory) else {
+        return false;
+    };
+    let packages = &build.workspace.packages;
+    packages.iter().any(|package| package.manifest == relative)
 }
 
 /// A lint Clippy reports for several targets or runs (library and tests) is kept once.
@@ -219,13 +242,16 @@ fn write_config(directory: &Path, lints: &LintSettings) -> Result<(), String> {
 
 /// Reads Clippy's JSON messages. Each top-level warning or error with a primary span becomes
 /// a finding.
-pub fn parse(stdout: &str, lints: &LintSettings) -> Vec<Located> {
+pub fn parse(stdout: &str, lints: &LintSettings, is_member: impl Fn(&str) -> bool) -> Vec<Located> {
     let mut found = Vec::new();
     for line in stdout.lines() {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
         if value["reason"] != "compiler-message" {
+            continue;
+        }
+        if !value["manifest_path"].as_str().is_some_and(&is_member) {
             continue;
         }
         let Some(located) = finding(&value["message"], lints) else {
@@ -305,6 +331,7 @@ mod tests {
         let message = |code: &str, level: &str, line: u32| {
             serde_json::json!({
                 "reason": "compiler-message",
+                "manifest_path": "/p/Cargo.toml",
                 "message": {
                     "message": "used `unwrap()` on a `Result` value",
                     "level": level,
@@ -328,7 +355,15 @@ mod tests {
                 "spans": []
             }
         });
+        let mut vendored = serde_json::from_str::<serde_json::Value>(&message(
+            "clippy::unwrap_used",
+            "warning",
+            11,
+        ))
+        .expect("the message is JSON");
+        vendored["manifest_path"] = "/p/vendor/v/Cargo.toml".into();
         let stdout = [
+            vendored.to_string(),
             message("clippy::unwrap_used", "warning", 3),
             message("clippy::unwrap_used", "warning", 3),
             message("clippy::integer_division", "warning", 7),
@@ -337,7 +372,9 @@ mod tests {
             "not json".to_owned(),
         ]
         .join("\n");
-        let found = dedup(parse(&stdout, &lints()));
+        let found = dedup(parse(&stdout, &lints(), |manifest| {
+            manifest == "/p/Cargo.toml"
+        }));
         let ids: Vec<(&str, usize)> = found
             .iter()
             .map(|(_, finding)| (finding.id, finding.line))

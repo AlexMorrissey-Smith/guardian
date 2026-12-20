@@ -1148,3 +1148,50 @@ fn rust_tests_keep_to_cargos_own_targets() {
         check_report(&repo)
     );
 }
+
+/// With its own `[lints]`, Clippy runs as the project's own `cargo clippy`, in its own
+/// `target`, and a path dependency's warnings, such as a vendored crate's, don't count.
+#[test]
+fn clippy_keeps_to_the_workspace_in_its_own_target() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("rust-vendored");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    repo.write("rustfmt.toml", "hard_tabs = false\n");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+         [dependencies]\nvendored = { path = \"vendor/vendored\" }\n\n\
+         [lints.clippy]\nall = \"warn\"\n",
+    );
+    repo.write(
+        "src/lib.rs",
+        "pub fn two() -> u32 {\n    vendored::two()\n}\n",
+    );
+    repo.write(
+        "vendor/vendored/Cargo.toml",
+        "[package]\nname = \"vendored\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write(
+        "vendor/vendored/src/lib.rs",
+        "pub fn two() -> u32 {\n    let unused = 1;\n    2\n}\n",
+    );
+    let locked = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&repo.path)
+        .output()
+        .expect("cargo is on the PATH, as `has` found");
+    assert!(locked.status.success(), "{}", stderr(&locked));
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    assert!(
+        report.contains("rust-clippy: pass (0 rule violation(s); the project's own levels)"),
+        "{report}"
+    );
+    assert!(repo.file("target/debug").is_dir(), "{report}");
+    assert!(!repo.file(".guardian/rust/target").exists(), "{report}");
+}

@@ -2,7 +2,8 @@
 //! commands run so that nothing of the project's changes.
 //!
 //! With a `Cargo.lock`, the tests run in the project with `--locked`, in its own `target`, as
-//! the project's own command would; Clippy builds in `.guardian/rust/target`. With no
+//! the project's own command would. So does Clippy at the project's own levels; with
+//! guardian's flags, it builds in `.guardian/rust/target`. With no
 //! `Cargo.lock`, cargo would write one, so every command runs in a copy of the workspace in
 //! `.guardian/rust/copy/`, which keeps the lock file it gets between runs.
 //!
@@ -27,6 +28,8 @@ pub struct Package {
     pub name: String,
     /// It has a `[lints]` table, or `lints.workspace = true`: its own Clippy levels.
     pub has_own_lints: bool,
+    /// Its `Cargo.toml`, from the workspace's root.
+    pub manifest: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,7 +65,7 @@ pub struct Place {
     pub directory: PathBuf,
     /// For the tests: None is the project's own target.
     pub test_target: Option<PathBuf>,
-    /// For Clippy, and anything else guardian builds for its own ends.
+    /// For Clippy with guardian's flags, which would rebuild the project's own Clippy output.
     pub lint_target: PathBuf,
 }
 
@@ -129,7 +132,7 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
         .as_array()
         .ok_or("cargo metadata gave no packages")?
         .iter()
-        .map(package)
+        .map(|package_value| package(package_value, &root))
         .collect::<Result<Vec<Package>, String>>()?;
     let manifest = read_manifest(&root.join("Cargo.toml"))?;
     let has_release_safe = manifest
@@ -145,14 +148,16 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
     })
 }
 
-fn package(value: &serde_json::Value) -> Result<Package, String> {
+fn package(value: &serde_json::Value, root: &Path) -> Result<Package, String> {
     let name = value["name"].as_str().ok_or("a package with no name")?;
     let manifest = value["manifest_path"]
         .as_str()
         .ok_or("a package with no manifest")?;
+    let path = Path::new(manifest);
     Ok(Package {
         name: name.to_owned(),
-        has_own_lints: read_manifest(Path::new(manifest))?.contains_key("lints"),
+        has_own_lints: read_manifest(path)?.contains_key("lints"),
+        manifest: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
     })
 }
 
