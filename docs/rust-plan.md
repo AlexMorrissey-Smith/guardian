@@ -378,6 +378,21 @@ What the next phases need to know:
 - **New:** `ignore` in `guardian.toml`, for `tests/fixtures`, `fuzz/seeds` and `templates` (whose `Cargo.toml` has placeholders, and which `init_rust_passes_its_own_check` checks as written), tested in `lint_leaves_ignored_folders_out`.
 - **Not done:** guardian has no `release-safe` profile; its `release` profile already keeps overflow checks and debug assertions, so `rust-test-release-safe` is skipped. Clippy's 923 suggestions are advice and weren't acted on.
 
+**Phase 5 is done** (20 December 2026), on `rust-phase-5`. Against its "done when":
+
+- **A test workspace's cross-file recursion and 8 KB array** are reported with their real lines, with and without a `Cargo.lock` (`callgraph_reads_rust_builds`).
+- **`guardian callgraph` on guardian** covers 3 programs and 3,210 functions, and finds one S14: a 1,344-byte array in a test. It takes 0.6 s with nothing changed, about 17 s after an edit, of which 2 s is guardian's and the rest cargo's, and 47 s cold. All on a USB disk that reads 35 MB/s.
+- **Zig:** gui's `lint --advice .` is byte-identical, and `callgraph` is the same without instance numbers.
+
+What the next phases need to know:
+
+- **Programs** (`src/languages/rust/programs.rs`): each member's library, binaries and test targets, built by `cargo rustc --profile test` with `-C link-dead-code`, since rustc otherwise leaves out what the tests don't reach. The arguments also set the debug information and optimization, so the project's profile can't hide calls or lines.
+- **The IR is 420 MB** for guardian's library alone, so `digest.rs` keeps the 50 MB the graph reads and deletes the rest. It drops small stack slots and where a function's address is used, and there is no assembly: phase 9 needs all three, and a new number in the digest's first line.
+- **256 codegen units** are asked for, as one unit took 103 s to build. rustc then writes a file for each, and a unit that didn't change comes back with the same size and time, so its part of the digest is used again.
+- **rustc types every stack slot as bytes,** so an array is told by its variable's type in the debug information. One inside a struct, or in no variable, isn't counted.
+- **`#[derive]` on a type that contains itself** gives an R1 for each derived method that recurses, beside the lint's R1 on the type. One exception comment above the attribute covers them.
+- **Not run on `Alter`,** whose tests take 15 minutes to compile cold.
+
 **On `Alter`** (20 December 2026). Lint: 43,058 rule violations, matching the old version's counts, in 1.05 s; one file at the 99th percentile in 15.5 ms, the largest in 41.9 ms; with a baseline it passes. In 40 sampled findings, 6 were false: R2 took `std::array::from_fn` for `iter::from_fn` and a two-argument `repeat` helper for `iter::repeat`, R8 took an enum variant named `Any` for `std::any::Any`, and R1 took a local closure named like a function for a call to it. All four are fixed, with fixtures: a bare name is std's unless a `use` brings it from another module, a qualified one only under `iter` or `any`, `repeat` needs std's one argument, and a name a function binds isn't a call to another function. That took 394 findings away (R2 1,152 to 838, R8 572 to 508, R1 467 to 451); no other finding changed, and the lint costs 0.77% more instructions. `check` was too slow, for two reasons of guardian's, now fixed:
 
 - **Clippy built from cold for nothing:** every package has its own `[lints]`, so Clippy ran as the project's own `cargo clippy`, yet built in `.guardian/rust/target`: 12 min 24 s. Without guardian's flags it now builds in the project's `target`, as the tests do: 121 s the first time, 0.93 s warm.

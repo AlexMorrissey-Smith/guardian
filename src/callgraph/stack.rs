@@ -174,12 +174,12 @@ pub fn bounds(graph: &Graph<'_>, locations: &[Option<(String, usize)>]) -> Bound
         let entry = entry(graph, index, &is_ours);
         bounds.entries.extend(entry.map(|(kind, named)| Entry {
             kind,
-            name: functions[named].name.to_owned(),
+            name: names::shown(graph.language, functions[named].name),
             bytes: depths.depth[index],
         }));
     }
     bounds.deepest = deepest.map(|start| Chain {
-        start: functions[start].name.to_owned(),
+        start: names::shown(graph.language, functions[start].name),
         bytes: depths.depth[start],
         steps: depths.steps(graph, start),
     });
@@ -321,15 +321,13 @@ impl Depths {
                 break;
             };
             let function = &graph.module.functions[index];
+            let name = names::shown(graph.language, function.name);
             steps.push(match self.cycle[index] {
-                Some((1, bytes)) => {
-                    format!("{}, which calls itself ({bytes} bytes)", function.name)
-                }
+                Some((1, bytes)) => format!("{name}, which calls itself ({bytes} bytes)"),
                 Some((count, bytes)) => {
-                    let name = function.name;
                     format!("{name} in a cycle of {count} functions ({bytes} bytes)")
                 }
-                None => format!("{} ({} bytes)", function.name, function.frame_bytes),
+                None => format!("{name} ({} bytes)", function.frame_bytes),
             });
             cursor = self.next[index];
         }
@@ -416,9 +414,11 @@ define internal fastcc void @a.test.x() {
 ";
 
     fn found(ir: &str) -> (Bounds, Vec<Bytes>) {
-        let graph = Graph::new(Language::Zig, Module::read(ir, ""), |function| {
-            function.name.starts_with("a.")
-        });
+        let graph = Graph::new(
+            Language::Zig,
+            Module::read(ir, "", super::super::ir::Arrays::ByType),
+            |function| function.name.starts_with("a."),
+        );
         let locations: Vec<_> = graph
             .module
             .functions

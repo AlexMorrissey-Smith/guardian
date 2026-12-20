@@ -807,7 +807,7 @@ fn check_runs_a_rust_project() {
         "rust-fmt: pass",
         "rust-clippy: pass (0 rule violation(s); guardian's levels)",
         "src/lib.rs:1:4: R20 TODO comment",
-        "callgraph: skipped: the call graph isn't built for Rust yet",
+        "callgraph: pass (0 rule violation(s))",
         "mutate: skipped: mutation testing isn't built for Rust yet",
         "fuzz: skipped: fuzzing isn't built for Rust yet",
     ] {
@@ -873,6 +873,60 @@ fn rust_check_leaves_no_lock_file() {
     assert!(!repo.file("Cargo.lock").exists());
     assert!(!repo.file("target").exists());
     assert_eq!(git_status(&repo), "");
+}
+
+/// Recursion that leaves a file and comes back is found in a Rust build, and so is a large
+/// stack array in a function that nothing calls, each on its own line. An edit is seen, and the
+/// project's own build is untouched, with and without a `Cargo.lock`.
+#[test]
+fn callgraph_reads_rust_builds() {
+    if !has("cargo") {
+        return;
+    }
+    let library = "mod other;\n\npub fn even(n: u32) -> bool {\n    \
+                   if n == 0 { true } else { other::odd(n - 1) }\n}\n\n\
+                   pub fn large() -> u8 {\n    let bytes = [7u8; 8192];\n    \
+                   std::hint::black_box(&bytes)[3]\n}\n";
+    let odd = "pub fn odd(n: u32) -> bool {\n    \
+               if n == 0 { false } else { crate::even(n - 1) }\n}\n";
+    let repo = cargo_repo("rust-callgraph", library);
+    repo.write("src/other.rs", odd);
+    repo.commit();
+    for is_locked in [false, true] {
+        if is_locked {
+            let mut lock = Command::new("cargo");
+            lock.args(["generate-lockfile", "--offline"]);
+            let locked = lock.current_dir(&repo.path).output();
+            assert!(locked.is_ok_and(|output| output.status.success()));
+            repo.commit();
+        }
+        // The second run has nothing to build, and reads what the first one kept.
+        for _ in 0..2 {
+            let found = repo.guardian(&["callgraph"]);
+            let text = String::from_utf8_lossy(&found.stdout).into_owned();
+            assert_eq!(found.status.code(), Some(1), "{text}");
+            let line = text
+                .lines()
+                .find(|line| line.starts_with("src/lib.rs:3:1: R1 "));
+            assert!(
+                line.is_some_and(|line| line.contains("::other::odd")),
+                "{text}"
+            );
+            assert!(text.contains("src/other.rs:1:1: R1 "), "{text}");
+            assert!(text.contains("src/lib.rs:7:1: R3 "), "{text}");
+            assert!(text.contains("a 8192-byte array"), "{text}");
+        }
+        assert!(!repo.file("target").exists());
+        assert_eq!(git_status(&repo), "");
+    }
+    repo.write(
+        "src/other.rs",
+        "pub fn odd(n: u32) -> bool {\n    n % 2 == 1\n}\n",
+    );
+    let fixed = repo.guardian(&["callgraph"]);
+    let text = String::from_utf8_lossy(&fixed.stdout).into_owned();
+    assert!(!text.contains("R1"), "{text}");
+    assert!(text.contains("src/lib.rs:7:1: R3 "), "{text}");
 }
 
 /// In a workspace where one package's tests already fail, `check` still runs every package's

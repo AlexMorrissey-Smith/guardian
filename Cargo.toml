@@ -8,6 +8,7 @@ description = "Power of Ten rules for Zig and Rust: one analyser, run on any sou
 [dependencies]
 proc-macro2 = { version = "1.0.107", default-features = false, features = ["span-locations"] }
 quote = { version = "1.0.47", default-features = false }
+rustc-demangle = "0.1.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 syn = { version = "3", default-features = false, features = [

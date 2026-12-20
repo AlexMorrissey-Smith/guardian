@@ -7,9 +7,11 @@
 pub mod cargo;
 mod checks;
 pub mod clippy;
+pub mod digest;
 mod errors;
 mod expressions;
 mod lexer;
+pub mod programs;
 mod visitor;
 
 pub use lexer::{comments, nesting};

@@ -30,6 +30,30 @@ pub struct Function<'a> {
     pub mentions: Vec<&'a str>,
     /// The calls it makes through a pointer.
     pub indirect: Vec<PointerCall>,
+    /// Its stack slots and their sizes, and the debug variable each holds, where arrays are
+    /// told by their variables.
+    slots: Vec<(&'a str, u64)>,
+    declared: Vec<(&'a str, u32)>,
+}
+
+/// How a stack array is told from other stack slots.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Arrays {
+    /// By the slot's type: Zig gives each slot the type of what it holds.
+    #[default]
+    ByType,
+    /// By the type of the variable the debug information puts in it. rustc gives every slot
+    /// a byte array's type, `[16 x i8]`, whatever it holds.
+    ByVariable,
+}
+
+impl Arrays {
+    pub fn of(language: crate::registry::Language) -> Arrays {
+        match language {
+            crate::registry::Language::Zig => Arrays::ByType,
+            crate::registry::Language::Rust => Arrays::ByVariable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +109,7 @@ pub struct Module<'a> {
     pub globals: HashMap<&'a str, Vec<&'a str>>,
     /// Functions given to `pthread_create`.
     pub threads: HashSet<&'a str>,
+    arrays: Arrays,
 }
 
 /// One module's debug metadata, which numbers from `!0` in every module.
@@ -94,11 +119,18 @@ struct Metadata {
     subprograms: HashMap<u32, (u32, usize)>,
     /// File metadata: the absolute path.
     files: HashMap<u32, String>,
+    /// Local variable metadata: its type's metadata ID.
+    variables: HashMap<u32, u32>,
+    /// The metadata IDs of array types.
+    array_types: HashSet<u32>,
 }
 
 impl<'a> Module<'a> {
-    pub fn read(ir: &'a str, assembly: &str) -> Module<'a> {
-        let mut module = Module::default();
+    pub fn read(ir: &'a str, assembly: &str, arrays: Arrays) -> Module<'a> {
+        let mut module = Module {
+            arrays,
+            ..Module::default()
+        };
         let mut metadata = Metadata::default();
         let mut types = Types::default();
         // Named types come first in what the compiler writes, but nothing promises it.
@@ -138,8 +170,34 @@ impl<'a> Module<'a> {
                 place.and_then(|&(file, line)| Some((metadata.files.get(&file)?.clone(), line)));
             let real = frames.get(function.name).copied().unwrap_or(0);
             function.frame_bytes = function.frame_bytes.max(real);
+            for &(register, variable) in &function.declared {
+                let is_array = metadata
+                    .variables
+                    .get(&variable)
+                    .is_some_and(|kind| metadata.array_types.contains(kind));
+                let slot = function.slots.iter().find(|slot| slot.0 == register);
+                if let Some(&(_, bytes)) = slot.filter(|_| is_array) {
+                    function.largest_array_bytes = function.largest_array_bytes.max(bytes);
+                }
+            }
+            function.slots = Vec::new();
+            function.declared = Vec::new();
         }
         module
+    }
+
+    /// Adds another module of the same program. Its calls into this one are by name.
+    pub fn join(&mut self, other: Module<'a>) {
+        self.functions.extend(other.functions);
+        for (name, addresses) in other.globals {
+            self.globals.entry(name).or_default().extend(addresses);
+        }
+        for (name, taken) in other.taken {
+            let joined = self.taken.entry(name).or_default();
+            joined.offsets.extend(taken.offsets);
+            joined.anywhere |= taken.anywhere;
+        }
+        self.threads.extend(other.threads);
     }
 
     fn take_anywhere(&mut self, text: &'a str) {
@@ -212,6 +270,29 @@ impl<'a> Module<'a> {
         }
     }
 
+    /// A stack slot: what it adds to the frame, and whether it is an array.
+    fn read_slot(
+        &self,
+        line: &'a str,
+        type_text: &'a str,
+        function: &mut Function<'a>,
+        types: &mut Types<'a>,
+    ) {
+        let bytes = types.layout(type_text, 0).map_or(0, |layout| layout.bytes);
+        function.frame_bytes = function.frame_bytes.saturating_add(bytes);
+        match self.arrays {
+            Arrays::ByType if type_text.starts_with('[') => {
+                function.largest_array_bytes = function.largest_array_bytes.max(bytes);
+            }
+            Arrays::ByType => {}
+            Arrays::ByVariable => {
+                if let Some((register, _)) = line.trim_start().split_once(" = ") {
+                    function.slots.push((register, bytes));
+                }
+            }
+        }
+    }
+
     fn read_instruction(
         &mut self,
         line: &'a str,
@@ -225,12 +306,13 @@ impl<'a> Module<'a> {
             registers.insert(name, register);
         }
         if let Some((_, type_text)) = line.split_once("= alloca ") {
-            let type_text = split(type_text, ',')[0];
-            let bytes = types.layout(type_text, 0).map_or(0, |layout| layout.bytes);
-            function.frame_bytes = function.frame_bytes.saturating_add(bytes);
-            if type_text.starts_with('[') {
-                function.largest_array_bytes = function.largest_array_bytes.max(bytes);
-            }
+            self.read_slot(line, split(type_text, ',')[0], function, types);
+            return;
+        }
+        if self.arrays == Arrays::ByVariable
+            && let Some(declared) = declared_variable(line)
+        {
+            function.declared.push(declared);
             return;
         }
         let Some((before, call)) = call_text(line) else {
@@ -451,10 +533,33 @@ fn leading_number(text: &str) -> Option<u32> {
     text[..end].parse().ok()
 }
 
+/// The stack slot and the variable a debug declaration puts in it, in either of LLVM's forms:
+/// `#dbg_declare(ptr %a, !12, ...)` and `call void @llvm.dbg.declare(metadata ptr %a,
+/// metadata !12, ...)`.
+fn declared_variable(line: &str) -> Option<(&str, u32)> {
+    let text = line.trim_start();
+    let rest = text
+        .strip_prefix("#dbg_declare(ptr ")
+        .or_else(|| text.strip_prefix("call void @llvm.dbg.declare(metadata ptr "))?;
+    let (register, after) = rest.split_once(", ")?;
+    let after = after.strip_prefix("metadata ").unwrap_or(after);
+    Some((register, leading_number(after.strip_prefix('!')?)?))
+}
+
 fn parse_metadata(line: &str, metadata: &mut Metadata) {
     let Some(id) = leading_number(&line[1..]) else {
         return;
     };
+    if line.contains("= !DILocalVariable(") {
+        if let Some(kind) = parse_reference(line, "type: !") {
+            metadata.variables.insert(id, kind);
+        }
+        return;
+    }
+    if line.contains("!DICompositeType(tag: DW_TAG_array_type") {
+        metadata.array_types.insert(id);
+        return;
+    }
     if line.contains("= distinct !DISubprogram(") {
         let file = parse_reference(line, "file: !");
         let number =
@@ -722,7 +827,7 @@ define void @caller(ptr %0) {
   call void %5()
 }
 ";
-        let module = Module::read(ir, "");
+        let module = Module::read(ir, "", Arrays::ByType);
         let calls = &module.functions[0].indirect;
         assert_eq!(calls[0].offsets, Some([16, 16]));
         assert_eq!(calls[1].offsets, None);
@@ -740,7 +845,7 @@ define void @caller(ptr %0) {
         let ir = "define void @a() !dbg !1 {\n}\n\
             !1 = distinct !DISubprogram(name: \"a\", file: !2, line: 3)\n\
             !2 = !DIFile(filename: \"src/a.zig\", directory: \"/p\")\n";
-        let module = Module::read(ir, "");
+        let module = Module::read(ir, "", Arrays::ByType);
         let source = Some(("/p/src/a.zig".to_owned(), 3));
         assert_eq!(module.functions[0].source, source);
     }

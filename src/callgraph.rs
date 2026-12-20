@@ -75,7 +75,7 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
-    let programs = crate::languages::programs(language, build_root)?;
+    let programs = crate::languages::programs(language, &project.root, build_root)?;
     let numbers: Vec<String> = (0..programs.len())
         .map(|number| number.to_string())
         .collect();
@@ -107,22 +107,35 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
     if failures.len() == programs.len() {
         return Err(failures.join("\n"));
     }
+    let compiled = programs.len() - failures.len();
+    Ok(Outcome {
+        files: tidy(language, project, findings),
+        chain: summary(language, &failures, bounds, compiled),
+    })
+}
+
+/// What failed to build, what the call graph covers, and the stack bounds.
+fn summary(language: Language, failures: &[String], bounds: Bounds, compiled: usize) -> String {
     let mut chain = String::new();
-    for failure in &failures {
+    for failure in failures {
         append(
             &mut chain,
             format_args!("callgraph doesn't cover {failure}\n"),
         );
     }
-    let compiled = programs.len() - failures.len();
-    chain.push_str(&bounds.text(compiled));
-    Ok(Outcome {
-        files: tidy(language, project, findings),
-        chain,
-    })
+    let text = bounds.text(compiled);
+    match language {
+        Language::Zig => chain.push_str(&text),
+        // Without LTO a program only declares what it calls in other crates, std's included,
+        // so a bound from it would be too low. Only what it covers is said.
+        Language::Rust => {
+            chain.push_str(text.lines().next().unwrap_or_default());
+            chain.push_str("\nstack bounds aren't built for Rust yet\n");
+        }
+    }
+    chain
 }
 
-/// Both files are tens of megabytes, so they're deleted as soon as they're read.
 fn analyse_program(
     language: Language,
     program: &Program,
@@ -131,16 +144,13 @@ fn analyse_program(
     limits: &Limits,
     project: &Project,
 ) -> Result<(Findings, Bounds), String> {
-    let (ir, assembly) = (output.with_extension("ll"), output.with_extension("s"));
-    program.emit(build_root, &ir, &assembly)?;
-    let read = |path: &Path| {
-        let text = std::fs::read_to_string(path);
-        let text = text.map_err(|error| format!("{}: {error}", path.display()))?;
-        std::fs::remove_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Ok::<String, String>(text)
-    };
-    let (ir, assembly) = (read(&ir)?, read(&assembly)?);
-    let graph = Graph::new(language, Module::read(&ir, &assembly), |function| {
+    let compiled = program.compile(build_root, output)?;
+    let arrays = ir::Arrays::of(language);
+    let mut module = Module::default();
+    for text in compiled.modules(language) {
+        module.join(Module::read(text, &compiled.assembly, arrays));
+    }
+    let graph = Graph::new(language, module, |function| {
         location(language, function, project).is_some()
     });
     Ok(analyse(&graph, limits, project))
@@ -261,7 +271,11 @@ fn pointed_to<'a>(
 /// Parses IR and analyses its call graph without a project: the number of functions, and
 /// how many lie on a cycle. What the fuzz targets exercise, since a project would read files.
 pub fn shape(ir: &str) -> (usize, usize) {
-    let graph = Graph::new(Language::Zig, Module::read(ir, ir), |_| true);
+    let graph = Graph::new(
+        Language::Zig,
+        Module::read(ir, ir, ir::Arrays::ByType),
+        |_| true,
+    );
     let count = graph.module.functions.len();
     assert_eq!(graph.calls.len(), count);
     assert!(
@@ -301,7 +315,7 @@ fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, 
         // A generic function's instances share one short name: each name counts once.
         let mut names: Vec<String> = Vec::with_capacity(component.len());
         for &member in component {
-            let name = functions[member].name.to_owned();
+            let name = names::shown(graph.language, functions[member].name);
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -314,7 +328,7 @@ fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, 
         let cycle = format!("{count} function(s): {}", names.join(", "));
         for &member in component {
             if let Some((path, line)) = &locations[member] {
-                let name = functions[member].name;
+                let name = names::shown(graph.language, functions[member].name);
                 let message = format!("{name} is recursive (a cycle of {cycle})");
                 add(path, Finding::at("R1", *line, 1, message));
             }
@@ -328,7 +342,8 @@ fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, 
             continue;
         };
         let id = if bytes >= maximum { "R3" } else { "S14" };
-        let message = format!("{} puts a {bytes}-byte array on the stack", function.name);
+        let name = names::shown(graph.language, function.name);
+        let message = format!("{name} puts a {bytes}-byte array on the stack");
         add(path, Finding::at(id, *line, 1, message));
     }
     (findings, stack::bounds(graph, &locations))
@@ -423,7 +438,11 @@ define void @c() !dbg !3 {
   call void %1(ptr @a)
 }
 ";
-        let graph = Graph::new(Language::Zig, Module::read(ir, ""), |_| true);
+        let graph = Graph::new(
+            Language::Zig,
+            Module::read(ir, "", ir::Arrays::ByType),
+            |_| true,
+        );
         assert_eq!(graph.module.functions.len(), 3);
         assert_eq!(graph.module.functions[1].largest_array_bytes, 2048);
         assert_eq!(graph::in_cycles(&graph.calls), [true, true, false]);

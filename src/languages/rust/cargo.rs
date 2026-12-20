@@ -14,6 +14,8 @@ use std::process::Command;
 
 /// Where guardian's own builds go, inside the project.
 pub const TARGET: &str = ".guardian/rust/target";
+/// Where the call graph's builds go.
+const IR_TARGET: &str = ".guardian/rust/ir-target";
 /// Where a workspace with no `Cargo.lock` is copied to.
 const COPIES: &str = ".guardian/rust/copy";
 /// More files than this in one workspace is more than guardian copies.
@@ -30,6 +32,33 @@ pub struct Package {
     pub has_own_lints: bool,
     /// Its `Cargo.toml`, from the workspace's root.
     pub manifest: PathBuf,
+    /// What it compiles to that holds its code: its library, binaries and test targets.
+    pub targets: Vec<Target>,
+}
+
+/// One of a package's targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub kind: TargetKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Library,
+    Binary,
+    Test,
+}
+
+impl TargetKind {
+    /// What `cargo rustc` selects it with, before its name; a library takes no name.
+    pub fn flag(self) -> &'static str {
+        match self {
+            TargetKind::Library => "--lib",
+            TargetKind::Binary => "--bin",
+            TargetKind::Test => "--test",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +70,8 @@ pub struct Workspace {
     pub is_workspace: bool,
     pub has_release_safe: bool,
     pub has_lock: bool,
+    /// Where cargo builds it: `CARGO_TARGET_DIR`, `build.target-dir` or `target`.
+    pub target_directory: PathBuf,
 }
 
 impl Workspace {
@@ -67,6 +98,8 @@ pub struct Place {
     pub test_target: Option<PathBuf>,
     /// For Clippy with guardian's flags, which would rebuild the project's own Clippy output.
     pub lint_target: PathBuf,
+    /// For the call graph, whose arguments for rustc would rebuild the project's own crates.
+    pub ir_target: PathBuf,
 }
 
 /// A workspace, and where its commands run.
@@ -92,11 +125,13 @@ impl Build {
 pub fn prepare(project_root: &Path, build_root: &Path) -> Result<Build, String> {
     let workspace = workspace(build_root)?;
     let lint_target = project_root.join(TARGET);
+    let ir_target = project_root.join(IR_TARGET);
     let place = if workspace.has_lock {
         Place {
             directory: workspace.root.clone(),
             test_target: None,
             lint_target,
+            ir_target,
         }
     } else {
         let directory = copy(project_root, &workspace.root)?;
@@ -104,6 +139,7 @@ pub fn prepare(project_root: &Path, build_root: &Path) -> Result<Build, String> 
             directory,
             test_target: Some(lint_target.clone()),
             lint_target,
+            ir_target,
         }
     };
     Ok(Build { workspace, place })
@@ -134,6 +170,9 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
         .iter()
         .map(|package_value| package(package_value, &root))
         .collect::<Result<Vec<Package>, String>>()?;
+    let target_directory = metadata["target_directory"]
+        .as_str()
+        .map_or_else(|| root.join("target"), PathBuf::from);
     let manifest = read_manifest(&root.join("Cargo.toml"))?;
     let has_release_safe = manifest
         .get("profile")
@@ -145,6 +184,7 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
         has_release_safe,
         root,
         packages,
+        target_directory,
     })
 }
 
@@ -154,10 +194,30 @@ fn package(value: &serde_json::Value, root: &Path) -> Result<Package, String> {
         .as_str()
         .ok_or("a package with no manifest")?;
     let path = Path::new(manifest);
+    let listed = value["targets"].as_array().map_or(&[][..], Vec::as_slice);
     Ok(Package {
         name: name.to_owned(),
         has_own_lints: read_manifest(path)?.contains_key("lints"),
         manifest: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+        targets: listed.iter().filter_map(target).collect(),
+    })
+}
+
+/// A target that holds the package's code, or None for examples, benchmarks and build scripts.
+/// Every kind of library is the one library: `cargo rustc --lib` builds it.
+pub fn target(value: &serde_json::Value) -> Option<Target> {
+    let kinds = value["kind"].as_array()?;
+    let kind = kinds.iter().find_map(|kind| match kind.as_str()? {
+        "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro" => {
+            Some(TargetKind::Library)
+        }
+        "bin" => Some(TargetKind::Binary),
+        "test" => Some(TargetKind::Test),
+        _ => None,
+    })?;
+    Some(Target {
+        kind,
+        name: value["name"].as_str()?.to_owned(),
     })
 }
 

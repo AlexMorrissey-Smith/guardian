@@ -125,6 +125,7 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
     };
     match language_of_build(build_root, &Language::ALL) {
         Some(Language::Zig) => Ok(Language::Zig),
+        Some(Language::Rust) if step == Step::CallGraph => Ok(Language::Rust),
         Some(Language::Rust) => Err(format!("{name} isn't built for Rust yet")),
         None => Err(format!(
             "no build.zig, src/root.zig or src/main.zig in {}, so {name} can't run",
@@ -197,37 +198,83 @@ pub fn has_tests(language: Language, text: &str) -> bool {
 #[derive(Debug)]
 pub enum Program {
     Zig(zig::programs::Program),
+    Rust(rust::programs::Program),
 }
 
 impl Program {
     pub fn name(&self) -> &str {
         match self {
             Program::Zig(program) => &program.name,
+            Program::Rust(program) => &program.name,
         }
     }
 
-    /// Compiles it from `root` to LLVM IR and assembly, without changing what the project's own
-    /// builds use.
-    pub fn emit(
+    /// Compiles it from `root`, without changing what the project's own builds use. What is
+    /// written on the way is named after `output`.
+    pub fn compile(
         &self,
         root: &std::path::Path,
-        ir: &std::path::Path,
-        assembly: &std::path::Path,
-    ) -> Result<(), String> {
+        output: &std::path::Path,
+    ) -> Result<Compiled, String> {
         match self {
-            Program::Zig(program) => program.emit(root, ir, assembly),
+            Program::Zig(program) => {
+                let (ir, assembly) = (output.with_extension("ll"), output.with_extension("s"));
+                program.emit(root, &ir, &assembly)?;
+                // Both are tens of megabytes, so they're deleted as soon as they're read.
+                let read = |path: &std::path::Path| {
+                    let text = std::fs::read_to_string(path);
+                    let text = text.map_err(|error| format!("{}: {error}", path.display()))?;
+                    std::fs::remove_file(path)
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                    Ok::<String, String>(text)
+                };
+                Ok(Compiled {
+                    ir: read(&ir)?,
+                    assembly: read(&assembly)?,
+                })
+            }
+            Program::Rust(program) => Ok(Compiled {
+                ir: program.ir()?,
+                assembly: String::new(),
+            }),
+        }
+    }
+}
+
+/// What a program compiles to.
+#[derive(Debug)]
+pub struct Compiled {
+    /// Its LLVM IR, of one module or several: [`Compiled::modules`].
+    ir: String,
+    /// Its assembly, or nothing where no stack bound is worked out from it.
+    pub assembly: String,
+}
+
+impl Compiled {
+    /// Each module's IR. rustc makes a program of many, and each numbers its metadata anew.
+    pub fn modules(&self, language: Language) -> Vec<&str> {
+        match language {
+            Language::Zig => vec![&self.ir],
+            Language::Rust => rust::digest::parts(&self.ir),
         }
     }
 }
 
 /// The programs that the project's tests are made from, for the call graph.
-pub fn programs(language: Language, root: &std::path::Path) -> Result<Vec<Program>, String> {
+pub fn programs(
+    language: Language,
+    project_root: &std::path::Path,
+    root: &std::path::Path,
+) -> Result<Vec<Program>, String> {
     match language {
         Language::Zig => {
             let programs = zig::programs::programs(root)?;
             Ok(programs.into_iter().map(Program::Zig).collect())
         }
-        Language::Rust => Err("the call graph isn't built for Rust yet".to_owned()),
+        Language::Rust => {
+            let programs = rust::programs::programs(project_root, root)?;
+            Ok(programs.into_iter().map(Program::Rust).collect())
+        }
     }
 }
 
