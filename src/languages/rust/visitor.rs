@@ -63,10 +63,19 @@ const INTERIOR_MUTABLE_TYPES: [&str; 9] = [
     "Mutex",
     "RwLock",
 ];
-/// R2: iterators with no end, unless a `.take(LIMIT)` bounds them.
-const ENDLESS_ITERATOR_FUNCTIONS: [&str; 4] = ["repeat", "repeat_with", "from_fn", "successors"];
+/// R2: iterators with no end, unless a `.take(LIMIT)` bounds them: std's, from `std::iter`,
+/// each with the number of arguments it takes. A `repeat` with two isn't std's.
+const ENDLESS_ITERATOR_FUNCTIONS: [(&str, usize); 4] = [
+    ("repeat", 1),
+    ("repeat_with", 1),
+    ("from_fn", 1),
+    ("successors", 2),
+];
 /// R2: channels with no capacity. `std::sync::mpsc::channel()` takes no capacity argument.
 const UNBOUNDED_CHANNELS: [&str; 2] = ["unbounded_channel", "unbounded"];
+/// More nested groups in one `use` than any real file has.
+const USE_TREES_MAX: usize = 100_000;
+/// R8: std's reflection, from `std::any`.
 const REFLECTION_NAMES: [&str; 4] = ["Any", "TypeId", "type_name", "type_name_of_val"];
 /// S7: adjacent parameters of one of these types are easy to swap at the call site.
 const SWAPPABLE_TYPES: [&str; 13] = [
@@ -107,6 +116,9 @@ struct Frame {
     assertion_count: u32,
     /// The function's name qualified by module and impl type, like `queue::Queue::push`.
     key: String,
+    /// The names its parameters, `let`s, closures and patterns bind so far. A call to one, such
+    /// as a closure in `let run = |x| ...`, isn't a call to a function of that name (R1).
+    locals: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -143,6 +155,10 @@ pub struct Visitor {
     unproven_unreachable: Vec<Place>,
     /// Calls between functions, keyed by qualified name (see `Frame::key`), for R1.
     calls: BTreeMap<String, CallSite>,
+    /// Each name a `use` brings in, with the module it comes from: `repeat` from
+    /// `use app::fuzz::repeat` comes from `fuzz`. A bare `repeat` or `Any` is std's unless this
+    /// says it is another module's (R2, R8).
+    imported_from: BTreeMap<String, String>,
     findings: Vec<Finding>,
 }
 
@@ -244,6 +260,7 @@ impl Visitor {
             is_test,
             assertion_count: 0,
             key,
+            locals: BTreeSet::new(),
         });
     }
 
@@ -343,6 +360,14 @@ impl Visitor {
     /// see, so they give `None`.
     fn resolve_call(&self, segments: &[String]) -> Option<String> {
         match segments {
+            [name]
+                if self
+                    .frames
+                    .last()
+                    .is_some_and(|frame| frame.locals.contains(name)) =>
+            {
+                None
+            }
             [name] => Some(self.qualify(None, name)),
             [owner, name] if owner == "Self" => {
                 let impl_type = self.impl_types.last()?;
@@ -352,6 +377,41 @@ impl Visitor {
                 Some(self.qualify(Some(owner), name))
             }
             _ => None,
+        }
+    }
+
+    /// Whether `name`, called as `owner::name` or bare, is the one from std's `module`: its
+    /// owner is that module, or it has none and no `use` brings it from another module.
+    fn is_std(&self, owner: Option<&str>, name: &str, module: &str) -> bool {
+        match owner {
+            Some(owner) => owner == module,
+            None => self
+                .imported_from
+                .get(name)
+                .is_none_or(|from| from == module),
+        }
+    }
+
+    /// Records the names a `use` tree brings in, under `parent`, the last module named so far.
+    fn record_use(&mut self, root: &syn::UseTree, root_parent: &str) {
+        let mut pending = vec![(root, root_parent.to_owned())];
+        for _ in 0..USE_TREES_MAX {
+            let Some((tree, parent)) = pending.pop() else {
+                return;
+            };
+            match tree {
+                syn::UseTree::Path(path) => pending.push((&path.tree, path.ident.to_string())),
+                syn::UseTree::Name(name) => {
+                    self.imported_from.insert(name.ident.to_string(), parent);
+                }
+                syn::UseTree::Rename(rename) => {
+                    self.imported_from.insert(rename.rename.to_string(), parent);
+                }
+                syn::UseTree::Group(group) => {
+                    pending.extend(group.items.iter().map(|item| (item, parent.clone())));
+                }
+                syn::UseTree::Glob(_) => {}
+            }
         }
     }
 
@@ -385,7 +445,10 @@ impl Visitor {
             let message = "unbounded channel; use a bounded one, like `mpsc::sync_channel(LIMIT)`";
             self.report(place, Check::R2, message);
         }
-        if ENDLESS_ITERATOR_FUNCTIONS.contains(&last) && self.take_depth == 0 {
+        if ENDLESS_ITERATOR_FUNCTIONS.contains(&(last, argument_count))
+            && self.is_std(owner, last, "iter")
+            && self.take_depth == 0
+        {
             let message = format!("`{last}` never ends; add `.take(LIMIT)`");
             self.report(place, Check::R2, message);
         }
@@ -725,10 +788,21 @@ impl<'ast> Visit<'ast> for Visitor {
     }
 
     fn visit_path(&mut self, node: &'ast syn::Path) {
-        let reflection = node
-            .segments
-            .iter()
-            .find(|segment| REFLECTION_NAMES.iter().any(|name| segment.ident == name));
+        // `Matching::Any`, a variant, isn't `std::any::Any`. Most paths name no reflection, so
+        // the names are compared in place, and only a match is looked at further.
+        let mut owner: Option<&syn::Ident> = None;
+        let mut reflection = None;
+        for segment in &node.segments {
+            let is_named = REFLECTION_NAMES.iter().any(|name| segment.ident == name);
+            if is_named {
+                let owner_name = owner.map(ToString::to_string);
+                if self.is_std(owner_name.as_deref(), &segment.ident.to_string(), "any") {
+                    reflection = Some(segment);
+                    break;
+                }
+            }
+            owner = Some(&segment.ident);
+        }
         if let Some(segment) = reflection {
             let message = format!("reflection: `{}`", segment.ident);
             self.report(place_of(segment.ident.span()), Check::R8, message);
@@ -790,8 +864,17 @@ impl<'ast> Visit<'ast> for Visitor {
         visit::visit_field(self, node);
     }
 
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        self.record_use(&node.tree, "");
+        visit::visit_item_use(self, node);
+    }
+
     fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-        self.check_name(place_of(node.ident.span()), &node.ident.to_string());
+        let name = node.ident.to_string();
+        if let Some(frame) = self.frames.last_mut() {
+            frame.locals.insert(name.clone());
+        }
+        self.check_name(place_of(node.ident.span()), &name);
         visit::visit_pat_ident(self, node);
     }
 }
