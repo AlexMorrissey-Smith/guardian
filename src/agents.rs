@@ -92,8 +92,8 @@ pub fn render(registry: &Registry, language: Language) -> Result<String, AgentsE
     let mut output = String::with_capacity(core.len() + own.len());
     output.push_str(core_document.preamble.trim());
     for (index, section) in core_document.sections.iter().enumerate() {
-        // A retired rule, such as R21, is left out, and a language can't add text to a
-        // rule it lacks.
+        // A rule the language lacks, such as R21 in Zig, is left out, and a language can't add
+        // text to one.
         let lacked = registry
             .find(section.key)
             .is_some_and(|entry| entry.checked_by(language).is_none());
@@ -546,7 +546,7 @@ mod tests {
         assert!(text.starts_with("# AGENTS.md: Rust engineering rules (guardian)"));
         assert!(text.contains("### R9: "));
         assert!(text.contains("#[expect(clippy::cast_possible_truncation"));
-        assert!(!text.contains("R21"));
+        assert!(text.contains("### R21: "));
         assert!(!text.contains("| S11"));
         assert!(text.contains("| S23"));
         assert!(!text.contains("{{"));

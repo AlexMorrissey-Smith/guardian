@@ -163,9 +163,7 @@ pub fn unfollowed_reason(language: Language) -> &'static str {
 /// Whether [`reached`] can tell for this language which files the build compiles.
 pub fn checks_reach(language: Language) -> bool {
     match language {
-        Language::Zig => true,
-        // Phase 8: Cargo's dependency files.
-        Language::Rust => false,
+        Language::Zig | Language::Rust => true,
     }
 }
 
@@ -178,7 +176,7 @@ pub fn reached(
 ) -> Option<std::collections::BTreeSet<String>> {
     match language {
         Language::Zig => zig::reach::reached(build_root, inside),
-        Language::Rust => None,
+        Language::Rust => rust::reach::reached(build_root, inside),
     }
 }
 
@@ -676,9 +674,9 @@ const ZIG_IDS: [&str; 34] = [
 ];
 
 #[cfg(test)]
-const RUST_IDS: [&str; 25] = [
+const RUST_IDS: [&str; 28] = [
     "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9", "R10", "R11", "R12", "R20", "S1", "S2",
-    "S3", "S4", "S6", "S7", "S8", "S9", "S10", "S16", "S17", "S18",
+    "S3", "S4", "S6", "S7", "S8", "S9", "S10", "S16", "S17", "S18", "S26", "S28", "S29",
 ];
 
 #[cfg(test)]

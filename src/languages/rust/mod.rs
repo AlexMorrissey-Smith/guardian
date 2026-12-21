@@ -13,8 +13,12 @@ mod errors;
 mod expressions;
 pub mod fuzz;
 mod lexer;
+mod loops;
 pub mod mutants;
 pub mod programs;
+pub mod reach;
+mod sources;
+mod tested;
 mod visitor;
 
 pub use lexer::{comments, nesting};
@@ -72,6 +76,14 @@ pub fn is_test_file(path: &str) -> bool {
         || name.ends_with("_tests.rs")
 }
 
+/// A build script, example or benchmark: a program by itself, which nothing tests (S28).
+fn is_program_file(path: &str) -> bool {
+    let mut folders = path.split('/').rev().skip(1);
+    path == "build.rs"
+        || path.ends_with("/build.rs")
+        || folders.any(|folder| folder == "examples" || folder == "benches")
+}
+
 /// The syntax checks for one file, or why it couldn't be parsed: code that is half-written,
 /// nested too deeply, or in syntax that isn't stable. Then only the checks that every language
 /// shares apply.
@@ -116,7 +128,11 @@ fn check_syntax(registry: &Registry, path: &str, text: &str) -> Result<Vec<Findi
         proof_words_min: usize::try_from(limits.proof_words_min).expect("a u32 fits in usize"),
         setup_prefixes: registry.language(Language::Rust).setup_prefixes.clone(),
     };
-    Ok(checks::check(&file, text, is_test_file(path), &settings))
+    let mut findings = checks::check(&file, text, is_test_file(path), &settings);
+    if is_program_file(path) {
+        findings.retain(|finding| finding.id != "S28");
+    }
+    Ok(findings)
 }
 
 #[cfg(test)]
@@ -143,5 +159,29 @@ mod tests {
         assert!(is_test_file("src/lint_tests.rs"));
         assert!(!is_test_file("src/lint.rs"));
         assert!(!is_test_file("src/contests.rs"));
+    }
+
+    #[test]
+    fn program_files_are_recognized_by_path() {
+        assert!(is_program_file("build.rs"));
+        assert!(is_program_file("crates/a/examples/tool/main.rs"));
+        assert!(is_program_file("benches/speed.rs"));
+        assert!(!is_program_file("src/rebuild.rs"));
+        assert!(!is_program_file("src/examples.rs"));
+        assert!(!is_program_file("src/examples"));
+    }
+
+    /// An example may read the clock (S28), but keeps its other findings.
+    #[test]
+    fn program_files_keep_other_findings() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let text = "fn f() {\n    loop {\n        std::time::Instant::now();\n    }\n}\n";
+        let ids = |path: &str| {
+            let found = check(&registry, path, text).expect("it parses");
+            let ids: Vec<&str> = found.iter().map(|finding| finding.id).collect();
+            ids.join(" ")
+        };
+        assert_eq!(ids("src/a.rs"), "R2 S28");
+        assert_eq!(ids("examples/a.rs"), "R2");
     }
 }

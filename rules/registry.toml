@@ -1,5 +1,5 @@
 # Every rule and suggestion guardian knows, for Zig and Rust. An ID keeps one meaning and is
-# never reused: a retired entry stays, with no `zig` or `rust` key. R21, R23, R26, S19, S21, S22,
+# never reused: a retired entry stays, with no `zig` or `rust` key. R23, R26, S19, S21, S22,
 # S24 and S25 were for languages guardian no longer checks.
 
 [limits]
@@ -31,7 +31,15 @@ format = "zig fmt ."
 
 [languages.rust]
 name = "Rust"
-setup_prefixes = ["new", "init", "with_capacity", "create", "setup", "build", "test"]
+setup_prefixes = [
+	"new",
+	"init",
+	"with_capacity",
+	"create",
+	"setup",
+	"build",
+	"test",
+]
 
 [languages.rust.commands]
 check = "guardian check"
@@ -66,6 +74,9 @@ warn = [
 	"clippy::todo",
 	"clippy::unimplemented",
 	"clippy::dbg_macro",
+	"clippy::undocumented_unsafe_blocks",
+	"clippy::multiple_unsafe_ops_per_block",
+	"unsafe_op_in_unsafe_fn",
 	"missing_debug_implementations",
 	"rust_2018_idioms",
 ]
@@ -86,7 +97,7 @@ advice = [
 	"clippy::indexing_slicing",
 ]
 # A lint missing from `ids` counts as R10: every check is clean.
-ids = { "unsafe_code" = "R9", "unused_must_use" = "R7", "clippy::unwrap_used" = "R7", "clippy::let_underscore_must_use" = "R7", "clippy::unused_result_ok" = "R7", "clippy::let_underscore_untyped" = "R7", "clippy::map_err_ignore" = "R7", "clippy::wildcard_enum_match_arm" = "R7", "clippy::large_stack_arrays" = "R3", "clippy::shadow_unrelated" = "R6", "clippy::borrowed_box" = "R9", "clippy::redundant_allocation" = "R9", "clippy::as_underscore" = "R16", "clippy::as_conversions" = "R16", "clippy::cast_possible_truncation" = "R16", "clippy::cast_sign_loss" = "R16", "clippy::cast_possible_wrap" = "R16", "clippy::cast_lossless" = "R16", "clippy::cast_precision_loss" = "R16", "clippy::todo" = "R20", "clippy::unimplemented" = "R20", "clippy::dbg_macro" = "R20", "clippy::fn_params_excessive_bools" = "R15", "clippy::large_types_passed_by_value" = "R19", "clippy::large_enum_variant" = "R19", "clippy::question_mark" = "S12", "clippy::integer_division" = "S5", "clippy::print_stdout" = "S13", "clippy::print_stderr" = "S13", "clippy::indexing_slicing" = "S23" }
+ids = { "unsafe_code" = "R9", "unsafe_op_in_unsafe_fn" = "R21", "clippy::undocumented_unsafe_blocks" = "R21", "clippy::multiple_unsafe_ops_per_block" = "R21", "unused_must_use" = "R7", "clippy::unwrap_used" = "R7", "clippy::let_underscore_must_use" = "R7", "clippy::unused_result_ok" = "R7", "clippy::let_underscore_untyped" = "R7", "clippy::map_err_ignore" = "R7", "clippy::wildcard_enum_match_arm" = "R7", "clippy::large_stack_arrays" = "R3", "clippy::shadow_unrelated" = "R6", "clippy::borrowed_box" = "R9", "clippy::redundant_allocation" = "R9", "clippy::as_underscore" = "R16", "clippy::as_conversions" = "R16", "clippy::cast_possible_truncation" = "R16", "clippy::cast_sign_loss" = "R16", "clippy::cast_possible_wrap" = "R16", "clippy::cast_lossless" = "R16", "clippy::cast_precision_loss" = "R16", "clippy::todo" = "R20", "clippy::unimplemented" = "R20", "clippy::dbg_macro" = "R20", "clippy::fn_params_excessive_bools" = "R15", "clippy::large_types_passed_by_value" = "R19", "clippy::large_enum_variant" = "R19", "clippy::question_mark" = "S12", "clippy::integer_division" = "S5", "clippy::print_stdout" = "S13", "clippy::print_stderr" = "S13", "clippy::indexing_slicing" = "S23" }
 
 # Written to a clippy.toml for the run, unless the project has its own.
 [languages.rust.lints.config]
@@ -187,7 +198,7 @@ tier = "breaks"
 title = "Tests pass in debug and safe builds; every check is clean"
 hint = "Run the full check and fix what it reports."
 zig = "`guardian check`; `lint`: files nothing imports, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety(false)`"
-rust = "`lint`: `#[expect]` with no rule in its reason; `guardian check`: tests, Clippy"
+rust = "`lint`: files no target reaches, tests that expect nothing, `#[ignore]` with no reason, `#[expect]` with no rule in its reason; `guardian check`: tests, Clippy"
 
 # TigerStyle.
 
@@ -296,6 +307,7 @@ kind = "rule"
 tier = "breaks"
 title = "No undefined behavior"
 hint = "Write the version whose behavior you are sure is defined."
+rust = "Clippy, in `unsafe` code an R9 exception allows; Miri; the compiler checks the rest"
 
 [[entries]]
 id = "R22"
@@ -593,6 +605,7 @@ title = "A `while` whose bound isn't clear"
 hint = "Loop over `0..limit`, or say in a comment or an assertion above it what ends it."
 protects = ["R2"]
 zig = "`lint`: a `while` that doesn't count, with no comment"
+rust = "`lint`: a `while` that doesn't count or go through an iterator, with no comment"
 
 [[entries]]
 id = "S27"
@@ -609,8 +622,10 @@ kind = "suggestion"
 tier = "structure"
 title = "A clock, random source or I/O that a test can't replace"
 hint = "Take an `std.Io`, or a random source, from the caller. A module for I/O says so in a file-wide exception."
+rust_hint = "Take the time, the random source, the path's contents or an `impl Read` from the caller. A module for I/O says so in a file-wide exception."
 protects = ["R10"]
 zig = "`lint`: `std.time` and `std.crypto.random` reads, system calls, outside `main`"
+rust = "`lint`: `Instant::now`, `rand`, `std::env`, `std::fs` and `std::net`, outside `main`"
 
 [[entries]]
 id = "S29"
@@ -620,6 +635,7 @@ title = "A round trip that no test makes"
 hint = "Test that decoding what was encoded gives it back, for random or fuzzed values."
 protects = ["R10"]
 zig = "`lint`: `encode`/`decode` and the like, in a file with tests"
+rust = "`lint`: `encode`/`decode` and the like, in a file with tests"
 
 [[entries]]
 id = "S30"

@@ -6,8 +6,8 @@
 
 use crate::finding::Finding;
 use crate::project::Project;
-use crate::registry::{Kind, Registry};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::registry::{Kind, Language, Registry};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 use std::path::Path;
 
@@ -80,7 +80,7 @@ pub fn render(
     cap: Option<usize>,
 ) -> Rendered {
     let mut rendered = Rendered::default();
-    let mut ids: BTreeSet<&'static str> = BTreeSet::new();
+    let mut ids = BTreeMap::new();
     let kinds: &[Kind] = match show {
         Show::Rules => &[Kind::Rule],
         Show::Suggestions => &[Kind::Suggestion],
@@ -90,19 +90,9 @@ pub fn render(
         let mut shown = 0;
         for file in files {
             if kind == Kind::Rule {
-                for note in &file.notes {
-                    append(&mut rendered.text, format_args!("{}: {note}\n", file.path));
-                }
-                if let Some(reason) = &file.unparsed {
-                    append(
-                        &mut rendered.text,
-                        format_args!(
-                            "{}: can't be parsed, so most rules weren't checked: {reason}\n",
-                            file.path
-                        ),
-                    );
-                }
+                write_notes(&mut rendered.text, file);
             }
+            let language = crate::languages::detect(&file.path);
             for finding in file
                 .findings
                 .iter()
@@ -114,7 +104,7 @@ pub fn render(
                 }
                 if cap.is_none_or(|cap| shown < cap) {
                     write_finding(&mut rendered.text, registry, &file.path, finding);
-                    ids.insert(finding.id);
+                    ids.entry(finding.id).or_insert(language);
                     shown += 1;
                 }
             }
@@ -133,6 +123,22 @@ pub fn render(
     }
     write_legend(&mut rendered.text, registry, &ids);
     rendered
+}
+
+/// What a file's findings don't say: its notes, and why it couldn't be parsed.
+fn write_notes(text: &mut String, file: &FileFindings) {
+    for note in &file.notes {
+        append(text, format_args!("{}: {note}\n", file.path));
+    }
+    if let Some(reason) = &file.unparsed {
+        append(
+            text,
+            format_args!(
+                "{}: can't be parsed, so most rules weren't checked: {reason}\n",
+                file.path
+            ),
+        );
+    }
 }
 
 /// Appends formatted text. Writing to a `String` can't fail: it only allocates.
@@ -156,13 +162,18 @@ fn write_finding(text: &mut String, registry: &Registry, path: &str, finding: &F
     append(text, format_args!(" {}\n", finding.message));
 }
 
-/// One line per ID shown: its title, and what to do instead.
-fn write_legend(text: &mut String, registry: &Registry, ids: &BTreeSet<&'static str>) {
-    for &id in ids {
+/// One line per ID shown: its title, and what to do instead, in the language of the first file
+/// it was shown for.
+fn write_legend(
+    text: &mut String,
+    registry: &Registry,
+    ids: &BTreeMap<&'static str, Option<Language>>,
+) {
+    for (&id, &language) in ids {
         if let Some(entry) = registry.find(id) {
             append(
                 text,
-                format_args!("  {id} {}: {}\n", entry.title, entry.hint),
+                format_args!("  {id} {}: {}\n", entry.title, entry.hint_for(language)),
             );
         }
     }
@@ -228,5 +239,34 @@ mod tests {
         assert_eq!(capped.rules, 2);
         assert!(capped.text.contains("... and 1 more"));
         assert!(!capped.text.contains(":9:"));
+    }
+
+    /// A file's notes, and why it wasn't parsed, come with the rules and not the suggestions.
+    #[test]
+    fn notes_come_with_the_rules() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let mut noted = files();
+        noted[0].notes.push("over the baseline".to_owned());
+        noted[0].unparsed = Some("line 2: no".to_owned());
+        let rules = render(&registry, &noted, Show::Rules, Some(2)).text;
+        assert!(rules.contains("src/a.zig: over the baseline\n"), "{rules}");
+        assert!(rules.contains("weren't checked: line 2: no\n"), "{rules}");
+        assert!(!rules.contains("more\n"), "{rules}");
+        let advice = render(&registry, &noted, Show::Suggestions, None).text;
+        assert!(!advice.contains("baseline"), "{advice}");
+    }
+
+    /// A hint written for Zig has another for Rust, chosen by the file.
+    #[test]
+    fn hints_are_in_the_files_language() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let hint = |path: &str| {
+            let mut found = files();
+            found[0].path = path.to_owned();
+            found[0].findings = vec![Finding::at("S28", 1, 1, "reads".to_owned())];
+            render(&registry, &found, Show::Both, None).text
+        };
+        assert!(hint("a.zig").contains("std.Io"));
+        assert!(!hint("a.rs").contains("std.Io"));
     }
 }

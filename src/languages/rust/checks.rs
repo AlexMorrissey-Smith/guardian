@@ -25,7 +25,8 @@ pub enum Check {
     R7,
     R8,
     R9,
-    /// An `#[expect]` whose reason doesn't name the rule it waives.
+    /// An `#[expect]` whose reason doesn't name the rule it waives, an `#[ignore]` with no
+    /// reason, and a test that expects nothing.
     R10,
     R12,
     /// R5's per-file assertion density: about the file, not a line.
@@ -42,6 +43,9 @@ pub enum Check {
     S16,
     S17,
     S18,
+    S26,
+    S28,
+    S29,
 }
 
 impl Check {
@@ -70,6 +74,9 @@ impl Check {
             Check::S16 => "S16",
             Check::S17 => "S17",
             Check::S18 => "S18",
+            Check::S26 => "S26",
+            Check::S28 => "S28",
+            Check::S29 => "S29",
         }
     }
 }
@@ -120,6 +127,7 @@ pub fn check(
     findings.extend(recursion_findings(&seen.calls));
     findings.extend(assertion_findings(&seen.functions, settings));
     findings.extend(super::errors::error_findings(file));
+    findings.extend(super::tested::findings(file, is_test_file));
     let lines: Vec<&str> = source.lines().collect();
     for &place in &seen.unproven_unreachable {
         if !has_proof_comment(&lines, place.line, settings.proof_words_min) {
@@ -133,6 +141,7 @@ pub fn check(
             });
         }
     }
+    findings.extend(loop_findings(&seen.unclear_loops, &lines));
     let spans: Vec<(u32, u32)> = seen
         .functions
         .iter()
@@ -186,7 +195,10 @@ fn convert(finding: Finding, spans: &[(u32, u32)], line_count: usize) -> crate::
         | Check::S10
         | Check::S16
         | Check::S17
-        | Check::S18 => {}
+        | Check::S18
+        | Check::S26
+        | Check::S28
+        | Check::S29 => {}
     }
     converted
 }
@@ -202,6 +214,24 @@ pub fn place_of(span: Span) -> Place {
         line: number(start.line).max(1),
         column: number(start.column + 1),
     }
+}
+
+/// S26: the loops with no comment, and no assertion on the line above, to say what ends them.
+fn loop_findings(loops: &[Place], lines: &[&str]) -> Vec<Finding> {
+    let is_asserted = |place: &Place| {
+        let above = usize::try_from(place.line).expect("a u32 fits in usize");
+        let above = above.checked_sub(2).and_then(|index| lines.get(index));
+        above.is_some_and(|line| line.trim_start().starts_with("assert"))
+    };
+    loops
+        .iter()
+        .filter(|place| !is_asserted(place) && !has_proof_comment(lines, place.line, 1))
+        .map(|&place| Finding {
+            place,
+            check: Check::S26,
+            message: "nothing here says what bounds this `while`".to_owned(),
+        })
+        .collect()
 }
 
 /// R1: a function that can reach itself through calls in this file.

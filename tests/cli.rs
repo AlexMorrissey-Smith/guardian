@@ -274,6 +274,30 @@ fn rust_projects_are_linted_when_they_say_so() {
     assert!(passed.status.success(), "{}", stdout(&passed));
 }
 
+/// A Rust file that no target reaches is found, in the package it belongs to, unless it says why.
+#[test]
+fn lint_finds_unreached_rust_files() {
+    let repo = Repo::new("rust-unreached");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n");
+    repo.write("a/Cargo.toml", "[package]\nname = \"a\"\n");
+    repo.write("a/src/lib.rs", "mod used;\n");
+    repo.write("a/src/used.rs", "");
+    repo.write("a/src/lost.rs", "#[test]\nfn f() {\n    assert!(g());\n}\n");
+    repo.write(
+        "a/src/kept.rs",
+        "//! R10 exception: an example for the docs.\n",
+    );
+    // In no package, so nothing can be said of it.
+    repo.write("scripts/a.rs", "");
+    let linted = repo.guardian(&["lint"]);
+    let text = stdout(&linted);
+    let expected = "a/src/lost.rs:1:1: R10 nothing the build compiles imports this file, so its \
+                    tests never run";
+    assert!(text.contains(expected), "{text}");
+    assert_eq!(text.matches(": R10 ").count(), 1, "{text}");
+}
+
 /// A Rust file that can't be parsed, as while it is half-written, gets a note and the checks
 /// that need no syntax tree. The note fails neither `lint` nor the edit hook; a rule does.
 #[test]

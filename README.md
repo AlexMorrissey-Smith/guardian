@@ -4,7 +4,7 @@ Power of Ten rules for Zig and Rust, with one analyser that runs on any source t
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So does `callgraph`, for recursion and stack arrays but not stack bounds. So do `mutate`, which builds once for each mutant, and `fuzz`. The combined mutation build and stack bounds aren't built for Rust yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
+**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So does `callgraph`, for recursion and stack arrays but not stack bounds. So do `mutate`, which builds most mutants into one program, and `fuzz`. Stack bounds aren't built for Rust yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
 
 ## Layout
 
@@ -45,6 +45,7 @@ cargo install --path .
 ### Checks that read more than one file
 
 - **Files the build doesn't reach (R10).** Zig compiles only what is imported, and says nothing about tests in a file that isn't. guardian follows imports from each `.zig` path in `build.zig` and the files it imports. It says nothing about a folder without a `build.zig`, or whose build looks for files itself or joins paths with `++`, and it can't tell an import that nothing uses. A file that something else builds, such as a script, has `//! R10 exception: <what builds it>`.
+- **The same for Rust.** From each target in `Cargo.toml`, and those Cargo finds by itself, guardian follows `mod`, and any string that names a `.rs` file or a folder: `#[path]`, `include!`, the cases a test hands to a compiler. `cfg` is ignored, so a file for another platform is reached. It says nothing about a package where a macro makes up module names, and doesn't see a file that only another package names by path.
 - **Approved exceptions.** In a project with a `docs/exceptions.md`, every exception comment for a rule must be in that list, by the file's path or its folder's. Suggestions need no row:
 
     ```text
@@ -246,6 +247,6 @@ cargo +nightly fuzz run zig_lint corpus/zig_lint seeds/zig_lint -- -max_total_ti
 
 ## Rule IDs
 
-An ID means one thing and is never reused. Rules are R1–R26 and suggestions S1–S32. Zig has no R21 (undefined behavior), R23 (headers) or R26 (SwiftUI views), and no S19 or S21–S25: those IDs belonged to languages guardian no longer checks, and stay retired.
+An ID means one thing and is never reused. Rules are R1–R26 and suggestions S1–S32. R23 (headers), R26 (SwiftUI views), S19, S21, S22, S24 and S25 belonged to languages guardian no longer checks, and stay retired. R21 (undefined behavior) and S23 (indexing that can panic) are for Rust only.
 
 S20, S31 and S32 follow ownership along each path of a function, and through calls into other files. They know no types, so they say nothing about what they can't resolve. `guardian lint` names each function that is too long, has too many paths or has a labelled switch, since ownership isn't checked there. The hook after each edit leaves S30 (unused declarations) out, as the next edit may use them.

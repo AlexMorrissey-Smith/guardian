@@ -411,11 +411,26 @@ What the next phases need to know:
 - **Fixed on the way:** with no `Cargo.lock`, the call graph emptied and refilled the copy that the tests were running in. Only files that differ are written now.
 - **Not run on `Alter`.**
 
-**Phase 7 is built** (22 December 2026), uncommitted. Each mutant site sits behind `crate::guardian_mutant::on(N)`, and `GUARDIAN_RUST_MUTANT` chooses one. The unchanged run of each test notes the switches it reaches in the file that `GUARDIAN_RUST_REACH` names, and each mutant then runs only in those tests, quickest first, each test alone. A mutant whose switch doesn't compile is blamed by the error's byte and built by itself. So is one in a package with a test that fails unchanged, and one that only a test failing at random catches.
+**Phase 7 is done** (22 December 2026), on `main`. Each mutant site sits behind `crate::guardian_mutant::on(N)`, and `GUARDIAN_RUST_MUTANT` chooses one. The unchanged run of each test notes the switches it reaches in the file that `GUARDIAN_RUST_REACH` names, and each mutant then runs only in those tests, quickest first, each test alone. A mutant whose switch doesn't compile is blamed by the error's byte and built by itself. So is one in a package with a test that fails unchanged, and one that only a test failing at random catches.
 
 - **Time.** `guardian check` on guardian took 3 min 18 s in all, against about 24 min before: mutate 1 min 44 s (was 23 min 46 s), with 127 mutants in one build and 6 alone. Fuzzing took 2 min 18 s (was 16 min 07 s). Its targets now run side by side, and they no longer share the cores with the mutants.
 - **The verdicts match one-by-one builds** on `src/git.rs`, 16 of 20 caught with the same 4 survivors, and on `mutate_tests_rust_functions`. They haven't been compared across all of `src`.
 - **Fixed on the way:** the table of switches reached was sized by how many mutants were left. After one was taken out, the highest number fell outside it and was never noted.
+
+**Phase 8 is done** (22 December 2026), on `rust-phase-8`, but for the checks inside `unsafe` code. Against its "done when":
+
+- **Fixtures** for each new check: `s26_while`, `s28_sources`, `s29_round_trips` and `r10_tests`. Unit tests in `loops.rs`, `sources.rs` and `reach.rs` pin the shapes, and `lint_finds_unreached_rust_files` runs the reach check from the command line.
+- **False reports,** read on `Alter`: of the 25 S28 and 14 S26 findings sampled last, none is false; of its 5 tests that expect nothing, one is, which only checks that hostile input is survived and doesn't say so in its name. The first version was much worse, and four changes came from reading it. A test named for not panicking, or ignored with a reason, is left alone (R10). A file or an address counts only when it is written out, since a test can choose one that the caller passes (S28: 1,653 to 635). A `while` that steps any variable its condition reads counts (S26: 431 to 369). A module for serde's `with` isn't an encoder (S29: 7 to 2).
+- **Unreached files:** none in `Alter`. Cargo's own dependency files list about 160 sources never compiled there on a Mac: 109 are declared by a `mod` for another platform, and the others are named by `#[path]` or a string, are targets of their own, or have no package.
+- **Speed:** all of `Alter` lints in 1.25 s, from 1.06 s (hyperfine, 8 runs), inside phase 2's 2 s. The edit hook lints one file and doesn't check reach.
+- **Every finding `Alter` had is unchanged,** and gui's `lint --advice .` is byte-identical.
+
+What differs from the plan:
+
+- **Reach reads `Cargo.toml` itself,** not `cargo metadata`, so nothing is kept in `.guardian/`.
+- **S30 isn't mapped.** `dead_code` fails `check` today as R10. S30 is a suggestion, so mapping it would let dead code pass.
+- **R21 is three lints,** at guardian's levels: `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block` and `unsafe_op_in_unsafe_fn`. A package with its own `[lints]` keeps its own.
+- **Not built:** S31 and S32 inside `unsafe` functions, and Miri as a step of `check`. Code that follows R9 has no `unsafe`, and nothing here would have tested them.
 
 **On `Alter`** (20 December 2026). Lint: 43,058 rule violations, matching the old version's counts, in 1.05 s; one file at the 99th percentile in 15.5 ms, the largest in 41.9 ms; with a baseline it passes. In 40 sampled findings, 6 were false: R2 took `std::array::from_fn` for `iter::from_fn` and a two-argument `repeat` helper for `iter::repeat`, R8 took an enum variant named `Any` for `std::any::Any`, and R1 took a local closure named like a function for a call to it. All four are fixed, with fixtures: a bare name is std's unless a `use` brings it from another module, a qualified one only under `iter` or `any`, `repeat` needs std's one argument, and a name a function binds isn't a call to another function. That took 394 findings away (R2 1,152 to 838, R8 572 to 508, R1 467 to 451); no other finding changed, and the lint costs 0.77% more instructions. `check` was too slow, for two reasons of guardian's, now fixed:
 

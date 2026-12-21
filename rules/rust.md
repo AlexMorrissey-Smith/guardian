@@ -11,7 +11,7 @@
 <!-- replace -->
 
 - Run `{{check}}`. It MUST pass. If you can't run it, say so; never claim it passed.
-- `{{check}}` runs the tests, the doctests, `cargo fmt --check` and Clippy. It doesn't test mutants for Rust yet: make each test able to fail on a wrong answer.
+- `{{check}}` runs the tests, the doctests, `cargo fmt --check` and Clippy. Then the call graph, mutants of the functions you changed, and fuzzing.
 - Act on the suggestions `{{advice}}` shows in code you changed, where the fix is cheap.
 - Go through the [checklist](#10-before-you-finish) and write the [summary](#summary-format).
 
@@ -54,6 +54,7 @@ for _ in 0..NODE_COUNT_MAX {
 ### R2
 
 - The endless forms are `loop` and `while true`. Every `while` and `while let` needs a bound; `while let Some(x) = stack.pop()` is bounded only if the pushes are.
+- A `while` that doesn't count (`while i < n { …; i += 1; }`), go through an iterator or empty a collection that its body never names says what ends it, in a comment or an assertion on the line above (S26).
 - **Iterators can be endless:** `0..`, `.cycle()`, `iter::repeat`, `repeat_with`, `from_fn` and `successors`. Bound each with `.take(LIMIT)`.
 - **Channels have a capacity:** `sync_channel(LIMIT)`, not `channel()` or `unbounded_channel()`. Bound spawned tasks with a fixed worker pool.
 
@@ -153,6 +154,9 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 - `{{check}}` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is.
 - Dead code is a warning, so it fails: every public item is used by a test.
+- **Cargo compiles only the files a target reaches.** A new file needs its `mod`: without it, neither the code nor its tests are built, and the compiler says nothing.
+- Each test can fail for a wrong result: it asserts, unwraps or uses `?`, itself or in a helper. `#[ignore]` says why: `#[ignore = "runs for 20 minutes"]`.
+- What reads a clock, a random source, the environment, files or the network takes it from its caller, so a test can choose it (S28).
 - **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input. Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory (it needs a nightly toolchain).
 - **No allocation:** each hot path runs in the counting-allocator test after setup, if the project has one (R3).
 - Generic code over `impl Write` or `impl Read` makes failures easy to inject without `dyn`.
@@ -189,6 +193,11 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 - A dependency is any crate in any `Cargo.toml`, dev-dependencies included.
 - No `todo!()`, `unimplemented!()` or `dbg!()` either.
 
+### R21
+
+- Safe Rust has none, so this is about `unsafe` code that an R9 exception allows. Each block does one unsafe operation, under a `// SAFETY:` comment that says why it is valid (Clippy: `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`). An `unsafe fn` uses `unsafe` blocks inside too.
+- Run it under Miri. Most undefined behavior passes every other test.
+
 ### R22
 
 - A slice carries its length. Raw pointers with lengths belong in an R9 exception at an FFI boundary.
@@ -224,7 +233,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
 | `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
 
-`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate, and works out no stack bounds yet. It builds in `.guardian/rust/ir-target`. Mutation testing builds and runs a package's tests once for each mutant, so it is slow: `check` tries only the functions you changed. A test MUST pass in a copy of the workspace with no `.git`. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
+`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate, and works out no stack bounds yet. It builds in `.guardian/rust/ir-target`. Mutation testing builds most mutants into one program and runs each in the tests that reach it; `check` tries only the functions you changed. A test MUST pass in a copy of the workspace with no `.git`. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
 
 ## Rust notes
 

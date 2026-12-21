@@ -120,6 +120,8 @@ struct Frame {
     /// The names its parameters, `let`s, closures and patterns bind so far. A call to one, such
     /// as a closure in `let run = |x| ...`, isn't a call to a function of that name (R1).
     locals: BTreeSet<String>,
+    /// What S28 has said it reaches, such as "the clock": each is said once.
+    sources: BTreeSet<&'static str>,
 }
 
 #[derive(Debug)]
@@ -154,12 +156,15 @@ pub struct Visitor {
     /// `unreachable!` calls outside tests whose message is too short to be a proof.
     /// A comment on the line or above may still give the proof; `checks::check` looks.
     unproven_unreachable: Vec<Place>,
+    /// `while` loops outside tests whose shape doesn't show their end. A comment or an assertion
+    /// above may; `checks::check` looks (S26).
+    unclear_loops: Vec<Place>,
     /// Calls between functions, keyed by qualified name (see `Frame::key`), for R1.
     calls: BTreeMap<String, CallSite>,
-    /// Each name a `use` brings in, with the module it comes from: `repeat` from
-    /// `use app::fuzz::repeat` comes from `fuzz`. A bare `repeat` or `Any` is std's unless this
-    /// says it is another module's (R2, R8).
-    imported_from: BTreeMap<String, String>,
+    /// Each name a `use` brings in, with its whole path: `repeat` from `use app::fuzz::repeat`
+    /// is `app`, `fuzz`, `repeat`. A bare `repeat` or `Any` is std's unless this says it is
+    /// another module's (R2, R8). S28 follows a call's first name through it.
+    imports: BTreeMap<String, Vec<String>>,
     findings: Vec<Finding>,
 }
 
@@ -168,6 +173,7 @@ pub struct Visitor {
 pub struct Seen {
     pub functions: Vec<FunctionSummary>,
     pub unproven_unreachable: Vec<Place>,
+    pub unclear_loops: Vec<Place>,
     pub calls: BTreeMap<String, CallSite>,
     pub findings: Vec<Finding>,
 }
@@ -187,6 +193,7 @@ impl Visitor {
         Seen {
             functions: self.functions,
             unproven_unreachable: self.unproven_unreachable,
+            unclear_loops: self.unclear_loops,
             calls: self.calls,
             findings: self.findings,
         }
@@ -262,6 +269,7 @@ impl Visitor {
             assertion_count: 0,
             key,
             locals: BTreeSet::new(),
+            sources: BTreeSet::new(),
         });
     }
 
@@ -387,32 +395,81 @@ impl Visitor {
         match owner {
             Some(owner) => owner == module,
             None => self
-                .imported_from
+                .imports
                 .get(name)
-                .is_none_or(|from| from == module),
+                .is_none_or(|path| path.iter().rev().nth(1).is_some_and(|from| from == module)),
         }
     }
 
-    /// Records the names a `use` tree brings in, under `parent`, the last module named so far.
-    fn record_use(&mut self, root: &syn::UseTree, root_parent: &str) {
-        let mut pending = vec![(root, root_parent.to_owned())];
+    /// Records the names a `use` tree brings in, each with its path.
+    fn record_use(&mut self, root: &syn::UseTree) {
+        let mut pending: Vec<(&syn::UseTree, Vec<String>)> = vec![(root, Vec::new())];
         for _ in 0..USE_TREES_MAX {
-            let Some((tree, parent)) = pending.pop() else {
+            let Some((tree, mut parent)) = pending.pop() else {
                 return;
             };
             match tree {
-                syn::UseTree::Path(path) => pending.push((&path.tree, path.ident.to_string())),
-                syn::UseTree::Name(name) => {
-                    self.imported_from.insert(name.ident.to_string(), parent);
+                syn::UseTree::Path(path) => {
+                    parent.push(path.ident.to_string());
+                    pending.push((&path.tree, parent));
                 }
+                syn::UseTree::Name(name) => self.record_import(None, &name.ident, parent),
                 syn::UseTree::Rename(rename) => {
-                    self.imported_from.insert(rename.rename.to_string(), parent);
+                    self.record_import(Some(&rename.rename), &rename.ident, parent);
                 }
                 syn::UseTree::Group(group) => {
                     pending.extend(group.items.iter().map(|item| (item, parent.clone())));
                 }
                 syn::UseTree::Glob(_) => {}
             }
+        }
+    }
+
+    /// `use std::fs::{self}` brings in `fs`, the module that `self` is.
+    fn record_import(
+        &mut self,
+        renamed: Option<&syn::Ident>,
+        ident: &syn::Ident,
+        mut path: Vec<String>,
+    ) {
+        if ident != "self" {
+            path.push(ident.to_string());
+        }
+        let name = renamed.map(ToString::to_string);
+        if let Some(name) = name.or_else(|| path.last().cloned()) {
+            self.imports.insert(name, path);
+        }
+    }
+
+    /// S28, outside tests and `main`, which is where the real ones are made. Each function is
+    /// told once of each thing it reaches. `is_fixed` says the first argument is written out: a
+    /// path or an address that the caller chose is one that a test can choose.
+    fn check_source(&mut self, place: Place, segments: &[String], is_fixed: bool) {
+        if self.in_test() || self.frames.iter().any(|frame| frame.name == "main") {
+            return;
+        }
+        let Some((first, rest)) = segments.split_first() else {
+            return;
+        };
+        let start = self
+            .imports
+            .get(first)
+            .map_or(std::slice::from_ref(first), Vec::as_slice);
+        let path: Vec<&str> = start.iter().chain(rest).map(String::as_str).collect();
+        let Some(source) = super::sources::reached(&path) else {
+            return;
+        };
+        if source.is_by_name && !is_fixed {
+            return;
+        }
+        let what = source.what;
+        let is_new = self
+            .frames
+            .last_mut()
+            .is_some_and(|frame| frame.sources.insert(what));
+        if is_new {
+            let message = format!("reaches {what} directly, so no test can choose what it gives");
+            self.report(place, Check::S28, message);
         }
     }
 
@@ -506,6 +563,15 @@ impl Visitor {
     }
 }
 
+/// A string literal, or a reference to one.
+fn is_string(argument: &Expr) -> bool {
+    let mut value = argument;
+    if let Expr::Reference(reference) = argument {
+        value = &reference.expr;
+    }
+    matches!(value, Expr::Lit(literal) if matches!(literal.lit, syn::Lit::Str(_)))
+}
+
 fn check_compound_assertion(visitor: &mut Visitor, condition: Option<&Expr>) {
     let Some(mut condition) = condition else {
         return;
@@ -583,6 +649,8 @@ impl<'ast> Visit<'ast> for Visitor {
                 Check::R2,
                 "`while true` has no bound",
             );
+        } else if !self.in_test() && !super::loops::is_counted(node) {
+            self.unclear_loops.push(place_of(node.while_token.span));
         }
         visit::visit_expr_while(self, node);
     }
@@ -688,6 +756,8 @@ impl<'ast> Visit<'ast> for Visitor {
                 self.record_callee(callee);
             }
             self.check_call_path(place_of(node.span()), &segments, node.args.len());
+            let is_fixed = node.args.first().is_some_and(is_string);
+            self.check_source(place_of(node.span()), &segments, is_fixed);
         }
         visit::visit_expr_call(self, node);
     }
@@ -868,7 +938,7 @@ impl<'ast> Visit<'ast> for Visitor {
     }
 
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        self.record_use(&node.tree, "");
+        self.record_use(&node.tree);
         visit::visit_item_use(self, node);
     }
 

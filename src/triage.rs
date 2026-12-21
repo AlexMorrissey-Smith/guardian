@@ -775,7 +775,7 @@ fn fix(registry: &Registry, item: &Item) -> String {
         return format!("run `{}`.", registry.language(language).commands.format);
     }
     let entry = registry.find(item.id);
-    entry.map_or_else(String::new, |entry| entry.hint.clone())
+    entry.map_or_else(String::new, |entry| entry.hint_for(language).to_owned())
 }
 
 fn render_markdown(registry: &Registry, report: &Report) -> String {

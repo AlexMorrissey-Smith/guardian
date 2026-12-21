@@ -11,31 +11,32 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 
 ## 1. Quick reference
 
-| ID  | Rule                                                             | Checked by                                                                      |
-| --- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| R1  | No recursion; simple control flow                                | `lint` within a file, and types that contain themselves                         |
-| R2  | Every loop, queue and buffer has a fixed upper bound             | `lint`: `loop`, `while true`, endless iterators, unbounded channels             |
-| R3  | No allocation after initialization; no large stack frames        | `lint`: allocating calls outside setup; Clippy: large stack arrays              |
-| R4  | Functions are 60 lines or fewer                                  | `lint`                                                                          |
-| R5  | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail                            |
-| R6  | Smallest possible scope; no mutable globals                      | `lint`: `static mut`, interior-mutable statics; Clippy: shadowing               |
-| R7  | Handle every error; validate every parameter                     | Clippy: `unwrap`, ignored results; `lint`: `Err(..) => {}`, proofs              |
-| R8  | No metaprogramming beyond the simple                             | `lint`: `macro_rules!`, proc macros, `Any`, `#[cfg(feature)]`                   |
-| R9  | One level of pointers; no function pointers; casts justified     | rustc: `unsafe_code`; `lint`: `dyn`, `fn` types, `&&T`, `Rc<RefCell>`           |
-| R10 | Tests pass in debug and safe builds; every check is clean        | `lint`: `#[expect]` with no rule in its reason; `guardian check`: tests, Clippy |
-| R11 | Lines are 100 columns or fewer                                   | rustfmt; `lint` for what rustfmt can't wrap                                     |
-| R12 | Split compound assertions                                        | `lint`                                                                          |
-| R13 | Simple, positive conditions                                      | Review                                                                          |
-| R14 | Index, count and size are different quantities                   | Review                                                                          |
-| R15 | Explicit options at call sites                                   | Review; Clippy: more than two `bool` parameters                                 |
-| R16 | Explicitly sized integers for data; checked conversions          | Clippy: `as` conversions                                                        |
-| R17 | Names carry meaning; units and qualifiers go last                | Review                                                                          |
-| R18 | Comments explain why                                             | Review                                                                          |
-| R19 | Large values are built in place and never copied                 | Clippy: large stack arrays, large values by value; review                       |
-| R20 | No new dependencies, no new TODOs                                | `lint`: `TODO`, `FIXME`, `XXX`; Clippy: `todo!`, `dbg!`                         |
-| R22 | Every buffer travels with its size                               | The language: slices carry their length                                         |
-| R24 | Ownership and lifetime are explicit                              | The borrow checker; review for `Rc` and `'static`                               |
-| R25 | Shared state is atomic or locked                                 | The compiler: `Send` and `Sync`; review                                         |
+| ID  | Rule                                                             | Checked by                                                                                                                                                      |
+| --- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1  | No recursion; simple control flow                                | `lint` within a file, and types that contain themselves                                                                                                         |
+| R2  | Every loop, queue and buffer has a fixed upper bound             | `lint`: `loop`, `while true`, endless iterators, unbounded channels                                                                                             |
+| R3  | No allocation after initialization; no large stack frames        | `lint`: allocating calls outside setup; Clippy: large stack arrays                                                                                              |
+| R4  | Functions are 60 lines or fewer                                  | `lint`                                                                                                                                                          |
+| R5  | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail                                                                                                            |
+| R6  | Smallest possible scope; no mutable globals                      | `lint`: `static mut`, interior-mutable statics; Clippy: shadowing                                                                                               |
+| R7  | Handle every error; validate every parameter                     | Clippy: `unwrap`, ignored results; `lint`: `Err(..) => {}`, proofs                                                                                              |
+| R8  | No metaprogramming beyond the simple                             | `lint`: `macro_rules!`, proc macros, `Any`, `#[cfg(feature)]`                                                                                                   |
+| R9  | One level of pointers; no function pointers; casts justified     | rustc: `unsafe_code`; `lint`: `dyn`, `fn` types, `&&T`, `Rc<RefCell>`                                                                                           |
+| R10 | Tests pass in debug and safe builds; every check is clean        | `lint`: files no target reaches, tests that expect nothing, `#[ignore]` with no reason, `#[expect]` with no rule in its reason; `guardian check`: tests, Clippy |
+| R11 | Lines are 100 columns or fewer                                   | rustfmt; `lint` for what rustfmt can't wrap                                                                                                                     |
+| R12 | Split compound assertions                                        | `lint`                                                                                                                                                          |
+| R13 | Simple, positive conditions                                      | Review                                                                                                                                                          |
+| R14 | Index, count and size are different quantities                   | Review                                                                                                                                                          |
+| R15 | Explicit options at call sites                                   | Review; Clippy: more than two `bool` parameters                                                                                                                 |
+| R16 | Explicitly sized integers for data; checked conversions          | Clippy: `as` conversions                                                                                                                                        |
+| R17 | Names carry meaning; units and qualifiers go last                | Review                                                                                                                                                          |
+| R18 | Comments explain why                                             | Review                                                                                                                                                          |
+| R19 | Large values are built in place and never copied                 | Clippy: large stack arrays, large values by value; review                                                                                                       |
+| R20 | No new dependencies, no new TODOs                                | `lint`: `TODO`, `FIXME`, `XXX`; Clippy: `todo!`, `dbg!`                                                                                                         |
+| R21 | No undefined behavior                                            | Clippy, in `unsafe` code an R9 exception allows; Miri; the compiler checks the rest                                                                             |
+| R22 | Every buffer travels with its size                               | The language: slices carry their length                                                                                                                         |
+| R24 | Ownership and lifetime are explicit                              | The borrow checker; review for `Rc` and `'static`                                                                                                               |
+| R25 | Shared state is atomic or locked                                 | The compiler: `Send` and `Sync`; review                                                                                                                         |
 
 ## 2. Workflow
 
@@ -56,7 +57,7 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 ### Before you say you're done
 
 - Run `guardian check`. It MUST pass. If you can't run it, say so; never claim it passed.
-- `guardian check` runs the tests, the doctests, `cargo fmt --check` and Clippy. It doesn't test mutants for Rust yet: make each test able to fail on a wrong answer.
+- `guardian check` runs the tests, the doctests, `cargo fmt --check` and Clippy. Then the call graph, mutants of the functions you changed, and fuzzing.
 - Act on the suggestions `guardian lint --advice` shows in code you changed, where the fix is cheap.
 - Go through the [checklist](#10-before-you-finish) and write the [summary](#summary-format).
 
@@ -128,6 +129,7 @@ for _ in 0..NODE_COUNT_MAX {
 - Queue outside events up to a limit and process them in batches, at your own pace.
 
 - The endless forms are `loop` and `while true`. Every `while` and `while let` needs a bound; `while let Some(x) = stack.pop()` is bounded only if the pushes are.
+- A `while` that doesn't count (`while i < n { …; i += 1; }`), go through an iterator or empty a collection that its body never names says what ends it, in a comment or an assertion on the line above (S26).
 - **Iterators can be endless:** `0..`, `.cycle()`, `iter::repeat`, `repeat_with`, `from_fn` and `successors`. Bound each with `.take(LIMIT)`.
 - **Channels have a capacity:** `sync_channel(LIMIT)`, not `channel()` or `unbounded_channel()`. Bound spawned tasks with a fixed worker pool.
 
@@ -294,6 +296,9 @@ Each behavior change gets the tests that apply:
 
 - `guardian check` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is.
 - Dead code is a warning, so it fails: every public item is used by a test.
+- **Cargo compiles only the files a target reaches.** A new file needs its `mod`: without it, neither the code nor its tests are built, and the compiler says nothing.
+- Each test can fail for a wrong result: it asserts, unwraps or uses `?`, itself or in a helper. `#[ignore]` says why: `#[ignore = "runs for 20 minutes"]`.
+- What reads a clock, a random source, the environment, files or the network takes it from its caller, so a test can choose it (S28).
 - **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input. Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory (it needs a nightly toolchain).
 - **No allocation:** each hot path runs in the counting-allocator test after setup, if the project has one (R3).
 - Generic code over `impl Write` or `impl Read` makes failures easy to inject without `dyn`.
@@ -367,6 +372,15 @@ Each behavior change gets the tests that apply:
 
 ## 6. Memory, ownership and threads
 
+### R21: No undefined behavior
+
+**Why:** the compiler assumes undefined behavior never happens, so a bug that triggers it can do anything, far from where it is.
+
+- Know which operations the language leaves undefined, and never rely on how one behaves today.
+
+- Safe Rust has none, so this is about `unsafe` code that an R9 exception allows. Each block does one unsafe operation, under a `// SAFETY:` comment that says why it is valid (Clippy: `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`). An `unsafe fn` uses `unsafe` blocks inside too.
+- Run it under Miri. Most undefined behavior passes every other test.
+
 ### R22: Every buffer travels with its size
 
 - A pointer to many elements travels with its count. Prefer a type that carries both.
@@ -394,25 +408,28 @@ Each behavior change gets the tests that apply:
 
 ## 7. Suggestions
 
-| ID  | Protects | Fires on                                                                             | Found by                                                  |
-| --- | -------- | ------------------------------------------------------------------------------------ | --------------------------------------------------------- |
-| S1  | R4       | A function at 80% of the length limit                                                | `lint`                                                    |
-| S2  | R5       | A function over 5 lines with no assertions                                           | `lint`                                                    |
-| S3  | R13      | A negated condition, `!(...)`                                                        | `lint`                                                    |
-| S4  | R13      | An `if` / `else if` chain of three or more branches                                  | `lint`                                                    |
-| S5  | R14      | A plain `/` on integers                                                              | Clippy                                                    |
-| S6  | R15      | Options left unnamed at the call site                                                | `lint`: `..Default::default()`                            |
-| S7  | R15      | Parameters a call can mix up: two adjacent of one number or `bool` type, or too many | `lint`: two adjacent of one type; Clippy: more than seven |
-| S8  | R16      | A platform-sized integer in a struct field                                           | `lint`: `usize`                                           |
-| S9  | R17      | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`)                        | `lint`                                                    |
-| S10 | R17      | A `max_` or `min_` prefix                                                            | `lint`                                                    |
-| S12 | R7       | Error propagation written the long way                                               | Clippy: `question_mark`                                   |
-| S13 | R20      | Printing outside a test                                                              | Clippy: `println!`, `eprintln!`                           |
-| S15 | R5, R10  | A code change that no test or assertion notices                                      | `mutate`                                                  |
-| S16 | R7       | A catch-all over errors or enum values                                               | `lint`: `Err(_) =>`                                       |
-| S17 | R7       | A declared error nothing produces                                                    | `lint`: `*Error` variant                                  |
-| S18 | R7, R24  | A failure path that leaves state half-changed                                        | `lint`: a `?` after a change to `self`                    |
-| S23 | R7       | Indexing or slicing that can panic                                                   | Clippy                                                    |
+| ID  | Protects | Fires on                                                                             | Found by                                                                             |
+| --- | -------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------ |
+| S1  | R4       | A function at 80% of the length limit                                                | `lint`                                                                               |
+| S2  | R5       | A function over 5 lines with no assertions                                           | `lint`                                                                               |
+| S3  | R13      | A negated condition, `!(...)`                                                        | `lint`                                                                               |
+| S4  | R13      | An `if` / `else if` chain of three or more branches                                  | `lint`                                                                               |
+| S5  | R14      | A plain `/` on integers                                                              | Clippy                                                                               |
+| S6  | R15      | Options left unnamed at the call site                                                | `lint`: `..Default::default()`                                                       |
+| S7  | R15      | Parameters a call can mix up: two adjacent of one number or `bool` type, or too many | `lint`: two adjacent of one type; Clippy: more than seven                            |
+| S8  | R16      | A platform-sized integer in a struct field                                           | `lint`: `usize`                                                                      |
+| S9  | R17      | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`)                        | `lint`                                                                               |
+| S10 | R17      | A `max_` or `min_` prefix                                                            | `lint`                                                                               |
+| S12 | R7       | Error propagation written the long way                                               | Clippy: `question_mark`                                                              |
+| S13 | R20      | Printing outside a test                                                              | Clippy: `println!`, `eprintln!`                                                      |
+| S15 | R5, R10  | A code change that no test or assertion notices                                      | `mutate`                                                                             |
+| S16 | R7       | A catch-all over errors or enum values                                               | `lint`: `Err(_) =>`                                                                  |
+| S17 | R7       | A declared error nothing produces                                                    | `lint`: `*Error` variant                                                             |
+| S18 | R7, R24  | A failure path that leaves state half-changed                                        | `lint`: a `?` after a change to `self`                                               |
+| S23 | R7       | Indexing or slicing that can panic                                                   | Clippy                                                                               |
+| S26 | R2       | A `while` whose bound isn't clear                                                    | `lint`: a `while` that doesn't count or go through an iterator, with no comment      |
+| S28 | R10      | A clock, random source or I/O that a test can't replace                              | `lint`: `Instant::now`, `rand`, `std::env`, `std::fs` and `std::net`, outside `main` |
+| S29 | R10      | A round trip that no test makes                                                      | `lint`: `encode`/`decode` and the like, in a file with tests                         |
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
 - A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".
@@ -431,7 +448,7 @@ Each behavior change gets the tests that apply:
 | `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
 | `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
 
-`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate, and works out no stack bounds yet. It builds in `.guardian/rust/ir-target`. Mutation testing builds and runs a package's tests once for each mutant, so it is slow: `check` tries only the functions you changed. A test MUST pass in a copy of the workspace with no `.git`. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
+`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate, and works out no stack bounds yet. It builds in `.guardian/rust/ir-target`. Mutation testing builds most mutants into one program and runs each in the tests that reach it; `check` tries only the functions you changed. A test MUST pass in a copy of the workspace with no `.git`. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
 
 ## 9. Rust notes
 

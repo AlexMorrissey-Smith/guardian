@@ -56,6 +56,9 @@ pub struct Entry {
     pub title: String,
     /// What to do instead, as one line. The analyser prints it with each finding.
     pub hint: String,
+    /// The hint for Rust, where the one above is written for Zig.
+    #[serde(default)]
+    pub rust_hint: Option<String>,
     /// What breaking it costs: `guardian report` ranks by this first.
     pub tier: Tier,
     /// What fixing it takes, unless the language says otherwise.
@@ -70,6 +73,14 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// What to do instead, in this language.
+    pub fn hint_for(&self, language: Option<Language>) -> &str {
+        match (language, &self.rust_hint) {
+            (Some(Language::Rust), Some(hint)) => hint,
+            (Some(Language::Rust | Language::Zig) | None, _) => &self.hint,
+        }
+    }
+
     pub fn checked_by(&self, language: Language) -> Option<&str> {
         match language {
             Language::Zig => self.zig.as_deref(),
@@ -421,6 +432,7 @@ mod tests {
             kind,
             title: "title".to_owned(),
             hint: "hint".to_owned(),
+            rust_hint: None,
             tier: Tier::Structure,
             effort: Effort::Design,
             protects: protects

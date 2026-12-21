@@ -181,6 +181,53 @@ fn read_token(open: &mut Open, byte: u8, word: &str, last: u8) {
     }
 }
 
+/// One piece of code, for what needs no syntax tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Token<'a> {
+    /// A name, keyword or number. `r#type` is `type`.
+    Word(&'a str),
+    /// What is between a string's quotes, escapes as written.
+    Text(&'a str),
+    /// Any other character.
+    Mark(u8),
+}
+
+/// The code of a file, without its comments.
+pub fn tokens(text: &str) -> Vec<Token<'_>> {
+    let mut tokens = Vec::new();
+    let (mut state, mut index) = (State::Code, 0);
+    // Where the string being read starts, after its opening quote.
+    let mut string_start = 0;
+    for _ in 0..=text.len() {
+        let Some(&byte) = text.as_bytes().get(index) else {
+            break;
+        };
+        if byte == b'\n' && state == State::LineComment {
+            state = State::Code;
+        }
+        let (next_state, mut advance) = step(text, index, state);
+        let is_string = |inside: State| matches!(inside, State::String | State::RawString(_));
+        if state == State::Code && is_string(next_state) {
+            string_start = index + advance;
+        } else if is_string(state) && next_state == State::Code {
+            tokens.push(Token::Text(&text[string_start..index]));
+        } else if state == State::Code && next_state == State::Code && !byte.is_ascii_whitespace() {
+            let rest = &text[index..];
+            let raw = rest.strip_prefix("r#").map_or("", word_at);
+            let word = if raw.is_empty() { word_at(rest) } else { raw };
+            if word.is_empty() {
+                tokens.push(Token::Mark(byte));
+            } else {
+                advance = word.len() + if raw.is_empty() { 0 } else { 2 };
+                tokens.push(Token::Word(word));
+            }
+        }
+        state = next_state;
+        index += advance;
+    }
+    tokens
+}
+
 /// Every comment, as one `Comment` per line it covers, so line-based checks see each line.
 pub fn comments(text: &str) -> Vec<Comment<'_>> {
     let mut comments = Vec::new();
@@ -454,6 +501,29 @@ mod tests {
     fn block_comments_nest_and_split_by_line() {
         let found = texts("a /* x /* y */ z\nw */ b // c\n");
         assert_eq!(found, [(1, "/* x /* y */ z"), (2, "w */"), (2, "// c")]);
+    }
+
+    /// Tokens leave comments out, keep strings whole, and take raw names without their `r#`.
+    #[test]
+    fn tokens_are_words_strings_and_marks() {
+        use Token::{Mark, Text, Word};
+        assert_eq!(
+            tokens("mod r#type; // mod b;\n#[path = \"é.rs\"] /* mod c; */ r#\"d\"e\"# 'f' \"\""),
+            [
+                Word("mod"),
+                Word("type"),
+                Mark(b';'),
+                Mark(b'#'),
+                Mark(b'['),
+                Word("path"),
+                Mark(b'='),
+                Text("é.rs"),
+                Mark(b']'),
+                Text("d\"e"),
+                Mark(b'\''),
+                Text(""),
+            ]
+        );
     }
 
     /// An identifier ending in `r` or `b` before a quote isn't a raw or byte string prefix.

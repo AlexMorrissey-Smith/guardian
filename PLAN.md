@@ -25,7 +25,7 @@ guardian checks its own source, and `guardian.toml` names this list, so each `<I
 | R2  | `src/process.rs`, `src/progress.rs`, `src/mutate/zig/direct.rs`, `src/mutate/zig/session.rs` | Loops that wait on a child, a deadline or the end of the command; each says what ends it |
 | R2  | `examples/dump.rs` | A walk of a finite syntax tree |
 | R3  | `src/`, `examples/`, `fuzz/fuzz_targets/`, `tests/` | guardian is a short-lived tool: it allocates what each file and command needs, and the system takes it back at exit. One file-wide comment in each file |
-| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs` | Small visitor hooks with no assertions of their own; the fixtures and tests pin what each finds |
+| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs`, `src/languages/rust/loops.rs`, `src/languages/rust/tested.rs` | Small visitor hooks with no assertions of their own; the fixtures and tests pin what each finds |
 | R6  | `src/process.rs`, `src/progress.rs` | The last signal, the groups to stop and the progress so far: a signal can come at any point |
 | R6  | `src/testing.rs`, `tests/cli.rs` | A counter, so each parallel test gets a directory of its own |
 | R6  | `fuzz/fuzz_targets/` | libFuzzer calls the target with no state, so the registry is read once into a global |
@@ -51,7 +51,7 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 | `guardian check`, all of gui     | The same, for about 5,000 mutants            | 5 minutes |
 
 - Each finding gives `file:line:col`, ID, title and the registry's hint. The hook puts rule findings first and caps the count.
-- Rust has no such budget for `check`: each mutant is a build and a test run until the combined build (phase 7 of `docs/rust-plan.md`). One function of guardian's with two mutants takes 18 s without the command-line tests.
+- Rust has no such budget for `check`: most mutants share one build, and all of `check` on guardian takes about 3 minutes (phase 7 of `docs/rust-plan.md`).
 - Anything slower than a parse (a compiler, a test run) stays out of the edit hook and goes in `check`.
 
 ## Done
