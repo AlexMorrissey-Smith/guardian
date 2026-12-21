@@ -593,7 +593,7 @@ fn skips_static(build_root: &Path) -> Result<bool, String> {
 
 /// Whether mutants that the combined build proves survivors aren't run again in plain code, from
 /// `[mutate] recheck`: `"unproven"`, as when it isn't set, or `"all"`.
-fn skips_proven(build_root: &Path) -> Result<bool, String> {
+pub(super) fn skips_proven(build_root: &Path) -> Result<bool, String> {
     match config::nearest(build_root, "mutate", "recheck")? {
         None => Ok(true),
         Some(value) => match value.as_str() {

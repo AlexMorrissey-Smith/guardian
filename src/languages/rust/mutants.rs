@@ -9,6 +9,8 @@
 //! functions, test files), compile-time code (`const` and `static` items), and the arguments of
 //! macros, which hold `assert!`'s conditions.
 //!
+//! `sites` says which of a file's mutants can go behind `combine`'s switch, and where.
+//!
 //! R1 exception: syn's `Visit` walks the syntax tree by recursion. `lexer::nesting` bounds how
 //! deep a file that gets here can nest.
 //! R5 exception: most functions are small visitor hooks; the tests pin what each finds.
@@ -19,6 +21,7 @@
 use super::visitor::is_test_code;
 use crate::mutate::{Kind, Mutant};
 use proc_macro2::Span;
+use std::collections::BTreeMap;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{BinOp, Block, ReturnType, Signature, Type};
@@ -280,6 +283,156 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             _ => {}
         }
         visit::visit_lit_int(self, node);
+    }
+}
+
+/// Where a mutant can sit behind a switch, for `combine`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Site {
+    /// A binary operator, at `op`, in the expression at `whole`.
+    Operator {
+        whole: (usize, usize),
+        op: (usize, usize),
+    },
+    /// An integer literal.
+    Literal,
+    /// A function's body, which starts with its `{`.
+    Body,
+}
+
+/// The sites of a file, by the byte range of what each mutant there changes: those that can
+/// hold `combine`'s switch. None when syn can't read it.
+pub fn sites(text: &str) -> Option<BTreeMap<(usize, usize), Site>> {
+    let found = super::on_deep_stack(text, || {
+        let file = syn::parse_file(text).ok()?;
+        let mut finder = SiteFinder {
+            text,
+            skip_depth: 0,
+            sites: BTreeMap::new(),
+        };
+        finder.visit_file(&file);
+        Some(finder.sites)
+    });
+    let sites = found.ok().flatten()?;
+    assert!(sites.keys().all(|&(start, end)| start < end));
+    assert!(sites.keys().all(|&(_, end)| end <= text.len()));
+    Some(sites)
+}
+
+struct SiteFinder<'a> {
+    text: &'a str,
+    /// Inside test code, or where the compiler works values out, where no switch can go.
+    skip_depth: u32,
+    sites: BTreeMap<(usize, usize), Site>,
+}
+
+impl SiteFinder<'_> {
+    fn skipping(&mut self, skip: bool, visit_inside: impl FnOnce(&mut Self)) {
+        self.skip_depth += u32::from(skip);
+        visit_inside(self);
+        assert!(
+            self.skip_depth >= u32::from(skip),
+            "each visit undoes its own"
+        );
+        self.skip_depth -= u32::from(skip);
+    }
+
+    fn add(&mut self, range: std::ops::Range<usize>, site: Site) {
+        if self.skip_depth == 0 && !range.is_empty() && range.end <= self.text.len() {
+            self.sites.insert((range.start, range.end), site);
+        }
+    }
+
+    /// Visits a function, unless it is a test or the compiler works it out. Its body is a site
+    /// too; `mutants` replaces only those whose replacement compiles.
+    fn function(
+        &mut self,
+        attributes: &[syn::Attribute],
+        signature: &Signature,
+        block: Option<&Block>,
+        visit_inside: impl FnOnce(&mut Self),
+    ) {
+        let skip = is_test_code(attributes) || signature.constness.is_some();
+        self.skipping(skip, |finder| {
+            if let Some(block) = block {
+                finder.add(block.span().byte_range(), Site::Body);
+            }
+            visit_inside(finder);
+        });
+    }
+}
+
+impl<'ast> Visit<'ast> for SiteFinder<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        self.skipping(is_test_code(&node.attrs), |finder| {
+            visit::visit_item_mod(finder, node);
+        });
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.function(&node.attrs, &node.sig, Some(&node.block), |finder| {
+            visit::visit_item_fn(finder, node);
+        });
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.function(&node.attrs, &node.sig, Some(&node.block), |finder| {
+            visit::visit_impl_item_fn(finder, node);
+        });
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        self.function(&node.attrs, &node.sig, node.default.as_ref(), |finder| {
+            visit::visit_trait_item_fn(finder, node);
+        });
+    }
+
+    // What the compiler works out, and patterns, can't call the switch.
+    fn visit_item_const(&mut self, _: &'ast syn::ItemConst) {}
+
+    fn visit_item_static(&mut self, _: &'ast syn::ItemStatic) {}
+
+    fn visit_impl_item_const(&mut self, _: &'ast syn::ImplItemConst) {}
+
+    fn visit_expr_const(&mut self, _: &'ast syn::ExprConst) {}
+
+    fn visit_pat(&mut self, _: &'ast syn::Pat) {}
+
+    fn visit_type(&mut self, _: &'ast Type) {}
+
+    fn visit_generic_argument(&mut self, _: &'ast syn::GenericArgument) {}
+
+    fn visit_variant(&mut self, _: &'ast syn::Variant) {}
+
+    fn visit_expr_repeat(&mut self, node: &'ast syn::ExprRepeat) {
+        self.visit_expr(&node.expr); // Not its length.
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        let whole = node.span().byte_range();
+        let op = node.op.span().byte_range();
+        let is_logic = matches!(node.op, BinOp::And(_) | BinOp::Or(_));
+        // A `let` chain's `let` can't move into a `match`.
+        let text = self.text.get(whole.clone()).unwrap_or_default();
+        let is_movable = !is_logic || !text.contains("let ");
+        let is_inside = whole.start < op.start && op.end < whole.end;
+        if replacement(&node.op).is_some() && is_inside && is_movable {
+            let site = Site::Operator {
+                whole: (whole.start, whole.end),
+                op: (op.start, op.end),
+            };
+            self.add(op, site);
+        }
+        visit::visit_expr_binary(self, node);
+    }
+
+    fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
+        if let syn::Lit::Int(literal) = &node.lit
+            && matches!(literal.to_string().as_str(), "0" | "1")
+        {
+            self.add(literal.span().byte_range(), Site::Literal);
+        }
+        visit::visit_expr_lit(self, node);
     }
 }
 

@@ -7,6 +7,7 @@
 pub mod cargo;
 mod checks;
 pub mod clippy;
+pub mod combine;
 pub mod digest;
 mod errors;
 mod expressions;

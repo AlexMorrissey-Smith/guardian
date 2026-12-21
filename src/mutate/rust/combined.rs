@@ -1,0 +1,710 @@
+//! Most of Rust's mutants from one build. Each mutant costs a build when it runs by itself, and
+//! a build of a crate is a build of all of it, so every mutant that can be is compiled into one
+//! copy of the workspace behind `combine`'s switch, and the tests then run once per mutant.
+//!
+//! What this says is checked before anything counts:
+//!
+//! - A mutant whose switch doesn't compile is taken out, and the rest are built again, up to
+//!   `ROUNDS_MAX` times. It is built by itself afterwards, where it may compile; an error that
+//!   no mutant can be blamed for leaves them all to that.
+//! - Each test runs alone, in a process of its own (`--exact`), first with no mutant chosen.
+//!   One that fails then is set aside, and named; it can't judge a mutant here, so a mutant
+//!   that the rest miss in its package is built by itself, where every test runs.
+//! - The unchanged run of each test notes the switches it reaches. Until a mutant's switch is
+//!   reached, a run is the same as the unchanged one, so a test that never reached it can't
+//!   notice it, and only those that did run it, quickest first, up to the first that fails.
+//! - A failure is run again, and counts only if it fails again; a test that fails at random
+//!   leaves the mutant to be built by itself. A run that ran out of time is given longer before
+//!   the mutant counts as hanging.
+//! - A mutant that nothing notices here survived, as its own build would say, unless
+//!   `[mutate] recheck = "all"` asks for that build anyway.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
+
+use super::{Engine, LANGUAGE, Tests};
+use crate::languages::rust::combine::{self, Choice, Expanded, Site};
+use crate::languages::rust::mutants;
+use crate::mutate::{Outcome, Recorder, Target, Verdict, remove_directory, run_timed};
+use crate::progress;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+/// More rounds than this of taking out mutants that don't compile, and the rest run alone.
+const ROUNDS_MAX: usize = 8;
+/// A test this many times slower than unchanged may hang; it is given longer to be sure.
+const FACTOR: u32 = 10;
+/// The shortest limit on one test: the workers share the machine.
+const LIMIT_MIN: Duration = Duration::from_secs(10);
+/// How much longer a test that ran out of time is given, to be sure it hangs.
+const SURE_FACTOR: u32 = 30;
+const SURE_MIN: Duration = Duration::from_secs(30);
+/// The limit on a test's unchanged run.
+const BASELINE_LIMIT: Duration = Duration::from_mins(10);
+
+/// One mutant compiled in: its job's place in `jobs`, and where it goes.
+struct Active {
+    job: usize,
+    file: usize,
+    mutant: usize,
+    number: u32,
+    site: Site,
+}
+
+/// One test of a test binary, and what its unchanged run showed.
+struct Test {
+    binary: usize,
+    name: String,
+    elapsed: Duration,
+    /// The switches it reached.
+    reached: BTreeSet<u32>,
+}
+
+/// A test binary of the combined build.
+struct Binary {
+    /// Its target's name, which says which binary caught a mutant.
+    name: String,
+    package: String,
+    path: PathBuf,
+}
+
+/// The verdict for each job that the combined build decides, by its place in `jobs`.
+pub(super) fn run(
+    engine: &Engine<'_>,
+    targets: &[Target],
+    jobs: &[(usize, usize)],
+    tests: &BTreeMap<&str, Tests>,
+    workers: usize,
+    recorder: &Recorder<'_>,
+) -> Vec<Option<Verdict>> {
+    assert!(workers > 0, "something runs the tests");
+    let mut verdicts = vec![None; jobs.len()];
+    let Some(builds) = build_commands(engine, tests) else {
+        return verdicts;
+    };
+    let mut active = active(targets, jobs);
+    assert!(active.iter().all(|entry| entry.job < jobs.len()));
+    if active.len() < 2 {
+        return verdicts; // One mutant gains nothing from a build of its own.
+    }
+    let copy = match engine.copies_named(&["combined"], true) {
+        Ok(mut copies) => copies.remove(0),
+        Err(error) => {
+            eprintln!("guardian: no combined build ({error}); mutants are built one by one");
+            return verdicts;
+        }
+    };
+    eprintln!("guardian: {} mutant(s) in one build", active.len());
+    let build = Build {
+        engine,
+        copy: &copy,
+        targets,
+    };
+    if let Some(binaries) = build.compile(&builds, &mut active) {
+        let judged = build.judge(&binaries, &active, workers, recorder);
+        for (entry, verdict) in active.iter().zip(judged) {
+            verdicts[entry.job] = verdict;
+        }
+    }
+    remove_directory(&copy);
+    assert_eq!(verdicts.len(), jobs.len());
+    verdicts
+}
+
+/// The command that builds each package's tests without running them, telling what it built
+/// and what didn't compile. None when one of them can't: a project's own command that isn't
+/// `cargo test`, or that passes arguments to the tests.
+fn build_commands(engine: &Engine<'_>, tests: &BTreeMap<&str, Tests>) -> Option<Vec<Vec<String>>> {
+    let mut builds = Vec::with_capacity(tests.len());
+    for package in tests.values() {
+        let mut build = if let Some(build) = &package.build {
+            build.clone()
+        } else {
+            let is_cargo_test = package.run.get(..2) == Some(&["cargo".into(), "test".into()]);
+            if !is_cargo_test || package.run.iter().any(|argument| argument == "--") {
+                eprintln!(
+                    "guardian: `[mutate] test` isn't a plain `cargo test`, so each mutant is \
+                     built by itself"
+                );
+                return None;
+            }
+            let mut build = package.run.clone();
+            build.push("--no-run".to_owned());
+            build
+        };
+        build.push("--message-format=json".to_owned());
+        builds.push(build);
+    }
+    assert_eq!(builds.len(), tests.len());
+    assert!(
+        builds
+            .iter()
+            .all(|build| build.iter().any(|argument| argument == "--no-run"))
+    );
+    assert!(!engine.packages.is_empty(), "each target has a package");
+    Some(builds)
+}
+
+/// The jobs whose mutants can sit behind a switch, numbered from 1.
+fn active(targets: &[Target], jobs: &[(usize, usize)]) -> Vec<Active> {
+    let files: BTreeSet<usize> = jobs.iter().map(|&(file, _)| file).collect();
+    let sites: BTreeMap<usize, BTreeMap<(usize, usize), Site>> = files
+        .into_iter()
+        .filter_map(|file| Some((file, mutants::sites(&targets[file].text)?)))
+        .collect();
+    let mut active = Vec::new();
+    for (job, &(file, mutant)) in jobs.iter().enumerate() {
+        let found = &targets[file].mutants[mutant];
+        let Some(&site) = sites
+            .get(&file)
+            .and_then(|sites| sites.get(&(found.start, found.end)))
+        else {
+            continue;
+        };
+        let number = u32::try_from(active.len() + 1).expect("fewer than 4 billion mutants");
+        active.push(Active {
+            job,
+            file,
+            mutant,
+            number,
+            site,
+        });
+    }
+    assert!(active.len() <= jobs.len());
+    let numbers = active.windows(2);
+    assert!(
+        numbers
+            .into_iter()
+            .all(|pair| pair[0].number < pair[1].number)
+    );
+    active
+}
+
+/// The combined build, in its copy of the workspace.
+struct Build<'a> {
+    engine: &'a Engine<'a>,
+    copy: &'a Path,
+    targets: &'a [Target],
+}
+
+impl Build<'_> {
+    /// Builds with every active mutant, taking out those that don't compile, and returns the
+    /// test binaries. None when it can't be made to compile.
+    fn compile(&self, builds: &[Vec<String>], active: &mut Vec<Active>) -> Option<Vec<Binary>> {
+        assert!(!builds.is_empty(), "a package's tests are built");
+        let roots = self.roots(active)?;
+        for round in 1..=ROUNDS_MAX {
+            let name = format!(
+                "building {} mutants into one program, round {round}",
+                active.len()
+            );
+            progress::phase(&name, 0.0);
+            let expanded = self.write(active, &roots)?;
+            let (binaries, errors) = self.build_once(builds);
+            if errors.is_empty() {
+                return binaries;
+            }
+            let blamed: BTreeSet<u32> = errors
+                .iter()
+                .filter_map(|(file, at)| expanded.get(file)?.blame(*at))
+                .collect();
+            if blamed.is_empty() {
+                eprintln!(
+                    "guardian: the combined build doesn't compile, and no mutant is to blame; \
+                     mutants are built one by one"
+                );
+                return None;
+            }
+            active.retain(|entry| !blamed.contains(&entry.number));
+            assert!(active.iter().all(|entry| !blamed.contains(&entry.number)));
+            if active.is_empty() {
+                return None;
+            }
+        }
+        eprintln!("guardian: the combined build still doesn't compile; the rest run one by one");
+        None
+    }
+
+    /// Each crate root that could hold an active mutant's file, from the workspace's root: the
+    /// roots of the packages with mutants. None when one is `no_std`, which has no `std` for the
+    /// switch to read the environment with.
+    fn roots(&self, active: &[Active]) -> Option<BTreeSet<PathBuf>> {
+        assert!(
+            !active.is_empty(),
+            "only a build with mutants needs the switch"
+        );
+        let engine = self.engine;
+        let packages: BTreeSet<&str> = active
+            .iter()
+            .map(|entry| engine.packages[entry.file].as_str())
+            .collect();
+        let mut roots = BTreeSet::new();
+        for package in engine
+            .workspace
+            .packages
+            .iter()
+            .filter(|p| packages.contains(&*p.name))
+        {
+            for target in &package.targets {
+                let root = &target.root;
+                let relative = root
+                    .strip_prefix(&engine.workspace.root)
+                    .ok()?
+                    .to_path_buf();
+                let text = std::fs::read_to_string(root).unwrap_or_default();
+                if text.contains("#![no_std]") {
+                    eprintln!(
+                        "guardian: {} is `no_std`; mutants are built one by one",
+                        package.name
+                    );
+                    return None;
+                }
+                roots.insert(relative);
+            }
+        }
+        assert!(roots.iter().all(|root| root.is_relative()));
+        Some(roots)
+    }
+
+    /// Writes each file with its active mutants, and the switch at each crate root. Returns
+    /// each expanded file by its path from the workspace's root.
+    fn write(
+        &self,
+        active: &[Active],
+        roots: &BTreeSet<PathBuf>,
+    ) -> Option<BTreeMap<PathBuf, Expanded>> {
+        // Mutants keep their numbers when others are taken out, so the last is the highest.
+        let highest = active.iter().map(|entry| entry.number).max().unwrap_or(0);
+        assert!(highest > 0, "a build with no mutant isn't written");
+        let mut written: BTreeMap<PathBuf, String> = BTreeMap::new();
+        let mut expanded = BTreeMap::new();
+        for (file, target) in self.targets.iter().enumerate() {
+            let chosen: Vec<Choice<'_>> = active
+                .iter()
+                .filter(|entry| entry.file == file)
+                .map(|entry| Choice {
+                    number: entry.number,
+                    mutant: &target.mutants[entry.mutant],
+                    site: entry.site,
+                })
+                .collect();
+            let path = self.engine.inner.join(&target.path);
+            let with_switches = combine::expand(&target.text, &chosen);
+            written.insert(path.clone(), with_switches.text.clone());
+            expanded.insert(path, with_switches);
+        }
+        for root in roots {
+            let text = match written.remove(root) {
+                Some(text) => text,
+                None => std::fs::read_to_string(self.engine.workspace.root.join(root)).ok()?,
+            };
+            written.insert(root.clone(), text + &combine::module(highest));
+        }
+        for (path, text) in &written {
+            let place = self.copy.join(path);
+            if let Err(error) = std::fs::write(&place, text) {
+                eprintln!("guardian: {}: {error}", place.display());
+                return None;
+            }
+        }
+        assert!(expanded.len() <= written.len());
+        Some(expanded)
+    }
+
+    /// Builds each package's tests once. Returns the test binaries, or the places of the
+    /// errors, by file from the workspace's root and byte.
+    fn build_once(&self, builds: &[Vec<String>]) -> (Option<Vec<Binary>>, Vec<(PathBuf, usize)>) {
+        assert!(!builds.is_empty(), "a package's tests are built");
+        let engine = self.engine;
+        let target = crate::languages::copy_cache(LANGUAGE, self.copy);
+        let mut binaries = Vec::new();
+        let mut errors = Vec::new();
+        for build in builds {
+            let mut command = engine.command(self.copy, &target, build);
+            if engine.configured.is_some() {
+                command.envs(crate::languages::copy_environment(LANGUAGE, self.copy));
+            }
+            let output = match crate::process::output(&mut command) {
+                Ok(output) => output,
+                Err(error) => {
+                    eprintln!("guardian: {}: {error}", build[0]);
+                    return (None, Vec::new());
+                }
+            };
+            let messages = String::from_utf8_lossy(&output.stdout);
+            for line in messages.lines() {
+                read_message(line, self.copy, &mut binaries, &mut errors);
+            }
+            if !output.status.success() && errors.is_empty() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                eprintln!("guardian: the combined build failed\n{}", stderr.trim());
+                return (None, Vec::new());
+            }
+        }
+        assert!(errors.is_empty() || binaries.iter().all(|binary: &Binary| binary.path.exists()));
+        (Some(binaries), errors)
+    }
+
+    /// Times each test with no mutant chosen, then runs each mutant in the tests that reach
+    /// it. None for a mutant left to build by itself.
+    fn judge(
+        &self,
+        binaries: &[Binary],
+        active: &[Active],
+        workers: usize,
+        recorder: &Recorder<'_>,
+    ) -> Vec<Option<Verdict>> {
+        assert!(workers > 0, "something runs the tests");
+        progress::phase("timing each test", 0.0);
+        let listed = self.list(binaries);
+        let (tests, set_aside) = self.baseline(binaries, &listed, workers);
+        let packages_set_aside: BTreeSet<&str> = set_aside
+            .iter()
+            .map(|test| binaries[test.0].package.as_str())
+            .collect();
+        for (binary, name) in &set_aside {
+            eprintln!(
+                "guardian: `{name}` in `{}` fails with no mutant chosen, so it is set aside \
+                 here; a mutant the other tests miss is built by itself",
+                binaries[*binary].name
+            );
+        }
+        let work = u32::try_from(active.len()).map_or(0.0, f64::from);
+        progress::phase("running each mutant", work);
+        let engine = self.engine;
+        let judged = in_turn(workers, active.len(), |worker, at| {
+            let entry = &active[at];
+            let package = engine.packages[entry.file].as_str();
+            let mut verdict = self.try_mutant(binaries, &tests, entry, package, worker);
+            let is_unsure = engine.rechecks_all || packages_set_aside.contains(package);
+            if verdict
+                .as_ref()
+                .is_some_and(|v| v.outcome == Outcome::Survived)
+                && is_unsure
+            {
+                verdict = None;
+            }
+            if let Some(verdict) = &verdict {
+                let target = &self.targets[entry.file];
+                recorder.found(target, &target.mutants[entry.mutant], verdict);
+            }
+            progress::worked(1.0);
+            verdict
+        });
+        assert_eq!(judged.len(), active.len());
+        judged
+    }
+
+    /// Each binary's tests, by name.
+    fn list(&self, binaries: &[Binary]) -> Vec<(usize, String)> {
+        let mut listed = Vec::new();
+        for (index, binary) in binaries.iter().enumerate() {
+            let mut command = self.test_command(binary);
+            command.args(["--list", "--format=terse"]);
+            let Ok(output) = crate::process::output(&mut command) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&output.stdout);
+            let names = text.lines().filter_map(|line| line.strip_suffix(": test"));
+            listed.extend(names.map(|name| (index, name.to_owned())));
+        }
+        assert!(listed.iter().all(|(index, _)| *index < binaries.len()));
+        assert!(
+            listed.iter().all(|(_, name)| !name.is_empty()),
+            "each test has a name"
+        );
+        listed
+    }
+
+    /// Runs each test alone with no mutant chosen. Returns those that pass, and the binary and
+    /// name of each that doesn't.
+    fn baseline(
+        &self,
+        binaries: &[Binary],
+        listed: &[(usize, String)],
+        workers: usize,
+    ) -> (Vec<Test>, Vec<(usize, String)>) {
+        let ran = in_turn(workers, listed.len(), |worker, at| {
+            let (binary, name) = &listed[at];
+            let reach = self.copy.with_extension(format!("reach{worker}"));
+            if let Err(error) = std::fs::write(&reach, "") {
+                eprintln!("guardian: {}: {error}", reach.display());
+            }
+            let mut command = self.test_command(&binaries[*binary]);
+            command.args(["--exact", name]).env(combine::REACH, &reach);
+            let (outcome, elapsed) = self.run_test(command, 0, BASELINE_LIMIT, worker);
+            let text = std::fs::read_to_string(&reach).unwrap_or_default();
+            (outcome, elapsed, combine::reached(&text))
+        });
+        let mut tests = Vec::new();
+        let mut set_aside = Vec::new();
+        for ((binary, name), (outcome, elapsed, reached)) in listed.iter().zip(ran) {
+            if outcome == Outcome::Survived {
+                let binary = *binary;
+                tests.push(Test {
+                    binary,
+                    name: name.clone(),
+                    elapsed,
+                    reached,
+                });
+            } else {
+                set_aside.push((*binary, name.clone()));
+            }
+        }
+        tests.sort_by_key(|test| test.elapsed);
+        assert_eq!(tests.len() + set_aside.len(), listed.len());
+        assert!(
+            tests
+                .windows(2)
+                .all(|pair| pair[0].elapsed <= pair[1].elapsed)
+        );
+        (tests, set_aside)
+    }
+
+    /// Runs one mutant in the tests of its package that reach it, quickest first, up to the
+    /// first that fails twice. None when the tests can't say.
+    fn try_mutant(
+        &self,
+        binaries: &[Binary],
+        tests: &[Test],
+        entry: &Active,
+        package: &str,
+        worker: usize,
+    ) -> Option<Verdict> {
+        assert!(entry.number > 0, "zero chooses no mutant");
+        let reaching = tests.iter().filter(|test| {
+            test.reached.contains(&entry.number) && binaries[test.binary].package == package
+        });
+        for test in reaching {
+            let binary = &binaries[test.binary];
+            let limit = (test.elapsed * FACTOR).max(LIMIT_MIN);
+            let run = |allowed: Duration| {
+                let mut command = self.test_command(binary);
+                command.args(["--exact", &test.name]);
+                self.run_test(command, entry.number, allowed, worker).0
+            };
+            let mut outcome = run(limit);
+            if outcome == Outcome::TimedOut {
+                outcome = run((test.elapsed * SURE_FACTOR).max(SURE_MIN));
+            } else if outcome == Outcome::Caught && run(limit) != Outcome::Caught {
+                return None; // It fails at random: the mutant's own build decides.
+            }
+            if outcome == Outcome::Survived {
+                continue;
+            }
+            assert!(matches!(outcome, Outcome::Caught | Outcome::TimedOut));
+            let mut verdict = Verdict::of(outcome);
+            verdict.by = Some(binary.name.clone());
+            return Some(verdict);
+        }
+        Some(Verdict::of(Outcome::Survived))
+    }
+
+    /// A test binary, run as cargo runs it: in its package's folder, with cargo's variables.
+    fn test_command(&self, binary: &Binary) -> Command {
+        let engine = self.engine;
+        let package = engine
+            .workspace
+            .packages
+            .iter()
+            .find(|p| p.name == binary.package);
+        let manifest = package.map(|package| self.copy.join(&package.manifest));
+        let folder = manifest
+            .as_ref()
+            .and_then(|manifest| manifest.parent())
+            .map_or_else(|| self.copy.to_path_buf(), Path::to_path_buf);
+        assert!(folder.starts_with(self.copy), "tests run in the copy");
+        assert!(binary.path.is_absolute(), "cargo names its outputs in full");
+        let mut command = Command::new(&binary.path);
+        command
+            .current_dir(&folder)
+            .env("CARGO_MANIFEST_DIR", &folder)
+            .env("CARGO_PKG_NAME", &binary.package);
+        command
+    }
+
+    /// Runs a test with this mutant chosen, and returns how it ended and how long it took.
+    fn run_test(
+        &self,
+        mut command: Command,
+        number: u32,
+        limit: Duration,
+        worker: usize,
+    ) -> (Outcome, Duration) {
+        assert!(!limit.is_zero(), "a test has time to run");
+        let errors = self.copy.with_extension(format!("test{worker}.stderr"));
+        command.env(combine::VARIABLE, number.to_string());
+        let started = Instant::now();
+        let (outcome, _) = run_timed(LANGUAGE, &mut command, limit, &errors);
+        let elapsed = started.elapsed();
+        let outcome = match outcome {
+            Outcome::Survived | Outcome::TimedOut => outcome,
+            // What a test prints about compiling is its own: it failed.
+            Outcome::Caught | Outcome::NoCompile | Outcome::NoCoverage => Outcome::Caught,
+        };
+        if outcome == Outcome::TimedOut {
+            assert!(elapsed >= limit / 2, "it ran out of time, not out of luck");
+        }
+        (outcome, elapsed)
+    }
+}
+
+/// Reads one line of cargo's JSON messages: a test binary it built, or where an error is.
+fn read_message(
+    line: &str,
+    copy: &Path,
+    binaries: &mut Vec<Binary>,
+    errors: &mut Vec<(PathBuf, usize)>,
+) {
+    assert!(
+        copy.is_absolute(),
+        "cargo names files in full outside the workspace"
+    );
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return;
+    };
+    match value["reason"].as_str() {
+        Some("compiler-artifact") if value["profile"]["test"].as_bool() == Some(true) => {
+            let Some(path) = value["executable"].as_str() else {
+                return;
+            };
+            let package = value["package_id"].as_str().unwrap_or_default();
+            binaries.push(Binary {
+                name: value["target"]["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                package: package_name(package).to_owned(),
+                path: PathBuf::from(path),
+            });
+        }
+        Some("compiler-message") if value["message"]["level"].as_str() == Some("error") => {
+            let spans = value["message"]["spans"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let primary = spans
+                .iter()
+                .filter(|span| span["is_primary"].as_bool() == Some(true));
+            for span in primary {
+                let file = Path::new(span["file_name"].as_str().unwrap_or_default());
+                let file = file.strip_prefix(copy).unwrap_or(file).to_path_buf();
+                let at = span["byte_start"]
+                    .as_u64()
+                    .and_then(|at| usize::try_from(at).ok());
+                errors.extend(at.map(|at| (file.clone(), at)));
+            }
+        }
+        Some(_) | None => {}
+    }
+    assert!(
+        binaries
+            .iter()
+            .all(|binary| !binary.path.as_os_str().is_empty())
+    );
+}
+
+/// The package's name in a package id: `path+file:///…/app#name@0.1.0`, or `…/app#0.1.0`
+/// when the folder is named as the package is.
+fn package_name(id: &str) -> &str {
+    let (place, after) = id.rsplit_once('#').unwrap_or(("", id));
+    let name = match after.split_once('@') {
+        Some((name, _)) => name,
+        None => place.rsplit('/').next().unwrap_or(after),
+    };
+    assert!(id.contains(name), "the name is part of the id");
+    name
+}
+
+/// Does `count` pieces of work on `workers` threads, each taking the next, and returns what
+/// each gave, in order.
+fn in_turn<T: Send>(
+    workers: usize,
+    count: usize,
+    work: impl Fn(usize, usize) -> T + Sync,
+) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let workers = workers.clamp(1, count.max(1));
+    assert!(workers >= 1, "one thread at least");
+    let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                let (next, work) = (&next, &work);
+                scope.spawn(move || {
+                    let mut done = Vec::new();
+                    for _ in 0..count {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        done.push((index, work(worker, index)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        let handles = handles.into_iter();
+        handles
+            .flat_map(|handle| handle.join().expect("a worker doesn't panic"))
+            .collect()
+    });
+    done.sort_by_key(|&(index, _)| index);
+    assert_eq!(done.len(), count);
+    done.into_iter().map(|(_, value)| value).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// cargo names a package in its id after `#`, or by its folder when they agree.
+    #[test]
+    fn package_names_are_read_from_ids() {
+        assert_eq!(
+            package_name("path+file:///w/app#guardian@0.1.0"),
+            "guardian"
+        );
+        assert_eq!(package_name("path+file:///w/guardian#0.1.0"), "guardian");
+    }
+
+    /// A test binary and an error are read from cargo's messages; other messages aren't.
+    #[test]
+    fn messages_name_binaries_and_errors() {
+        let copy = Path::new("/c");
+        let (mut binaries, mut errors) = (Vec::new(), Vec::new());
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact", "profile": { "test": true },
+            "executable": "/c/target/debug/deps/app-1", "package_id": "path+file:///c#app@0.1.0",
+            "target": { "name": "app" },
+        });
+        let error = serde_json::json!({
+            "reason": "compiler-message",
+            "message": { "level": "error", "spans": [
+                { "is_primary": true, "file_name": "src/lib.rs", "byte_start": 40 },
+                { "is_primary": false, "file_name": "src/lib.rs", "byte_start": 9 },
+            ] },
+        });
+        let library = serde_json::json!({
+            "reason": "compiler-artifact", "profile": { "test": false }, "executable": null,
+        });
+        for message in [artifact, error, library] {
+            read_message(&message.to_string(), copy, &mut binaries, &mut errors);
+        }
+        assert_eq!(binaries.len(), 1);
+        assert_eq!(binaries[0].package, "app");
+        assert_eq!(errors, [(PathBuf::from("src/lib.rs"), 40)]);
+    }
+
+    /// Every piece of work is done once, and the results come back in order.
+    #[test]
+    fn work_is_shared_and_kept_in_order() {
+        assert_eq!(
+            in_turn(3, 10, |_, at| at * 2),
+            (0..10).map(|at| at * 2).collect::<Vec<_>>()
+        );
+        assert_eq!(in_turn(4, 0, |_, at| at), Vec::<usize>::new());
+    }
+}

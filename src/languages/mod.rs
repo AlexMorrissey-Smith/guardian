@@ -197,7 +197,8 @@ pub fn has_tests(language: Language, text: &str) -> bool {
 #[derive(Debug)]
 pub enum Program {
     Zig(zig::programs::Program),
-    Rust(rust::programs::Program),
+    // Boxed: a Rust program carries its workspace, which is large beside a Zig one.
+    Rust(Box<rust::programs::Program>),
 }
 
 impl Program {
@@ -272,7 +273,11 @@ pub fn programs(
         }
         Language::Rust => {
             let programs = rust::programs::programs(project_root, root)?;
-            Ok(programs.into_iter().map(Program::Rust).collect())
+            Ok(programs
+                .into_iter()
+                .map(Box::new)
+                .map(Program::Rust)
+                .collect())
         }
     }
 }

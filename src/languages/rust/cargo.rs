@@ -42,6 +42,8 @@ pub struct Package {
 pub struct Target {
     pub kind: TargetKind,
     pub name: String,
+    /// Its crate's root file, `src_path` in `cargo metadata`.
+    pub root: PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,6 +261,7 @@ pub fn target(value: &serde_json::Value) -> Option<Target> {
     Some(Target {
         kind,
         name: value["name"].as_str()?.to_owned(),
+        root: PathBuf::from(value["src_path"].as_str().unwrap_or_default()),
     })
 }
 

@@ -114,7 +114,9 @@ impl Program {
 fn executable(message: &str, target: &cargo::Target) -> Option<PathBuf> {
     let value: serde_json::Value = serde_json::from_str(message).ok()?;
     let executable = value["executable"].as_str()?;
-    (cargo::target(&value["target"]).as_ref() == Some(target)).then(|| PathBuf::from(executable))
+    // By kind and name: in a copy, its root file is the copy's.
+    let built = cargo::target(&value["target"])?;
+    (built.kind == target.kind && built.name == target.name).then(|| PathBuf::from(executable))
 }
 
 /// Every target of every member that holds its code.
@@ -202,6 +204,7 @@ mod tests {
         let target = cargo::Target {
             kind: TargetKind::Test,
             name: "cli".to_owned(),
+            root: PathBuf::from("tests/cli.rs"),
         };
         let message = |kind, name| {
             let built = serde_json::json!({ "target": { "kind": [kind], "name": name },

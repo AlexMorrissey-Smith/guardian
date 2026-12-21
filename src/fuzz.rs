@@ -98,14 +98,7 @@ pub fn run(
         }
         return Ok(Fuzzed::Passed);
     }
-    let mut worst = Fuzzed::Passed;
-    for command in &fuzzing.commands {
-        let ended = run_one(language, &project.root, command, runs, report)?;
-        worst = worst.max(ended);
-        if command.is_build && ended != Fuzzed::Passed {
-            break; // There is nothing new to run.
-        }
-    }
+    let worst = run_all(language, &project.root, &fuzzing.commands, runs, report)?;
     let kept = kept(&project.root);
     if !kept.is_empty() {
         append(
@@ -118,6 +111,57 @@ pub fn run(
             ),
         );
     }
+    Ok(worst)
+}
+
+/// Runs the commands in order, but those between two builds side by side: each fuzzer uses
+/// one core, and before its time starts it tries every input it found before, which takes
+/// minutes once there are thousands. A build that fails stops the rest. Returns the worst end.
+fn run_all(
+    language: Language,
+    root: &Path,
+    commands: &[languages::FuzzCommand],
+    runs: u64,
+    report: &mut String,
+) -> Result<Fuzzed, String> {
+    assert!(!commands.is_empty(), "there is something to run");
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let mut worst = Fuzzed::Passed;
+    for group in commands.chunk_by(|a, b| !a.is_build && !b.is_build) {
+        let mut group_worst = Fuzzed::Passed;
+        for batch in group.chunks(cores.max(1)) {
+            let ran: Vec<Result<(Fuzzed, String), String>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|command| {
+                        scope.spawn(move || {
+                            let mut own = String::new();
+                            let ended = run_one(language, root, command, runs, &mut own)?;
+                            Ok((ended, own))
+                        })
+                    })
+                    .collect();
+                let handles = handles.into_iter();
+                handles
+                    .map(|handle| handle.join().expect("a fuzz run doesn't panic"))
+                    .collect()
+            });
+            for result in ran {
+                let (ended, own) = result?;
+                report.push_str(&own);
+                group_worst = group_worst.max(ended);
+            }
+        }
+        worst = worst.max(group_worst);
+        let is_build = group.iter().any(|command| command.is_build);
+        if is_build && group_worst != Fuzzed::Passed {
+            break; // There is nothing new to run.
+        }
+    }
+    assert!(
+        worst == Fuzzed::Passed || !report.is_empty(),
+        "a failure is reported"
+    );
     Ok(worst)
 }
 

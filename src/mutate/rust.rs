@@ -13,6 +13,8 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
+mod combined;
+
 use super::saved::{self, Depends, Saved};
 use super::{
     CopySource, Mutant, Outcome, Recorder, Request, Results, Target, Tested, Verdict, clone_cache,
@@ -91,6 +93,7 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
             workspace: &workspace,
             packages: &packages,
             configured,
+            rechecks_all: !super::zig::skips_proven(build_root)?,
         };
         keep_cache_of(build_root, &compiler);
         for (index, verdict) in engine.run(&targets, &jobs, request.workers, &recorder)? {
@@ -273,6 +276,8 @@ struct Engine<'a> {
     /// The package of each target.
     packages: &'a [String],
     configured: Option<Vec<String>>,
+    /// `[mutate] recheck = "all"`: a mutant the combined build missed is built by itself too.
+    rechecks_all: bool,
 }
 
 impl Engine<'_> {
@@ -300,12 +305,33 @@ impl Engine<'_> {
         }
         // Only now does the first copy get its own build: the cache holds no mutant's.
         clone_cache(&cache, &languages::copy_cache(LANGUAGE, &first[0]));
+        let decided = combined::run(self, targets, jobs, &tests, workers, recorder);
+        assert_eq!(decided.len(), jobs.len());
+        // Each job left to build by itself, by its place in `jobs`.
+        let places: Vec<usize> = (0..jobs.len())
+            .filter(|&at| decided[at].is_none())
+            .collect();
+        let left: Vec<(usize, usize)> = places.iter().map(|&at| jobs[at]).collect();
+        let mut verdicts: Vec<(usize, Verdict)> = decided
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, verdict)| Some((index, verdict?)))
+            .collect();
+        if left.is_empty() {
+            return Ok(verdicts);
+        }
+        let workers = workers.clamp(1, left.len());
         let mut copies = first;
         copies.extend(self.copies(1..workers)?);
         self.share_lock_file(&copies)?;
         assert_eq!(copies.len(), workers);
         assert!(tests.len() <= jobs.len());
-        let verdicts = self.test_each(targets, jobs, &tests, &copies, recorder);
+        let alone = self.test_each(targets, &left, &tests, &copies, recorder);
+        verdicts.extend(
+            alone
+                .into_iter()
+                .map(|(index, verdict)| (places[index], verdict)),
+        );
         assert_eq!(verdicts.len(), jobs.len());
         Ok(verdicts)
     }
@@ -364,14 +390,19 @@ impl Engine<'_> {
         let is_first = numbers.start == 0;
         let names: Vec<String> = numbers.map(|number| number.to_string()).collect();
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        self.copies_named(&names, !is_first)
+    }
+
+    /// Copies of the workspace with these names, each with a clone of the cache if `cached`.
+    fn copies_named(&self, names: &[&str], cached: bool) -> Result<Vec<PathBuf>, String> {
         let cache = self.build_root.join(CACHE);
         let source = CopySource {
             root: &self.workspace.root,
             work: &self.build_root.join(super::WORK_ROOT),
-            cache: (!is_first).then_some(cache.as_path()),
+            cache: cached.then_some(cache.as_path()),
             skipped: std::slice::from_ref(&self.workspace.target_directory),
         };
-        let copies = copies_from(LANGUAGE, &source, &names)?;
+        let copies = copies_from(LANGUAGE, &source, names)?;
         assert_eq!(copies.len(), names.len());
         for copy in &copies {
             assert!(copy.starts_with(source.work));
