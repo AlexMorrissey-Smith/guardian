@@ -859,6 +859,7 @@ fn copies_from(
 ) -> Result<Vec<PathBuf>, String> {
     assert!(source.work.ends_with(WORK_ROOT), "only guardian's folder");
     let files = source_files(source.root, source.skipped)?;
+    let is_in_git = git::run(source.root, &["rev-parse", "--is-inside-work-tree"]).is_ok();
     let mut copies = Vec::with_capacity(names.len());
     for name in names {
         let copy = source.work.join(name);
@@ -871,6 +872,9 @@ fn copies_from(
                 .map_err(|error| format!("{}: {error}", target.display()))?;
             keep_time(&from, &target);
         }
+        if is_in_git {
+            give_git(&copy);
+        }
         if let Some(cache) = source.cache {
             clone_cache(cache, &languages::copy_cache(language, &copy));
         }
@@ -879,6 +883,20 @@ fn copies_from(
     }
     assert_eq!(copies.len(), names.len());
     Ok(copies)
+}
+
+/// Gives a copy a git repository of its own, with its files added. The copies are inside
+/// `.guardian/`, which projects ignore, so without one git lists no files there: a test that
+/// asks git for the project's files, such as a lint test that runs `git ls-files`, fails in
+/// every copy, and the combined build gives way to running each mutant on its own. The copy's
+/// `.gitignore` is copied too, so git leaves out there what it leaves out in the project.
+/// Where git fails, the copy is as it was without it.
+fn give_git(copy: &Path) {
+    let given =
+        git::run(copy, &["init", "--quiet"]).and_then(|_| git::run(copy, &["add", "--all"]));
+    if let Err(error) = given {
+        eprintln!("guardian: {}: {error}", copy.display());
+    }
 }
 
 /// Gives a copied file the time of the one it stands for: cargo builds what is newer than its
@@ -1381,6 +1399,27 @@ mod tests {
         let absent = dir.path().join("copy/none");
         clone_cache(&dir.path().join("missing"), &absent);
         assert!(!absent.exists());
+    }
+
+    /// A copy inside the project's ignored `.guardian/` gets a repository of its own, so git
+    /// lists the same files there as in the project.
+    #[test]
+    fn copies_list_their_files_in_git() {
+        let dir = crate::testing::TempDir::new("copy-git");
+        dir.write(".gitignore", "/.guardian/\n/built/\n");
+        dir.write("src/main.zig", "pub fn main() void {}\n");
+        dir.write("built/a", "");
+        dir.git(&["init", "--quiet"]);
+        let source = CopySource {
+            root: dir.path(),
+            work: &dir.path().join(WORK_ROOT),
+            cache: None,
+            skipped: &[],
+        };
+        let copies = copies_from(Language::Zig, &source, &["0"]).expect("the copy is made");
+        let arguments = ["ls-files", "--cached", "--others", "--exclude-standard"];
+        let listed = git::run(&copies[0], &arguments);
+        assert_eq!(listed.expect("git runs"), ".gitignore\nsrc/main.zig\n");
     }
 
     /// The copies of a killed run go, and those of a run still going stay.
