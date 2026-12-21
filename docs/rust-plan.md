@@ -393,6 +393,24 @@ What the next phases need to know:
 - **`#[derive]` on a type that contains itself** gives an R1 for each derived method that recurses, beside the lint's R1 on the type. One exception comment above the attribute covers them.
 - **Not run on `Alter`,** whose tests take 15 minutes to compile cold.
 
+**Phase 6 is done** (20 December 2026), on `rust-phase-6`. Against its "done when":
+
+- **The verdicts equal the old version's** on 46 mutants in 15 functions of guardian's `finding.rs`, `config.rs`, `project.rs` and `git.rs`: 36 caught and 10 survived in both. The new version took 2 min 25 s and the old 3 min 29 s, each timed once. `tests/cli.rs` was left out for both, since the old version's copies pass `CARGO_TARGET_DIR` on to the tests, which breaks those that run cargo. None of the 46 hung or failed to compile; `mutate_tests_rust_functions` covers both.
+- **The project's `target` is untouched:** every file's name, size and time was the same afterwards.
+- **Zig:** gui's `lint --advice .` is byte-identical, `mutate`'s verdicts and report are identical, and `callgraph` is the same without instance numbers.
+
+What the next phases need to know:
+
+- **Time.** One function with two mutants takes 18.3 s (hyperfine, 3 runs, the cache warm, no `tests/cli.rs`). With it, `finding.rs`'s 15 mutants take 3 min 14 s, the first build included: the build after a change is about 4 s, the unit tests 5 s and the command-line tests 35 s. So phase 7 can save the builds, but not the tests; choosing the tests that reach a function matters as much.
+- **cargo is told where to build by arguments** (`cargo::building_in`), not variables, since tests inherit variables.
+- **The unchanged tests run in a copy,** in the folder `0` each time, so `env!("CARGO_MANIFEST_DIR")` is the same and nothing is built again. Copied files keep their times for the same reason.
+- **The kinds are the old version's.** Zig's others (statements taken out, conditions, `unreachable`) wait for phase 7, where each costs little.
+- **Fuzzing** builds in `.guardian/rust/fuzz-target`. `cargo fuzz run` writes to the project's `fuzz/`, so the targets are built by cargo-fuzz and run directly. guardian's lint target reached 89,000 inputs in 10 minutes, so each target stops after 30 s unless `--runs` is given; `guardian fuzz` on guardian then takes 3 min 43 s.
+- **guardian's own mutants run only its unit tests** (`[mutate.rust] test` in `guardian.toml`), decided on 20 December 2026. With `tests/cli.rs`, `guardian check` on this phase's 144 mutants had done 18 after 20 minutes, and was stopped; without it, all of `check` took 19 min 28 s. Both were on the repository's own USB disk, where 8 workers read their first copies slowly; the other timings here are from the internal disk. A mutant that only a command-line test would catch now shows as a survivor.
+- **The 30 s limit on a cargo-fuzz target** doesn't cover loading its saved inputs: beside mutation testing, `zig_lint` took 349 s.
+- **Fixed on the way:** with no `Cargo.lock`, the call graph emptied and refilled the copy that the tests were running in. Only files that differ are written now.
+- **Not run on `Alter`.**
+
 **On `Alter`** (20 December 2026). Lint: 43,058 rule violations, matching the old version's counts, in 1.05 s; one file at the 99th percentile in 15.5 ms, the largest in 41.9 ms; with a baseline it passes. In 40 sampled findings, 6 were false: R2 took `std::array::from_fn` for `iter::from_fn` and a two-argument `repeat` helper for `iter::repeat`, R8 took an enum variant named `Any` for `std::any::Any`, and R1 took a local closure named like a function for a call to it. All four are fixed, with fixtures: a bare name is std's unless a `use` brings it from another module, a qualified one only under `iter` or `any`, `repeat` needs std's one argument, and a name a function binds isn't a call to another function. That took 394 findings away (R2 1,152 to 838, R8 572 to 508, R1 467 to 451); no other finding changed, and the lint costs 0.77% more instructions. `check` was too slow, for two reasons of guardian's, now fixed:
 
 - **Clippy built from cold for nothing:** every package has its own `[lints]`, so Clippy ran as the project's own `cargo clippy`, yet built in `.guardian/rust/target`: 12 min 24 s. Without guardian's flags it now builds in the project's `target`, as the tests do: 121 s the first time, 0.93 s warm.
@@ -400,7 +418,7 @@ What the next phases need to know:
 
 The rest is Alter's own suite: `cargo test --workspace` took 15 min 29 s to compile and ran past 13 min, one binary for 396 s. Alter's CONTRIBUTING.md tests one crate at a time. `check` has no setting for its test command, for either language.
 
-Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) should be set from phase 6's timings, not promised now.
+Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) aren't promised: phase 6's timings are above, and phase 7 changes them.
 
 ## Dependencies
 

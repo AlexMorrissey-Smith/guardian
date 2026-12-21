@@ -21,11 +21,11 @@ guardian checks its own source, and `guardian.toml` names this list, so each `<I
 | ID  | Where | Why |
 | --- | ----- | --- |
 | R1  | `src/languages/zig/flow.rs`, `src/callgraph/ir.rs` | Lowering a Zig function and reading LLVM types follow the nesting of their input, and each stops at a fixed depth |
-| R1  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs` | `syn`'s `Visit` walk recurses; `lexer::nesting` refuses a file nested more than 512 deep, and the parse has a 64 MiB stack |
+| R1  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs` | `syn`'s `Visit` walk recurses; `lexer::nesting` refuses a file nested more than 512 deep, and the parse has a 64 MiB stack |
 | R2  | `src/process.rs`, `src/progress.rs`, `src/mutate/zig/direct.rs`, `src/mutate/zig/session.rs` | Loops that wait on a child, a deadline or the end of the command; each says what ends it |
 | R2  | `examples/dump.rs` | A walk of a finite syntax tree |
 | R3  | `src/`, `examples/`, `fuzz/fuzz_targets/`, `tests/` | guardian is a short-lived tool: it allocates what each file and command needs, and the system takes it back at exit. One file-wide comment in each file |
-| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs` | Small visitor hooks with no assertions of their own; the fixtures pin each check |
+| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs` | Small visitor hooks with no assertions of their own; the fixtures and tests pin what each finds |
 | R6  | `src/process.rs`, `src/progress.rs` | The last signal, the groups to stop and the progress so far: a signal can come at any point |
 | R6  | `src/testing.rs`, `tests/cli.rs` | A counter, so each parallel test gets a directory of its own |
 | R6  | `fuzz/fuzz_targets/` | libFuzzer calls the target with no state, so the registry is read once into a global |
@@ -51,6 +51,7 @@ Feedback has to be fast enough that nobody waits for it. Each check runs at the 
 | `guardian check`, all of gui     | The same, for about 5,000 mutants            | 5 minutes |
 
 - Each finding gives `file:line:col`, ID, title and the registry's hint. The hook puts rule findings first and caps the count.
+- Rust has no such budget for `check`: each mutant is a build and a test run until the combined build (phase 7 of `docs/rust-plan.md`). One function of guardian's with two mutants takes 18 s without the command-line tests.
 - Anything slower than a parse (a compiler, a test run) stays out of the edit hook and goes in `check`.
 
 ## Done
@@ -79,4 +80,5 @@ The details are in the git history.
 
 - **tree-sitter-zig 1.1.2** can't parse Zig 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). guardian drops findings in unparsed regions. The grammar needs fixing, upstream or vendored.
 - **The call graph** covers only functions that the tests' programs compile. It says how many that is, and which programs failed to build. For Rust, a cycle that crosses crates isn't seen, an array inside a struct isn't counted, and there are no stack bounds yet.
+- **Mutation testing on Rust** runs only the tests of the mutant's own package, has fewer kinds than Zig's, and drops its kept results when any file changes.
 - **Ownership** has no types, so it can't follow which union field is active, division by zero or `.?`, and it skips functions with a labelled `switch`.

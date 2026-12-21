@@ -12,7 +12,7 @@
 //! - Each result is kept as soon as it is known, for the next run (`saved`).
 //!
 //! What to change, what to keep and what to report is shared. How a changed project is built and
-//! its tests run is an engine for each language ([`zig`]).
+//! its tests run is an engine for each language ([`zig`], [`rust`]).
 //!
 //! A mutant that doesn't compile is reported as such and left out of the score: it says
 //! nothing about the tests.
@@ -21,6 +21,7 @@
 //! needs, and the operating system takes it all back when it exits.
 
 mod accepted;
+mod rust;
 mod saved;
 mod zig;
 
@@ -364,7 +365,7 @@ pub fn targets(
         let Ok(text) = std::fs::read_to_string(&absolute) else {
             continue; // Deleted since the base.
         };
-        let mut mutants = languages::mutants(language, &text);
+        let mut mutants = languages::mutants(language, path, &text);
         mutants.retain(|mutant| {
             mutant.kind != Kind::Statement
                 || !languages::callee(language, &mutant.original)
@@ -496,9 +497,20 @@ pub fn run(
     };
     let tested = match language {
         Language::Zig => zig::run(&request, &mut tallies)?,
-        Language::Rust => return Err("mutation testing isn't built for Rust yet".to_owned()),
+        Language::Rust => rust::run(&request)?,
     };
     assert_eq!(tested.results.len(), given.len());
+    count(&mut tallies, &tested);
+    remove_copies(build_root);
+    progress::copies_in(None);
+    drop(lock);
+    Ok(tallies)
+}
+
+/// Adds each mutant to the tally of its file.
+fn count(tallies: &mut [Tally], tested: &Tested) {
+    assert_eq!(tested.targets.len(), tallies.len());
+    assert_eq!(tested.results.len(), tallies.len());
     for (file, verdicts) in tested.results.iter().enumerate() {
         let tally = &mut tallies[file];
         for (mutant, verdict) in verdicts.iter().enumerate() {
@@ -524,10 +536,6 @@ pub fn run(
             }
         }
     }
-    remove_copies(build_root);
-    progress::copies_in(None);
-    drop(lock);
-    Ok(tallies)
 }
 
 /// Where results go as they come: the kept ones, the log, and the progress.
@@ -675,6 +683,8 @@ fn describe(mutant: &Mutant) -> String {
                 .filter(|statement| !statement.is_empty() && !statement.starts_with("_ ="))
                 .collect();
             let value = match value.as_slice() {
+                // Rust's are whole blocks.
+                [block] if block.starts_with('{') => (*block).to_owned(),
                 [] => "{}".to_owned(),
                 statements => format!("{};", statements.join("; ")),
             };
@@ -720,9 +730,13 @@ fn label(outcome: Outcome) -> &'static str {
 
 /// The test command for mutation testing that the nearest `guardian.toml` names, as
 /// `[mutate] test = ["zig", "build", "unit"]`. A project whose usual test step also lints or
-/// checks formatting names one that only runs the tests: those checks would see mutants.
-pub fn configured_command(build_root: &Path) -> Result<Option<Vec<String>>, String> {
-    config::test_command(build_root, "mutate")
+/// checks formatting names one that only runs the tests: those checks would see mutants. Rust's
+/// is under `[mutate.rust]`.
+pub fn configured_command(
+    language: Language,
+    build_root: &Path,
+) -> Result<Option<Vec<String>>, String> {
+    config::test_command(language, build_root, "mutate")
 }
 
 /// Runs the tests with a time limit, and `variable` set if given. Standard error goes to
@@ -741,9 +755,20 @@ fn run_tests(
     run_command(language, copy, &mut process, timeout, errors)
 }
 
+/// Runs a command that builds in the copy's own cache, with a time limit.
 fn run_command(
     language: Language,
     copy: &Path,
+    process: &mut Command,
+    timeout: Duration,
+    errors: &Path,
+) -> (Outcome, String) {
+    process.envs(languages::copy_environment(language, copy));
+    run_timed(language, process, timeout, errors)
+}
+
+fn run_timed(
+    language: Language,
     process: &mut Command,
     timeout: Duration,
     errors: &Path,
@@ -752,7 +777,6 @@ fn run_command(
         return (Outcome::NoCompile, String::new());
     };
     process
-        .envs(languages::copy_environment(language, copy))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_file);
@@ -793,6 +817,18 @@ fn loop_until_exit(
     None
 }
 
+/// What a worker's copy is made from.
+struct CopySource<'a> {
+    /// The folder that is copied.
+    root: &'a Path,
+    /// Where the copies go: `WORK_ROOT`, in the build root.
+    work: &'a Path,
+    /// The build cache that each copy's starts as a clone of, if it gets one.
+    cache: Option<&'a Path>,
+    /// Folders that aren't copied, besides those that only hold build outputs.
+    skipped: &'a [PathBuf],
+}
+
 /// A copy of the build root for each name, without build outputs, caches or `.git`, each
 /// with a clone of the build cache.
 fn make_copies(
@@ -806,33 +842,60 @@ fn make_copies(
         .into_iter()
         .map(|cache| cache.canonicalize().unwrap_or(cache))
         .collect();
-    let files = source_files(build_root, &skipped)?;
+    let source = CopySource {
+        root: build_root,
+        work: &build_root.join(WORK_ROOT),
+        cache: Some(&build_root.join(CACHE)),
+        skipped: &skipped,
+    };
+    copies_from(language, &source, names)
+}
+
+/// A copy for each name, without build outputs, caches or `.git`.
+fn copies_from(
+    language: Language,
+    source: &CopySource<'_>,
+    names: &[&str],
+) -> Result<Vec<PathBuf>, String> {
+    assert!(source.work.ends_with(WORK_ROOT), "only guardian's folder");
+    let files = source_files(source.root, source.skipped)?;
     let mut copies = Vec::with_capacity(names.len());
     for name in names {
-        let copy = build_root.join(WORK_ROOT).join(name);
+        let copy = source.work.join(name);
         for relative in &files {
-            let target = copy.join(relative);
+            let (from, target) = (source.root.join(relative), copy.join(relative));
             let parent = target.parent().expect("a copied file is inside the copy");
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
-            std::fs::copy(build_root.join(relative), &target)
+            std::fs::copy(&from, &target)
                 .map_err(|error| format!("{}: {error}", target.display()))?;
+            keep_time(&from, &target);
         }
-        clone_cache(
-            &build_root.join(CACHE),
-            &languages::copy_cache(language, &copy),
-        );
-        link_outside(language, build_root, &copy)?;
+        if let Some(cache) = source.cache {
+            clone_cache(cache, &languages::copy_cache(language, &copy));
+        }
+        link_outside(language, source, &copy)?;
         copies.push(copy);
     }
+    assert_eq!(copies.len(), names.len());
     Ok(copies)
+}
+
+/// Gives a copied file the time of the one it stands for: cargo builds what is newer than its
+/// last build.
+fn keep_time(from: &Path, to: &Path) {
+    let time = std::fs::metadata(from).and_then(|found| found.modified());
+    let kept = time.and_then(|time| std::fs::File::open(to)?.set_modified(time));
+    if let Err(error) = kept {
+        eprintln!("guardian: {}: {error}", to.display());
+    }
 }
 
 /// Links each dependency the build names by a path outside it, such as `../lib`, where that
 /// path leads from the copy, which is deeper in the tree than the build root.
-fn link_outside(language: Language, build_root: &Path, copy: &Path) -> Result<(), String> {
-    for path in languages::outside_dependencies(language, build_root) {
-        let Ok(real) = build_root.join(&path).canonicalize() else {
+fn link_outside(language: Language, source: &CopySource<'_>, copy: &Path) -> Result<(), String> {
+    for path in languages::outside_dependencies(language, source.root) {
+        let Ok(real) = source.root.join(&path).canonicalize() else {
             continue; // The build fails the same way in the project.
         };
         let mut link = copy.to_path_buf();
@@ -847,7 +910,7 @@ fn link_outside(language: Language, build_root: &Path, copy: &Path) -> Result<()
                 | std::path::Component::Prefix(_) => {}
             }
         }
-        if link.exists() || !link.starts_with(build_root.join(WORK_ROOT)) {
+        if link.exists() || !link.starts_with(source.work) {
             continue;
         }
         if let Some(parent) = link.parent() {
@@ -895,10 +958,7 @@ fn source_files(build_root: &Path, skipped: &[PathBuf]) -> Result<Vec<PathBuf>, 
             .map_err(|error| format!("{}: {error}", relative.display()))?;
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if languages::GENERATED_DIRECTORIES
-                .iter()
-                .any(|generated| name == *generated)
-            {
+            if languages::is_build_output(&build_root.join(&relative), &name) {
                 continue;
             }
             let Ok(kind) = entry.file_type() else {
@@ -1102,6 +1162,48 @@ fn uncovered(mutants: &[Mutant]) -> impl Iterator<Item = Finding> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each verdict goes to its own count, and a hang counts as caught too.
+    #[test]
+    fn verdicts_are_counted_by_outcome() {
+        let text = "fn f(a: u8) -> u8 { a + 2 + a + 2 + a }\n";
+        let mutants = languages::mutants(Language::Rust, "src/a.rs", text);
+        assert_eq!(mutants.len(), 4);
+        let outcomes = [
+            Outcome::Caught,
+            Outcome::TimedOut,
+            Outcome::NoCompile,
+            Outcome::Survived,
+        ];
+        let tested = Tested {
+            targets: vec![Target {
+                path: "src/a.rs".to_owned(),
+                text: text.to_owned(),
+                mutants,
+            }],
+            results: vec![outcomes.map(|one| Some(Verdict::of(one))).to_vec()],
+        };
+        let mut tallies = [Tally::default()];
+        count(&mut tallies, &tested);
+        let [tally] = tallies;
+        assert_eq!((tally.caught, tally.timed_out), (2, 1));
+        assert_eq!((tally.no_compile, tally.survivors.len()), (1, 1));
+    }
+
+    /// cargo builds what is newer than its last build, so a copy has its source's time.
+    #[test]
+    fn a_copy_keeps_its_time() {
+        let dir = crate::testing::TempDir::new("keep-time");
+        dir.write("a", "");
+        dir.write("b", "");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let file = std::fs::File::open(&a).expect("it is there");
+        file.set_modified(old).expect("its time can be set");
+        keep_time(&a, &b);
+        let kept = std::fs::metadata(&b).and_then(|found| found.modified());
+        assert_eq!(kept.expect("it is there"), old);
+    }
 
     /// A name with a dot matches the end of the call's path; one without, its last part.
     #[test]

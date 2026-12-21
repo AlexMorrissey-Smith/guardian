@@ -90,7 +90,9 @@ fn close_of(block: &Block) -> u32 {
     place_of(block.brace_token.span.close()).line
 }
 
-fn has_test_attribute(attrs: &[Attribute]) -> bool {
+/// Whether these attributes make an item test code: `#[test]`, another crate's such as
+/// `#[tokio::test]`, or `#[cfg(test)]`.
+pub fn is_test_code(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         let is_test = attr
             .path()
@@ -232,7 +234,7 @@ impl Visitor {
     ) {
         let place = place_of(signature.fn_token.span);
         let name = signature.ident.to_string();
-        let is_test = self.in_test() || has_test_attribute(attrs);
+        let is_test = self.in_test() || is_test_code(attrs);
         for attr in attrs {
             let attr_words = words(attr.path());
             if attr_words.iter().any(|word| word.starts_with("proc_macro")) {
@@ -554,7 +556,7 @@ impl<'ast> Visit<'ast> for Visitor {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let is_test_module = has_test_attribute(&node.attrs);
+        let is_test_module = is_test_code(&node.attrs);
         self.test_module_depth += u32::from(is_test_module);
         self.module_path.push(node.ident.to_string());
         visit::visit_item_mod(self, node);
@@ -877,5 +879,23 @@ impl<'ast> Visit<'ast> for Visitor {
         }
         self.check_name(place_of(node.ident.span()), &name);
         visit::visit_pat_ident(self, node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_code_is_told_by_its_attributes() {
+        let is_test = |source: &str| {
+            let item: syn::ItemFn = syn::parse_str(source).expect("it parses");
+            is_test_code(&item.attrs)
+        };
+        assert!(is_test("#[test] fn f() {}"));
+        assert!(is_test("#[tokio::test] fn f() {}"));
+        assert!(is_test("#[cfg(test)] fn f() {}"));
+        assert!(!is_test("#[cfg(unix)] fn f() {}"));
+        assert!(!is_test("#[allow(test)] fn f() {}"));
     }
 }

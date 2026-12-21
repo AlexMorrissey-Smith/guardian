@@ -484,7 +484,7 @@ fn choose_command(
     let skips_proven = skips_proven(build_root)?;
     let mut last_error = String::new();
     let log = build_root.join(BASELINE_LOG);
-    let commands = match configured_command(build_root)? {
+    let commands = match configured_command(LANGUAGE, build_root)? {
         Some(command) => vec![command],
         None => languages::test_commands(LANGUAGE, build_root, files),
     };
@@ -510,8 +510,7 @@ fn choose_command(
         match ended {
             crate::process::Ended::Exited(status) if status.success() => {
                 let units = units::units(build_root, &command, &ran, &history);
-                let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
-                let seed = seed.unwrap_or_else(|| since.subsec_nanos());
+                let seed = seed.unwrap_or_else(new_seed);
                 return Ok(Chosen {
                     command,
                     timeout: (elapsed * TIMEOUT_FACTOR).max(TIMEOUT_MIN),
@@ -522,20 +521,12 @@ fn choose_command(
             }
             crate::process::Ended::Exited(_) => {}
             crate::process::Ended::Silent(_) => {
-                return Err(format!(
-                    "the tests hang before any change (`{}`); fix them first.\n{}",
-                    command.join(" "),
-                    crate::check::failure_text(LANGUAGE, &output)
-                ));
+                return Err(unchanged_tests("hang", &command, &output));
             }
             crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", command[0])),
         }
         if !languages::is_compile_error(LANGUAGE, &output) {
-            return Err(format!(
-                "the tests fail before any change (`{}`); fix them first.\n{}",
-                command.join(" "),
-                crate::check::failure_text(LANGUAGE, &output)
-            ));
+            return Err(unchanged_tests("fail", &command, &output));
         }
         last_error = output;
     }
@@ -544,6 +535,20 @@ fn choose_command(
         build_root.display(),
         crate::check::failure_text(LANGUAGE, &last_error)
     ))
+}
+
+fn new_seed() -> u32 {
+    let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    since.subsec_nanos()
+}
+
+/// Why nothing can be said of any mutant: what the tests do before there is one.
+fn unchanged_tests(what: &str, command: &[String], output: &str) -> String {
+    format!(
+        "the tests {what} before any change (`{}`); fix them first.\n{}",
+        command.join(" "),
+        crate::check::failure_text(LANGUAGE, output)
+    )
 }
 
 /// What builds with the cache have run. It is taken away until the next build has ended, so

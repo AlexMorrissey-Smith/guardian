@@ -9,6 +9,7 @@
 //!
 //! R3 exception: a short-lived tool, which allocates what each command needs.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,6 +73,8 @@ pub struct Workspace {
     pub has_lock: bool,
     /// Where cargo builds it: `CARGO_TARGET_DIR`, `build.target-dir` or `target`.
     pub target_directory: PathBuf,
+    /// The packages outside `root` that its members name by path.
+    pub outside: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -82,6 +85,18 @@ impl Workspace {
         } else {
             &[]
         }
+    }
+
+    /// The member whose folder holds the file at `path`: the one with the nearest `Cargo.toml`
+    /// above it. None for a file of another build, or of none.
+    pub fn owner(&self, path: &Path) -> Option<&Package> {
+        assert!(path.is_absolute());
+        let above = path.ancestors().skip(1);
+        let manifest = above
+            .map(|folder| folder.join("Cargo.toml"))
+            .find(|manifest| manifest.is_file())?;
+        let mut packages = self.packages.iter();
+        packages.find(|package| self.root.join(&package.manifest) == manifest)
     }
 
     /// `--locked` with a lock file, so cargo never changes it.
@@ -119,6 +134,20 @@ impl Build {
         }
         command
     }
+}
+
+/// What makes one cargo command build in `target`, wherever the project builds. Arguments, not
+/// variables: the tests that cargo runs would get those too, and some run cargo themselves.
+pub fn building_in(target: &Path) -> [String; 4] {
+    assert!(target.is_absolute(), "cargo runs in other folders");
+    let target = target.to_string_lossy().into_owned();
+    let quoted = toml::Value::String(target.clone());
+    [
+        "--target-dir".to_owned(),
+        target,
+        "--config".to_owned(),
+        format!("build.build-dir={quoted}"),
+    ]
 }
 
 /// The workspace around `build_root`, copied if it must be.
@@ -170,6 +199,7 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
         .iter()
         .map(|package_value| package(package_value, &root))
         .collect::<Result<Vec<Package>, String>>()?;
+    let outside = outside(&metadata, &root);
     let target_directory = metadata["target_directory"]
         .as_str()
         .map_or_else(|| root.join("target"), PathBuf::from);
@@ -185,7 +215,18 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
         root,
         packages,
         target_directory,
+        outside,
     })
+}
+
+/// The folders outside `root` of the dependencies that the members name by path.
+fn outside(metadata: &serde_json::Value, root: &Path) -> Vec<PathBuf> {
+    let list = |value: &serde_json::Value| value.as_array().cloned().unwrap_or_default();
+    let packages = list(&metadata["packages"]);
+    let dependencies = packages.iter().flat_map(|one| list(&one["dependencies"]));
+    let paths = dependencies.filter_map(|one| one["path"].as_str().map(PathBuf::from));
+    let found: BTreeSet<PathBuf> = paths.filter(|path| !path.starts_with(root)).collect();
+    found.into_iter().collect()
 }
 
 fn package(value: &serde_json::Value, root: &Path) -> Result<Package, String> {
@@ -221,7 +262,7 @@ pub fn target(value: &serde_json::Value) -> Option<Target> {
     })
 }
 
-fn read_manifest(path: &Path) -> Result<toml::Table, String> {
+pub fn read_manifest(path: &Path) -> Result<toml::Table, String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     text.parse()
@@ -229,7 +270,8 @@ fn read_manifest(path: &Path) -> Result<toml::Table, String> {
 }
 
 /// Copies the workspace's files, as git lists them, into guardian's folder, and returns where.
-/// What an earlier copy left goes first, except the `Cargo.lock` cargo wrote there.
+/// A file that is already there as it should be isn't touched: another step can be building
+/// from the copy. What the workspace no longer has goes, except the `Cargo.lock` cargo wrote.
 fn copy(project_root: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
     let relative = workspace_root
         .strip_prefix(project_root)
@@ -241,7 +283,6 @@ fn copy(project_root: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
         name.join("_")
     };
     let destination = project_root.join(COPIES).join(name);
-    clear(&destination)?;
     let listed = crate::git::run(
         workspace_root,
         &[
@@ -252,10 +293,12 @@ fn copy(project_root: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
             "--exclude-standard",
         ],
     )?;
-    let files: Vec<&str> = listed
+    let files: BTreeSet<&str> = listed
         .split('\0')
         .filter(|path| !path.is_empty() && !path.starts_with(".guardian/"))
         .filter(|path| !crate::languages::is_in_cargo_output(workspace_root, path))
+        // One that is deleted from the working tree can still be in the index.
+        .filter(|path| workspace_root.join(path).is_file())
         .collect();
     if files.len() > COPY_FILES_MAX {
         return Err(format!(
@@ -263,12 +306,14 @@ fn copy(project_root: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
             workspace_root.display()
         ));
     }
+    remove_others(&destination, &files)?;
     for file in files {
-        let from = workspace_root.join(file);
-        if !from.is_file() {
-            continue; // Deleted from the working tree, but still in the index.
+        let (from, to) = (workspace_root.join(file), destination.join(file));
+        let wanted =
+            std::fs::read(&from).map_err(|error| format!("{}: {error}", from.display()))?;
+        if std::fs::read(&to).is_ok_and(|there| there == wanted) {
+            continue;
         }
-        let to = destination.join(file);
         if let Some(parent) = to.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
@@ -278,22 +323,69 @@ fn copy(project_root: &Path, workspace_root: &Path) -> Result<PathBuf, String> {
     Ok(destination)
 }
 
-/// Empties a copy, keeping its `Cargo.lock`.
-fn clear(destination: &Path) -> Result<(), String> {
-    let Ok(entries) = std::fs::read_dir(destination) else {
-        return Ok(()); // No copy yet.
-    };
-    for entry in entries.flatten() {
-        if entry.file_name() == "Cargo.lock" {
-            continue;
-        }
-        let path = entry.path();
-        let removed = if path.is_dir() && !path.is_symlink() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
+/// Removes the files of a copy that aren't in `files`, but for its `Cargo.lock`.
+fn remove_others(destination: &Path, files: &BTreeSet<&str>) -> Result<(), String> {
+    let mut folders = vec![destination.to_path_buf()];
+    for _ in 0..COPY_FILES_MAX {
+        let Some(folder) = folders.pop() else {
+            return Ok(());
         };
-        removed.map_err(|error| format!("{}: {error}", path.display()))?;
+        // Nothing to read is no copy yet.
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            assert!(path.starts_with(destination), "only the copy is changed");
+            let inside = path.strip_prefix(destination).unwrap_or(&path);
+            let name = inside.to_string_lossy();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+            } else if name != "Cargo.lock" && !files.contains(&*name) {
+                std::fs::remove_file(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+            }
+        }
     }
-    Ok(())
+    Err(format!(
+        "more than {COPY_FILES_MAX} folders in {}",
+        destination.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a copy no longer has goes, but not the `Cargo.lock` that cargo wrote there.
+    #[test]
+    fn a_copy_keeps_only_its_files_and_lock() {
+        let dir = crate::testing::TempDir::new("copy-others");
+        for file in ["src/a.rs", "src/old.rs", "Cargo.lock"] {
+            dir.write(file, "");
+        }
+        remove_others(dir.path(), &BTreeSet::from(["src/a.rs"])).expect("it can be changed");
+        assert!(dir.path().join("src/a.rs").is_file());
+        assert!(dir.path().join("Cargo.lock").is_file());
+        assert!(!dir.path().join("src/old.rs").exists());
+    }
+
+    /// A copy has the files git lists, and one that is already there isn't written again.
+    #[test]
+    fn a_copy_rewrites_only_what_differs() {
+        let dir = crate::testing::TempDir::new("copy-differs");
+        dir.git(&["init", "-q"]);
+        dir.write("a.rs", "1");
+        dir.write("b.rs", "1");
+        dir.write(".guardian/c.rs", "1");
+        let to = copy(dir.path(), dir.path()).expect("it can be copied");
+        assert!(!to.join(".guardian/c.rs").exists());
+        let written = |name: &str| {
+            let found = std::fs::metadata(to.join(name)).and_then(|found| found.modified());
+            found.expect("it is there")
+        };
+        let before = (written("a.rs"), written("b.rs"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        dir.write("b.rs", "2");
+        assert_eq!(copy(dir.path(), dir.path()), Ok(to.clone()));
+        assert_eq!(written("a.rs"), before.0);
+        assert_ne!(written("b.rs"), before.1);
+    }
 }

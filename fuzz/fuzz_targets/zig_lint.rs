@@ -1,6 +1,6 @@
 //! Any text through the whole Zig lint and mutant selection. Nothing may panic, every
 //! finding must point inside the file at a registered ID, and every mutant's byte range
-//! must hold the token it replaces.
+//! must hold the text it replaces.
 
 #![no_main]
 
@@ -29,12 +29,12 @@ fuzz_target!(|data: &[u8]| {
         assert!(finding.column >= 1, "{finding:?}");
         assert!(REGISTRY.find(finding.id).is_some(), "{finding:?}");
     }
-    for mutant in languages::mutants(Language::Zig, text) {
-        assert!(mutant.start < mutant.end, "{mutant:?}");
-        assert_eq!(
-            text.get(mutant.start..mutant.end),
-            Some(mutant.original.as_str()),
-            "{mutant:?}"
-        );
+    for mutant in languages::mutants(Language::Zig, "src/fuzz.zig", text) {
+        // An empty body is written into, so nothing has to be there.
+        assert!(mutant.start <= mutant.end, "{mutant:?}");
+        // A statement is taken out with its whole line, and only it is named.
+        let changed = text.get(mutant.start..mutant.end);
+        let holds = changed.is_some_and(|changed| changed.contains(&mutant.original));
+        assert!(holds, "{mutant:?}");
     }
 });

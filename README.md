@@ -4,7 +4,7 @@ Power of Ten rules for Zig and Rust, with one analyser that runs on any source t
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So does `callgraph`, for recursion and stack arrays but not stack bounds. Mutation testing and fuzzing aren't built for Rust yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
+**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So does `callgraph`, for recursion and stack arrays but not stack bounds. So do `mutate`, which builds once for each mutant, and `fuzz`. The combined mutation build and stack bounds aren't built for Rust yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
 
 ## Layout
 
@@ -114,6 +114,27 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
 
+### Mutation testing on Rust
+
+The report, the score, accepted mutants and kept results are the same as Zig's. The engine is simpler, and slower:
+
+- **One build for each mutant.** Each is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included. The time is about that of one such build and test run for each mutant, over up to 8 workers.
+- **Only its own package's tests** run, not those of packages that use it.
+- **The copies have no `.git`.** The unchanged tests run in one first, so a test that needs the project's own folder stops the run with a message, instead of seeming to catch every mutant.
+- **Nothing of the project's changes.** The copies start as clones of `.guardian/rust/mutate-target`, which holds one build of the tests. A path in a manifest that leaves the workspace is written out in full in the copy.
+- **Hangs.** Tests that take 10 times as long as unchanged, and at least 10 seconds, count as hung. The build isn't counted.
+- **Kinds.** `<` and `<=`, `>` and `>=`, `==` and `!=`, `&&` and `||`, `+` and `-`, `0` and `1`, and the whole body of a function that returns `bool` or nothing. Zig has more.
+- **Left out:** test code, `const` and `static` items, the arguments of macros, build scripts, examples, benchmarks, and modules that only a `#[cfg(test)] mod` declares.
+- **Kept results** hold until any file of the workspace changes.
+- **The test command** can be the project's own. It must build in `CARGO_TARGET_DIR`:
+
+    ```toml
+    [mutate.rust]
+    test = ["cargo", "nextest", "run"]
+    ```
+
+`--seed`, `[mutate] static`, `recheck` and `skip_calls` are Zig's only.
+
 ### Progress
 
 `guardian check` and `guardian mutate` print each step's name when it starts and its time when it ends. During mutation testing a line at least every 10 seconds gives the mutants done, caught, survived and timed out, the time so far and an estimate of the time left. `.guardian/progress.txt` holds the same, replaced in one step, and each survivor is printed as it is found.
@@ -130,6 +151,8 @@ test = ["zig", "build", "fuzz"]
 `check` and `fuzz` run every step to the end, so one failure hides no other. A step that prints nothing for 15 minutes is stopped as hung, with everything it started; `GUARDIAN_IDLE_MINUTES` changes the limit.
 
 `zig build test --fuzz` ends with success even when an input fails, so guardian reads its output. Each failing input is kept in `.guardian/fuzz/`. Zig can't be told to try one first, so put it beside its test and in the test's options, `.corpus = &.{@embedFile("<name>")}`. Every test run then tries it.
+
+On Rust, `fuzz` runs two kinds. `#[test] fn fuzz_<name>()` functions read how many inputs to try from `FUZZ_RUNS`, and run in `release-safe` if the project defines it, else in `release`; `[fuzz.rust] test` names another command. The cargo-fuzz targets that `fuzz/Cargo.toml` declares are built once and then each run, for 30 seconds unless `--runs` gives a count; a target that is still loading its saved inputs then runs on until they are loaded. They need a nightly toolchain, cargo-fuzz and an up-to-date `fuzz/Cargo.lock`; without those they are skipped, with the reason. They start from `fuzz/corpus` and `fuzz/seeds`, and what they add goes in `.guardian/rust/fuzz`, not the project. Everything builds in `.guardian/rust/fuzz-target`.
 
 ### Starting a project
 
@@ -149,7 +172,7 @@ This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy l
 
 The tests run with `cargo test --no-fail-fast`, doctests included, in `dev` and in `release-safe` if `Cargo.toml` defines it, then `cargo fmt --check` and Clippy, all across the workspace. No target is named, so one marked `test = false`, as each cargo-fuzz target is, stays out. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
 
-Nothing of the project's changes. With a `Cargo.lock`, every command passes `--locked`, and the tests use the project's own target. So does Clippy at the project's own levels, since that is the project's own `cargo clippy`; with guardian's flags, which would rebuild that output, it builds in `.guardian/rust/target`. The call graph builds each library, binary and test target in `.guardian/rust/ir-target`, which starts as a copy-on-write clone of the dependencies in the project's debug build. Clippy's findings in a path dependency that isn't a workspace member, such as a vendored crate, don't count. With no `Cargo.lock`, with none, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
+Nothing of the project's changes. With a `Cargo.lock`, every command passes `--locked`, and the tests use the project's own target. So does Clippy at the project's own levels, since that is the project's own `cargo clippy`; with guardian's flags, which would rebuild that output, it builds in `.guardian/rust/target`. The call graph builds each library, binary and test target in `.guardian/rust/ir-target`, which starts as a copy-on-write clone of the dependencies in the project's debug build. Clippy's findings in a path dependency that isn't a workspace member, such as a vendored crate, don't count. With no `Cargo.lock`, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
 
 In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
 

@@ -5,7 +5,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
-use crate::git::Fingerprint;
+use crate::git::{FILES_MAX, Fingerprint, collect_files};
 use crate::registry::Language;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,9 +28,6 @@ const FOLDER_OPTIONS: [&str; 5] = [
     "--zig-lib-dir",
     "-iframework",
 ];
-/// More files than this in one binary, and the search for them stops.
-const FILES_MAX: usize = 20_000;
-
 /// A command as the build runs it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Invocation {
@@ -491,36 +488,8 @@ fn unit(root: &Path, compile: Invocation, runs: Vec<Invocation>) -> Unit {
 /// A hash of every file under `root` but build outputs and caches.
 pub fn hash_folder(root: &Path) -> String {
     let mut fingerprint = Fingerprint::new();
-    let mut files = BTreeSet::new();
-    collect(root, root, &mut files);
-    for file in files {
-        fingerprint.update(file.as_bytes());
-        fingerprint.update(&std::fs::read(root.join(&file)).unwrap_or_default());
-    }
+    fingerprint.folder(root);
     fingerprint.hex()
-}
-
-/// Adds the files under `folder`, relative to `root` where they are inside it.
-fn collect(root: &Path, folder: &Path, files: &mut BTreeSet<String>) {
-    let mut pending = vec![folder.to_path_buf()];
-    while let Some(next) = pending.pop() {
-        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let is_generated = super::super::GENERATED_DIRECTORIES
-                .iter()
-                .any(|generated| name == *generated);
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() && !is_generated {
-                pending.push(entry.path());
-            } else if kind.is_file() && files.len() < FILES_MAX {
-                let path = entry.path();
-                let shown = path.strip_prefix(root).unwrap_or(&path);
-                files.insert(shown.to_string_lossy().into_owned());
-            }
-        }
-    }
 }
 
 /// Every file the compiler reads for this command, but Zig's own library: what the command
@@ -548,7 +517,7 @@ fn files(root: &Path, argv: &[String]) -> Option<BTreeSet<String>> {
         if full.is_file() {
             pending.push(normalize(path));
         } else if full.is_dir() && full.starts_with(root) {
-            collect(root, &full, &mut files);
+            collect_files(root, &full, &mut files);
         }
     }
     while let Some(file) = pending.pop() {
@@ -666,6 +635,38 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a command reads: the files it names, what those import, and the folders under the
+    /// root, but not options, values or folders outside it.
+    #[test]
+    fn the_files_of_a_command_are_followed() {
+        let dir = crate::testing::TempDir::new("unit-files");
+        dir.write("p/src/a.zig", "const b = @import(\"b.zig\");\n");
+        dir.write("p/src/b.zig", "const a = @import(\"a.zig\");\n");
+        dir.write("p/src/notes.txt", "\"c.zig\"");
+        dir.write("p/src/c.zig", "");
+        dir.write("p/include/a.h", "");
+        dir.write("other/b.h", "");
+        let root = dir.path().join("p");
+        let outside = dir.path().join("other").to_string_lossy().into_owned();
+        let argv = [
+            "zig",
+            "test",
+            "-Mroot=src/a.zig",
+            "src/notes.txt",
+            "-Iinclude",
+            "-lc",
+            "",
+        ];
+        let mut argv = argv.map(str::to_owned).to_vec();
+        argv.push(outside);
+        let found = files(&root, &argv).expect("no name is put together");
+        let found: Vec<&str> = found.iter().map(String::as_str).collect();
+        assert_eq!(
+            found,
+            ["include/a.h", "src/a.zig", "src/b.zig", "src/notes.txt"]
+        );
+    }
 
     const OUTPUT: &str = "\
 info(verbose): /z/bin/zig build-exe --name configurer -Mroot=/z/lib/zig/compiler/configurer.zig \

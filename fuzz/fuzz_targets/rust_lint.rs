@@ -29,4 +29,11 @@ fuzz_target!(|data: &[u8]| {
         assert!(finding.column >= 1, "{finding:?}");
         assert!(REGISTRY.find(finding.id).is_some(), "{finding:?}");
     }
+    for mutant in languages::mutants(Language::Rust, "src/fuzz.rs", text) {
+        assert_eq!(
+            text.get(mutant.start..mutant.end),
+            Some(mutant.original.as_str()),
+            "{mutant:?}"
+        );
+    }
 });

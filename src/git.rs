@@ -4,12 +4,15 @@
 //! needs, and the operating system takes it all back when it exits.
 
 use crate::finding::Finding;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
 /// Git's hash for a tree with no files: the base before the first commit.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The most files a hash covers; a search for more of them stops.
+pub const FILES_MAX: usize = 20_000;
 
 /// The lines of one file that changed. Line numbers are 1-based and ranges inclusive.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -192,14 +195,67 @@ impl Fingerprint {
         self.0 = self.0.wrapping_mul(0x0100_0000_01b3) ^ 0xff;
     }
 
+    /// Every file under `root` but build outputs and caches, by name and contents.
+    pub fn folder(&mut self, root: &Path) {
+        let mut files = BTreeSet::new();
+        collect_files(root, root, &mut files);
+        assert!(files.len() <= FILES_MAX);
+        for file in files {
+            self.update(file.as_bytes());
+            self.update(&std::fs::read(root.join(&file)).unwrap_or_default());
+        }
+    }
+
     pub fn hex(&self) -> String {
         format!("{:016x}", self.0)
+    }
+}
+
+/// Adds the files under `folder`, but for build outputs and caches: relative to `root` where
+/// they are inside it.
+pub fn collect_files(root: &Path, folder: &Path, files: &mut BTreeSet<String>) {
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in std::fs::read_dir(&next).into_iter().flatten().flatten() {
+            let is_output = crate::languages::is_build_output(&next, &entry.file_name());
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && !is_output {
+                pending.push(entry.path());
+            } else if kind.is_file() && files.len() < FILES_MAX {
+                let path = entry.path();
+                let shown = path.strip_prefix(root).unwrap_or(&path);
+                files.insert(shown.to_string_lossy().into_owned());
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder's hash covers each file's name and contents, but not what a build writes.
+    #[test]
+    fn a_folder_hash_covers_its_files() {
+        let dir = crate::testing::TempDir::new("folder-hash");
+        dir.write("a/b.zig", "1");
+        dir.write(".git/HEAD", "x");
+        let mut files = BTreeSet::new();
+        collect_files(dir.path(), &dir.path().join("a"), &mut files);
+        assert_eq!(files, BTreeSet::from(["a/b.zig".to_owned()]));
+        let hash = || {
+            let mut fingerprint = Fingerprint::new();
+            fingerprint.folder(dir.path());
+            fingerprint.hex()
+        };
+        let first = hash();
+        dir.write(".git/HEAD", "y");
+        assert_eq!(hash(), first);
+        dir.write("a/b.zig", "2");
+        assert_ne!(hash(), first);
+    }
 
     /// Seeded random edits of a real diff: nothing panics, and every range is 1-based and in
     /// order.

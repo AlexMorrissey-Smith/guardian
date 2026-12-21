@@ -50,6 +50,7 @@ const ZIG_CACHE: &str = ".zig-cache";
 const ZIG_LOCAL_CACHE: &str = "ZIG_LOCAL_CACHE_DIR";
 /// Where Cargo builds when the project moves it.
 const CARGO_TARGET_DIR: &str = "CARGO_TARGET_DIR";
+const CARGO_BUILD_DIR: &str = "CARGO_BUILD_BUILD_DIR";
 
 /// Folders that hold build outputs, caches, fetched dependencies and version control:
 /// nothing in them is the project's own source.
@@ -116,7 +117,7 @@ pub enum Step {
 }
 
 /// The language a step runs in for this build, or why it can't run there: no build file and
-/// no test root, or a language that it isn't built for yet.
+/// no test root.
 pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
     let name = match step {
         Step::CallGraph => "the call graph",
@@ -124,9 +125,7 @@ pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language
         Step::Fuzzing => "fuzzing",
     };
     match language_of_build(build_root, &Language::ALL) {
-        Some(Language::Zig) => Ok(Language::Zig),
-        Some(Language::Rust) if step == Step::CallGraph => Ok(Language::Rust),
-        Some(Language::Rust) => Err(format!("{name} isn't built for Rust yet")),
+        Some(language) => Ok(language),
         None => Err(format!(
             "no build.zig, src/root.zig or src/main.zig in {}, so {name} can't run",
             build_root.display()
@@ -294,11 +293,11 @@ pub fn skipped_calls(language: Language) -> &'static [&'static str] {
     }
 }
 
-/// The changes mutation testing tries in a file. None yet for Rust.
-pub fn mutants(language: Language, text: &str) -> Vec<crate::mutate::Mutant> {
+/// The changes mutation testing tries in the file at `path`, which tells Rust's test files.
+pub fn mutants(language: Language, path: &str, text: &str) -> Vec<crate::mutate::Mutant> {
     match language {
         Language::Zig => zig::mutants(text),
-        Language::Rust => Vec::new(),
+        Language::Rust => rust::mutants::mutants(path, text),
     }
 }
 
@@ -335,7 +334,10 @@ pub fn cache_environment(
 ) -> Vec<(String, std::path::PathBuf)> {
     match language {
         Language::Zig => vec![(ZIG_LOCAL_CACHE.to_owned(), cache.to_path_buf())],
-        Language::Rust => vec![(CARGO_TARGET_DIR.to_owned(), cache.to_path_buf())],
+        // The second is where newer cargo puts what it doesn't hand out, if a project moves it.
+        Language::Rust => [CARGO_TARGET_DIR, CARGO_BUILD_DIR]
+            .map(|name| (name.to_owned(), cache.to_path_buf()))
+            .to_vec(),
     }
 }
 
@@ -383,7 +385,7 @@ pub fn test_commands(
 ) -> Vec<Vec<String>> {
     match language {
         Language::Zig => zig::test_commands(build_root, files),
-        Language::Rust => Vec::new(),
+        Language::Rust => vec![vec!["cargo".to_owned(), "test".to_owned()]],
     }
 }
 
@@ -395,27 +397,65 @@ pub fn is_compile_error(language: Language, output: &str) -> bool {
     }
 }
 
-/// One fuzz run's command.
+/// One command of a fuzz run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzCommand {
+    /// Which of the build's runs it is, or nothing when it has only one.
+    pub name: String,
     pub argv: Vec<String>,
+    pub environment: Vec<(String, String)>,
+    pub directory: std::path::PathBuf,
+    /// It stops after this long, if it hasn't tried every input by then.
+    pub seconds_max: Option<u64>,
+    /// It tries no input: it builds what the commands after it run.
+    pub is_build: bool,
 }
 
-/// The fuzz runs for a build whose sources are `files`, each trying `runs` inputs; empty when
-/// it has no fuzz tests. `configured` is the project's own command for them, if it has one.
-pub fn fuzz_commands(
+/// What there is to fuzz in a build.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Fuzzing {
+    pub commands: Vec<FuzzCommand>,
+    /// What can't be run here, with the reason.
+    pub skipped: Vec<String>,
+}
+
+/// The fuzz runs for the build in `build_root`, whose sources are `files`, each trying `runs`
+/// inputs; none when it has no fuzz tests. `configured` is the project's own command for them,
+/// if it has one.
+pub fn fuzzing(
     language: Language,
+    (project_root, build_root): (&std::path::Path, &std::path::Path),
     configured: Option<Vec<String>>,
     files: &[(std::path::PathBuf, String)],
     runs: u64,
-) -> Vec<FuzzCommand> {
-    let sources: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
+) -> Result<Fuzzing, String> {
     match language {
-        Language::Zig => zig::fuzz_command(configured, &sources, runs)
-            .map(|argv| FuzzCommand { argv })
-            .into_iter()
-            .collect(),
-        Language::Rust => Vec::new(),
+        Language::Zig => {
+            let sources: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
+            let command = zig::fuzz_command(configured, &sources, runs);
+            let command = command.map(|argv| FuzzCommand {
+                name: String::new(),
+                seconds_max: None,
+                argv,
+                environment: Vec::new(),
+                directory: build_root.to_path_buf(),
+                is_build: false,
+            });
+            Ok(Fuzzing {
+                commands: command.into_iter().collect(),
+                skipped: Vec::new(),
+            })
+        }
+        Language::Rust => rust::fuzz::runs(project_root, build_root, configured, files, runs),
+    }
+}
+
+/// Whether a line of a fuzz run's output says that an input failed, besides those that say one
+/// was saved. Rust's seeded tests save none.
+pub fn is_failed_input(language: Language, line: &str) -> bool {
+    match language {
+        Language::Zig => false,
+        Language::Rust => line.starts_with("test ") && line.ends_with("... FAILED"),
     }
 }
 
@@ -423,7 +463,7 @@ pub fn fuzz_commands(
 pub fn saved_input(language: Language, line: &str) -> Option<&str> {
     match language {
         Language::Zig => zig::saved_input(line),
-        Language::Rust => None,
+        Language::Rust => rust::fuzz::saved_input(line),
     }
 }
 
@@ -640,6 +680,18 @@ const RUST_IDS: [&str; 25] = [
 mod tests {
     use super::*;
     use crate::registry;
+
+    #[test]
+    fn only_rust_names_a_failed_fuzz_test() {
+        let failed = "test tests::fuzz_a ... FAILED";
+        assert!(is_failed_input(Language::Rust, failed));
+        assert!(!is_failed_input(Language::Zig, failed));
+        assert!(!is_failed_input(
+            Language::Rust,
+            "test tests::fuzz_a ... ok"
+        ));
+        assert!(!is_failed_input(Language::Rust, "note: a ... FAILED"));
+    }
 
     fn ids(text: &str) -> Vec<&'static str> {
         let registry = registry::load().expect("the shipped registry is valid");
@@ -864,8 +916,22 @@ mod tests {
         }
     }
 
-    /// Seeded random edits of every Rust fixture, through the lexer, syn and the checks:
-    /// nothing panics, and findings point inside the file.
+    /// The text of every fixture in this folder with this extension.
+    fn fixtures(folder: &str, extension: &str) -> Vec<String> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let directory = root.join("tests/fixtures").join(folder);
+        let entries = std::fs::read_dir(&directory).expect("the fixtures exist");
+        let paths = entries.flatten().map(|entry| entry.path());
+        let texts = paths
+            .filter(|path| path.extension().is_some_and(|found| found == extension))
+            .filter_map(|path| std::fs::read_to_string(path).ok());
+        let texts: Vec<String> = texts.collect();
+        assert!(!texts.is_empty(), "{folder} has fixtures");
+        texts
+    }
+
+    /// Seeded random edits of every Rust fixture, through the lexer, syn, the checks and the
+    /// mutants: nothing panics, findings point inside the file, and mutants hold their text.
     #[test]
     fn fuzz_rust_lint() {
         use crate::testing::{check, ensure};
@@ -874,15 +940,8 @@ mod tests {
             "impl ",
         ];
         let registry = registry::load().expect("the shipped registry is valid");
-        let directory =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rust");
-        let fixtures: Vec<String> = std::fs::read_dir(&directory)
-            .expect("the fixtures exist")
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|found| found == "rs"))
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .collect();
-        check("rust lint", |generator| {
+        let fixtures = fixtures("rust", "rs");
+        check("rust lint and mutants", |generator| {
             let fixture = generator.pick(&fixtures)?;
             let text = generator.mutate(fixture, &PIECES)?;
             let lines = text.lines().count() + 1;
@@ -891,6 +950,12 @@ mod tests {
                     (1..=lines).contains(&finding.line) && finding.line_last >= finding.line,
                     || format!("{finding:?} in {text:?}"),
                 )?;
+            }
+            for mutant in mutants(Language::Rust, "src/fuzz.rs", &text) {
+                let changed = text.get(mutant.start..mutant.end);
+                ensure(changed == Some(mutant.original.as_str()), || {
+                    format!("{mutant:?} in {text:?}")
+                })?;
             }
             Ok(())
         });
@@ -920,18 +985,7 @@ mod tests {
             "pub ",
         ];
         let registry = registry::load().expect("the shipped registry is valid");
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zig");
-        let fixtures: Vec<String> = std::fs::read_dir(&directory)
-            .expect("the fixtures exist")
-            .flatten()
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "zig")
-            })
-            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-            .collect();
+        let fixtures = fixtures("zig", "zig");
         check("lint and mutants", |generator| {
             let fixture = generator.pick(&fixtures)?;
             let text = generator.mutate(fixture, &PIECES)?;
@@ -948,7 +1002,7 @@ mod tests {
             }
             // What a mutant says it changes is in what it changes: the same, or for a removed
             // statement, its line.
-            for mutant in mutants(Language::Zig, &text) {
+            for mutant in mutants(Language::Zig, "a.zig", &text) {
                 let changed = text.get(mutant.start..mutant.end);
                 ensure(
                     changed.is_some_and(|changed| {

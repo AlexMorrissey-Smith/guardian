@@ -154,13 +154,13 @@ pub fn programs(project_root: &Path, build_root: &Path) -> Result<Vec<Program>, 
     Ok(programs)
 }
 
-/// The first time, starts guardian's target folder with clones of the dependencies in the
+/// The first time, starts a target folder of guardian's with clones of the dependencies in the
 /// project's debug build. It holds cargo's lock on that build meanwhile, so no half-written
 /// file is cloned. The project's own crates, `members`, are left out: they are built anew.
-fn seed(source: &Path, ir_target: &Path, members: &[&str]) -> Result<(), String> {
-    assert_ne!(source, ir_target, "the call graph builds apart");
-    assert!(ir_target.is_absolute());
-    let (source, seeded) = (source.join(DEBUG), ir_target.join(DEBUG));
+pub fn seed(source: &Path, guardians: &Path, members: &[&str]) -> Result<(), String> {
+    assert_ne!(source, guardians, "guardian builds apart");
+    assert!(guardians.is_absolute());
+    let (source, seeded) = (source.join(DEBUG), guardians.join(DEBUG));
     if seeded.is_dir() {
         return Ok(());
     }

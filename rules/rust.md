@@ -215,14 +215,16 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | Command                    | What it does                                                                                       |
 | -------------------------- | -------------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`  | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`           | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines         |
+| `guardian check`           | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines, call graph, mutants, fuzzing |
+| `guardian mutate [--changed] [file...]` | Mutation testing, in copies of the workspace; `--changed` keeps only changed functions |
+| `guardian fuzz [--runs n]` | The `fuzz_*` tests and cargo-fuzz targets |
 | `guardian report`          | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
 | `guardian baseline`        | Records today's counts in `guardian-baseline.txt`                                                  |
 | `cargo test`               | The project's tests: the fast loop while you work                                                  |
 | `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
 | `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
 
-`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate, and works out no stack bounds yet. It builds in `.guardian/rust/ir-target`. guardian doesn't test mutants or fuzz for Rust yet: those commands say so and stop. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
+`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate, and works out no stack bounds yet. It builds in `.guardian/rust/ir-target`. Mutation testing builds and runs a package's tests once for each mutant, so it is slow: `check` tries only the functions you changed. A test MUST pass in a copy of the workspace with no `.git`. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
 
 ## Rust notes
 

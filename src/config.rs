@@ -81,9 +81,26 @@ pub fn nearest(
     Ok(settings.and_then(|settings| settings.get(name)).cloned())
 }
 
-/// The build command under `[section]`, such as `test = ["zig", "build", "unit"]`.
-pub fn test_command(build_root: &Path, section: &str) -> Result<Option<Vec<String>>, String> {
-    let Some(words) = nearest(build_root, section, "test")? else {
+/// The build command under `[section]`, such as `test = ["zig", "build", "unit"]`. Rust's is
+/// under `[section.rust]`, since one project can have both languages.
+pub fn test_command(
+    language: Language,
+    build_root: &Path,
+    section: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let (found, table, example) = match language {
+        Language::Zig => (
+            nearest(build_root, section, "test")?,
+            section.to_owned(),
+            "[\"zig\", \"build\", \"unit\"]",
+        ),
+        Language::Rust => (
+            nearest(build_root, section, "rust")?.and_then(|rust| rust.get("test").cloned()),
+            format!("{section}.rust"),
+            "[\"cargo\", \"test\", \"--lib\"]",
+        ),
+    };
+    let Some(words) = found else {
         return Ok(None);
     };
     let command: Option<Vec<String>> = words.as_array().and_then(|parts| {
@@ -95,8 +112,7 @@ pub fn test_command(build_root: &Path, section: &str) -> Result<Option<Vec<Strin
     match command {
         Some(command) if !command.is_empty() => Ok(Some(command)),
         _ => Err(format!(
-            "{FILE}: `[{section}] test` must be a list of words, such as [\"zig\", \"build\", \
-             \"unit\"]"
+            "{FILE}: `[{table}] test` must be a list of words, such as {example}"
         )),
     }
 }

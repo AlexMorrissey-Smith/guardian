@@ -772,8 +772,8 @@ fn git_status(repo: &Repo) -> String {
 }
 
 /// `check` on a Cargo package runs its tests, doctests too, in `dev` and `release-safe`,
-/// `cargo fmt --check` and Clippy, holds changed lines to the shared rules, and says which
-/// steps aren't built for Rust yet.
+/// `cargo fmt --check` and Clippy, holds changed lines to the shared rules, and mutates the
+/// function that changed.
 #[test]
 fn check_runs_a_rust_project() {
     if !has("cargo") {
@@ -808,10 +808,172 @@ fn check_runs_a_rust_project() {
         "rust-clippy: pass (0 rule violation(s); guardian's levels)",
         "src/lib.rs:1:4: R20 TODO comment",
         "callgraph: pass (0 rule violation(s))",
-        "mutate: skipped: mutation testing isn't built for Rust yet",
-        "fuzz: skipped: fuzzing isn't built for Rust yet",
+        "mutate: pass (0 survivor(s))",
+        "mutate src/lib.rs: 1 of 1 caught",
+        "fuzz: none (no fuzz tests)",
     ] {
         assert!(report.contains(step), "{step}\n{report}");
+    }
+}
+
+/// Three functions to mutate. The tests try `at_limit` at 1 and 100 but not at its limit, 10.
+/// `a.to_owned() - "!"` doesn't compile, and `countdown` never ends if it counts by 0 or past 0.
+const MUTATED: &str = r#"#[cfg(test)]
+mod helper;
+
+pub fn at_limit(x: u32) -> bool {
+    x < next_door::LIMIT
+}
+
+pub fn joined(a: &str) -> String {
+    a.to_owned() + "!"
+}
+
+pub fn countdown(from: u64) -> u64 {
+    let mut left = from;
+    while left > 0 {
+        left = left.wrapping_sub(1);
+    }
+    left
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn works() {
+        assert!(helper::yes() && at_limit(1) && !at_limit(100));
+        assert_eq!(joined("a"), "a!");
+        assert_eq!(countdown(3), 0);
+        assert!(std::env::var_os("CARGO_TARGET_DIR").is_none());
+    }
+}
+"#;
+
+/// A package in `app/` that depends on the one beside it, with `MUTATED` in its library.
+fn mutated_repo(name: &str) -> Repo {
+    let repo = Repo::new(name);
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    let package = "[package]\nedition = \"2024\"\nname = ";
+    repo.write("near/Cargo.toml", &format!("{package}\"next_door\"\n"));
+    repo.write("near/src/lib.rs", "pub const LIMIT: u32 = 10;\n");
+    repo.write(
+        "app/Cargo.toml",
+        &format!(
+            "{package}\"app\"\n\n[workspace]\n\n\
+             [dependencies]\nnext_door = {{ path = \"../near\" }}\n"
+        ),
+    );
+    repo.write("app/src/lib.rs", MUTATED);
+    repo.write(
+        "app/src/helper.rs",
+        "pub fn yes() -> bool {\n    1 > 0\n}\n",
+    );
+    repo.commit();
+    repo
+}
+
+/// Runs `guardian mutate` in `app/`, and returns its report and what it said meanwhile.
+fn mutate_app(repo: &Repo, argument: &str) -> (String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_guardian"));
+    command.args(["mutate", argument]);
+    // The machine's own setting would reach the tests.
+    command.env_remove("CARGO_TARGET_DIR");
+    let ran = command.current_dir(repo.file("app")).output();
+    let ran = ran.expect("guardian runs");
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    (stdout(&ran), stderr(&ran))
+}
+
+/// Mutants of a Rust file each end as they should: caught, missed, not compiling, or hung. The
+/// package beside it is found from the copies, a test that runs cargo isn't told where to
+/// build, and nothing of the project's changes. The next run keeps every result.
+#[test]
+fn mutate_tests_rust_functions() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = mutated_repo("rust-mutate");
+    let (report, said) = mutate_app(&repo, "src/lib.rs");
+    for expected in [
+        "app/src/lib.rs:5:7: S15 (R5, R10) `<` -> `<=` survived: no test uses the exact boundary",
+        "2 timed out",
+        "1 did not compile",
+    ] {
+        assert!(report.contains(expected), "{expected}\n{report}\n{said}");
+    }
+    assert_eq!(report.matches(" survived").count(), 1, "{report}");
+    // Cargo would write both in the project, and the copies go when the run ends.
+    for made in ["app/Cargo.lock", "app/target", "app/.guardian/mutate"] {
+        assert!(!repo.file(made).exists(), "{made}");
+    }
+    assert_eq!(git_status(&repo), "");
+    assert_eq!(mutate_app(&repo, "src/lib.rs").0, report);
+    let log = std::fs::read_to_string(repo.file("app/.guardian/steps/mutate.log"));
+    let log = log.expect("each result is logged");
+    assert!(log.lines().all(|line| line.ends_with("(kept)")), "{log}");
+}
+
+/// Of what changed, a module that only tests compile isn't mutated: that would test the tests.
+#[test]
+fn mutate_leaves_out_rust_test_support() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = mutated_repo("rust-support");
+    let helper = "pub fn yes() -> bool {\n    2 > 0\n}\n";
+    repo.write("app/src/helper.rs", helper);
+    let (report, said) = mutate_app(&repo, "--changed");
+    assert!(said.contains("only tests use src/helper.rs"), "{said}");
+    assert!(
+        report.contains("app/src/helper.rs: 0 of 0 caught"),
+        "{report}"
+    );
+}
+
+/// A seeded fuzz test runs with the count it is given, and one that fails is reported. With no
+/// nightly toolchain or cargo-fuzz, its targets are skipped with the reason. The project's own
+/// build and its `fuzz/` are left alone.
+#[test]
+fn fuzz_runs_rust_tests() {
+    if !has("cargo") {
+        return;
+    }
+    let library = |most: u64| {
+        format!(
+            "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn fuzz_count() {{\n        \
+             let runs = std::env::var(\"FUZZ_RUNS\").expect(\"it is set\");\n        \
+             assert!(runs.parse::<u64>().expect(\"a count\") < {most});\n    }}\n}}\n"
+        )
+    };
+    let repo = cargo_repo("rust-fuzz", &library(100));
+    // It has no lock file, so cargo-fuzz would write one: that is said, and it isn't run.
+    repo.write(
+        "fuzz/Cargo.toml",
+        "[package]\nname = \"demo-fuzz\"\n\n[package.metadata]\ncargo-fuzz = true\n\n\
+         [workspace]\n\n[[bin]]\nname = \"decode\"\npath = \"fuzz_targets/decode.rs\"\n",
+    );
+    repo.write("fuzz/fuzz_targets/decode.rs", "fn main() {}\n");
+    repo.commit();
+    let passing = repo.guardian(&["fuzz", "--runs", "7"]);
+    let report = stdout(&passing);
+    assert!(passing.status.success(), "{report}{}", stderr(&passing));
+    assert!(report.contains("fuzz tests, 7 runs: pass"), "{report}");
+    assert!(report.contains("fuzz: skipped: decode: "), "{report}");
+    repo.write("src/lib.rs", &library(5));
+    let failing = repo.guardian(&["fuzz", "--runs", "7"]);
+    let failures = stdout(&failing);
+    assert_eq!(failing.status.code(), Some(1), "{failures}");
+    for expected in [
+        "fuzz tests, 7 runs: fail",
+        "test tests::fuzz_count ... FAILED",
+    ] {
+        assert!(failures.contains(expected), "{expected}\n{failures}");
+    }
+    for made in ["target", "Cargo.lock", "fuzz/Cargo.lock", "fuzz/target"] {
+        assert!(!repo.file(made).exists(), "{made}");
     }
 }
 

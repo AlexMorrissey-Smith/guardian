@@ -493,6 +493,7 @@ title = "A code change that no test or assertion notices"
 hint = "Add a test or an assertion that fails on it, or, if none can, list it in accepted-mutants.txt with the reason."
 protects = ["R5", "R10"]
 zig = "`mutate`"
+rust = "`mutate`"
 
 [[entries]]
 id = "S16"

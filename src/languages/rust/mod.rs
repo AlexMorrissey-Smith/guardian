@@ -10,7 +10,9 @@ pub mod clippy;
 pub mod digest;
 mod errors;
 mod expressions;
+pub mod fuzz;
 mod lexer;
+pub mod mutants;
 pub mod programs;
 mod visitor;
 
@@ -73,6 +75,11 @@ pub fn is_test_file(path: &str) -> bool {
 /// nested too deeply, or in syntax that isn't stable. Then only the checks that every language
 /// shares apply.
 pub fn check(registry: &Registry, path: &str, text: &str) -> Result<Vec<Finding>, String> {
+    on_deep_stack(text, || check_syntax(registry, path, text))?
+}
+
+/// Does what recurses as deep as `text` nests, unless that is deeper than `NESTING_MAX`.
+fn on_deep_stack<T: Send>(text: &str, work: impl FnOnce() -> T + Send) -> Result<T, String> {
     let deepest = lexer::nesting(text);
     if deepest.depth > NESTING_MAX {
         return Err(format!(
@@ -85,10 +92,12 @@ pub fn check(registry: &Registry, path: &str, text: &str) -> Result<Vec<Finding>
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(STACK_BYTES)
-            .spawn_scoped(scope, || check_syntax(registry, path, text))
-            .map_err(|error| format!("no thread to parse it on: {error}"))?
-            .join()
-            .expect("the checks don't panic on any source")
+            .spawn_scoped(scope, work)
+            .map_err(|error| format!("no thread to parse it on: {error}"))
+            .map(|thread| {
+                let read = thread.join();
+                read.expect("reading source doesn't panic, whatever it holds")
+            })
     })
 }
 

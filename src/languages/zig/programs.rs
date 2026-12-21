@@ -65,7 +65,7 @@ pub fn programs(root: &Path) -> Result<Vec<Program>, String> {
 }
 
 fn from_build(root: &Path) -> Result<Vec<Program>, String> {
-    let configured = crate::config::test_command(root, "mutate")?;
+    let configured = crate::config::test_command(Language::Zig, root, "mutate")?;
     let command =
         configured.unwrap_or_else(|| ["zig", "build", "test"].map(str::to_owned).to_vec());
     let command = units::verbose(&command);

@@ -5,3 +5,8 @@ ignore = ["tests/fixtures", "fuzz/seeds", "templates"]
 
 [exceptions]
 approved = "PLAN.md"
+
+# Each mutant runs these. `tests/cli.rs` takes over 35 s and runs cargo and Zig builds of its
+# own, so a mutant that only it would catch is reported as a survivor.
+[mutate.rust]
+test = ["cargo", "test", "--locked", "--lib"]

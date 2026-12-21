@@ -303,7 +303,7 @@ pub fn functions_at(
         else {
             continue;
         };
-        let mutants = languages::mutants(language, &text);
+        let mutants = languages::mutants(language, path, &text);
         let lines: Vec<&str> = text.lines().collect();
         for (line, column) in wanted {
             let at = mutants
@@ -348,6 +348,21 @@ pub fn rules_of(findings: &[Finding]) -> impl Iterator<Item = &Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A place is in the function whose mutant is there, or else in one on its line.
+    #[test]
+    fn places_are_named_by_their_function() {
+        let dir = crate::testing::TempDir::new("functions-at");
+        let text =
+            "fn first(a: u8) -> u8 {\n    a + 2\n}\nfn second(a: u8) -> u8 {\n    a + 2\n}\n";
+        dir.write("a.rs", text);
+        let place = |line, column| ("a.rs".to_owned(), line, column);
+        let named = functions_at(dir.path(), &[place(2, 7), place(5, 7), place(5, 1)]);
+        let name = |line, column| named.get(&place(line, column)).map(String::as_str);
+        assert_eq!(name(2, 7), Some("first"));
+        assert_eq!(name(5, 7), Some("second"));
+        assert_eq!(name(5, 1), Some("second"));
+    }
 
     fn exception(reason: &str, used: bool, lint_checks: bool) -> Exception {
         Exception {

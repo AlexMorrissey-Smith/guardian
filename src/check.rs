@@ -457,6 +457,25 @@ fn callgraph(
     passed
 }
 
+/// Why no tests can be run against these mutants, if that is so.
+fn why_no_tests(
+    language: Language,
+    build_root: &Path,
+    targets: &[crate::mutate::Target],
+) -> Result<Option<&'static str>, String> {
+    let files: Vec<String> = targets.iter().map(|target| target.path.clone()).collect();
+    assert!(!files.is_empty(), "there is something to mutate");
+    if crate::mutate::configured_command(language, build_root)?.is_some()
+        || !crate::languages::test_commands(language, build_root, &files).is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(match language {
+        Language::Zig => "no src/root.zig, src/main.zig or build.zig, so there are no tests to run",
+        Language::Rust => "there are no tests to run",
+    }))
+}
+
 /// Mutation-tests the functions changed since `base`. Survivors don't fail the check: some
 /// are equivalent mutants. They go in the report, for the summary to account for. Tests that
 /// fail before any change do fail it.
@@ -483,17 +502,7 @@ fn mutate_changed(
         steps.push_str("mutate: nothing changed to mutate\n");
         return Ok(true);
     }
-    let files: Vec<String> = targets.iter().map(|target| target.path.clone()).collect();
-    let configured = crate::mutate::configured_command(build_root)?;
-    if configured.is_none()
-        && crate::languages::test_commands(language, build_root, &files).is_empty()
-    {
-        let reason = match language {
-            Language::Zig => {
-                "no src/root.zig, src/main.zig or build.zig, so there are no tests to run"
-            }
-            Language::Rust => "it isn't built for Rust yet",
-        };
+    if let Some(reason) = why_no_tests(language, build_root, &targets)? {
         append(steps, format_args!("mutate: skipped: {reason}\n"));
         eprintln!("guardian: mutate skipped: {reason}");
         return Ok(true);

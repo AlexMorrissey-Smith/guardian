@@ -1,6 +1,8 @@
 //! Fuzzing: runs the project's fuzz tests for many inputs, when it has any. Plain test runs
 //! try only a few, so `check` runs them here for longer.
 //!
+//! Rust's are seeded tests and cargo-fuzz's targets: `languages::rust::fuzz` says how each runs.
+//!
 //! `zig build test --fuzz` ends with success even when an input fails, so the output decides.
 //! Zig saves one failing input in its cache, where the next overwrites it. Each is copied to
 //! `.guardian/fuzz/` under a name of its own, and mentioned until it is removed. Zig can't be
@@ -83,15 +85,26 @@ pub fn run(
         .map(|path| project.root.join(path))
         .filter_map(|path| std::fs::read_to_string(&path).ok().map(|text| (path, text)))
         .collect();
-    let configured = crate::config::test_command(build_root, "fuzz")?;
-    let commands = languages::fuzz_commands(language, configured, &files, runs);
-    if commands.is_empty() {
-        report.push_str("fuzz: none (no fuzz tests)\n");
+    let configured = crate::config::test_command(language, build_root, "fuzz")?;
+    let roots = (project.root.as_path(), build_root);
+    let fuzzing = languages::fuzzing(language, roots, configured, &files, runs)?;
+    for reason in &fuzzing.skipped {
+        append(report, format_args!("fuzz: skipped: {reason}\n"));
+        eprintln!("guardian: fuzz skipped: {reason}");
+    }
+    if fuzzing.commands.is_empty() {
+        if fuzzing.skipped.is_empty() {
+            report.push_str("fuzz: none (no fuzz tests)\n");
+        }
         return Ok(Fuzzed::Passed);
     }
     let mut worst = Fuzzed::Passed;
-    for command in &commands {
-        worst = worst.max(run_one(language, build_root, &command.argv, runs, report)?);
+    for command in &fuzzing.commands {
+        let ended = run_one(language, &project.root, command, runs, report)?;
+        worst = worst.max(ended);
+        if command.is_build && ended != Fuzzed::Passed {
+            break; // There is nothing new to run.
+        }
     }
     let kept = kept(&project.root);
     if !kept.is_empty() {
@@ -109,28 +122,41 @@ pub fn run(
 }
 
 /// Runs one fuzz command and records it as `fuzz <runs> runs: pass` or `fail`, with the end
-/// of its output on failure. `FUZZ_RUNS` tells seeded fuzz tests how many inputs to try;
-/// `zig build test --fuzz` takes the count as a flag and ignores it.
+/// of its output on failure. One of several carries its name, and a build is only recorded when
+/// it fails. `FUZZ_RUNS` tells seeded fuzz tests how many inputs to try; the fuzzers take the
+/// count as a flag and ignore it.
 fn run_one(
     language: Language,
-    build_root: &Path,
-    argv: &[String],
+    root: &Path,
+    run: &languages::FuzzCommand,
     runs: u64,
     report: &mut String,
 ) -> Result<Fuzzed, String> {
+    let argv = &run.argv;
+    assert!(!argv.is_empty(), "a command names a program");
     eprintln!("guardian: {}", argv.join(" "));
-    let root = Project::containing(build_root).root;
-    let log = root.join(crate::check::STEP_LOGS).join("fuzz.log");
+    let (label, log) = match (run.name.as_str(), run.is_build) {
+        ("", _) => (format!("fuzz {runs} runs"), "fuzz.log".to_owned()),
+        (name, true) => (format!("fuzz {name}"), format!("fuzz-{name}.log")),
+        (name, false) => (
+            format!("fuzz {name}, {runs} runs"),
+            format!("fuzz-{name}.log"),
+        ),
+    };
+    let limit = run.seconds_max;
+    let label = label + &limit.map_or_else(String::new, |seconds| format!(" or {seconds} s"));
+    let log = root.join(crate::check::STEP_LOGS).join(log);
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
         .env("FUZZ_RUNS", runs.to_string())
-        .current_dir(build_root);
+        .envs(run.environment.iter().map(|(name, value)| (name, value)))
+        .current_dir(&run.directory);
     let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
     let output = std::fs::read_to_string(&log).unwrap_or_default();
     let found = saved_inputs(language, &output);
     for path in &found {
-        keep(&root, &build_root.join(path));
+        keep(root, &run.directory.join(path));
     }
     let (passed, detail) = match ended {
         crate::process::Ended::Exited(_) if !found.is_empty() => {
@@ -147,12 +173,16 @@ fn run_one(
         crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", argv[0])),
     };
     let outcome = if passed { "pass" } else { "fail" };
-    append(report, format_args!("fuzz {runs} runs: {outcome}\n"));
+    if !passed || !run.is_build {
+        append(report, format_args!("{label}: {outcome}\n"));
+    }
     report.push_str(&detail);
-    Ok(match (passed, found.is_empty()) {
+    let mut lines = output.lines();
+    let has_failed = !found.is_empty() || lines.any(|l| languages::is_failed_input(language, l));
+    Ok(match (passed, has_failed) {
         (true, _) => Fuzzed::Passed,
-        (false, true) => Fuzzed::Failed,
-        (false, false) => Fuzzed::Found,
+        (false, false) => Fuzzed::Failed,
+        (false, true) => Fuzzed::Found,
     })
 }
 
