@@ -491,6 +491,62 @@ fn mutate_reports_untested_boundaries() {
     );
 }
 
+/// A test that reads the source tree, as a self-lint does, sees guardian's mutants in the
+/// combined build and fails there with no mutant chosen. Only it is set aside, and named: the
+/// rest stay in one build, and what it alone could catch is run by itself.
+#[test]
+fn mutate_sets_aside_a_test_that_reads_the_source() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("mutate-self-lint");
+    repo.write(
+        "src/root.zig",
+        "const std = @import(\"std\");\n\n\
+         pub fn clamp(x: u32) u32 {\n    if (x > 10) return 10;\n    return x;\n}\n\n\
+         test \"clamp\" {\n    try std.testing.expect(clamp(20) == 10);\n    \
+         try std.testing.expect(clamp(11) == 10);\n    \
+         try std.testing.expect(clamp(3) == 3);\n}\n\n\
+         pub fn plain(text: []const u8) bool {\n    \
+         const needle = \"guardian_\" ++ \"mutant\";\n    \
+         return std.mem.indexOf(u8, text, needle) == null;\n}\n\n\
+         test \"the source is plain\" {\n    \
+         try std.testing.expect(plain(@embedFile(\"root.zig\")));\n}\n",
+    );
+    let output = repo.guardian(&["mutate", "--workers", "2", "src/root.zig"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = stdout(&output);
+    let progress = stderr(&output);
+    assert!(progress.contains("9 mutant(s) in one build"), "{progress}");
+    assert!(
+        progress.contains("without the tests that fail by themselves there"),
+        "{progress}"
+    );
+    assert!(
+        progress.contains("    root.test.the source is plain"),
+        "{progress}"
+    );
+    assert!(!progress.contains("mutants run one by one"), "{progress}");
+    // What nothing noticed runs by itself, where every test passes. `plain` is called only by
+    // the test set aside, so the combined build proves nothing about its mutants: the test
+    // catches two of them there.
+    assert!(progress.contains("4 mutant(s) one by one"), "{progress}");
+    assert!(
+        !progress.contains("survived the combined build"),
+        "{progress}"
+    );
+    assert!(
+        report.contains("mutate src/root.zig: 7 of 9 caught"),
+        "{report}"
+    );
+    assert!(report.contains("`>` -> `>=` survived"), "{report}");
+    assert!(
+        report.contains("`plain` -> `return true;` survived"),
+        "{report}"
+    );
+}
+
 /// A function no test calls gets one finding, not one per mutant, and its mutants count against
 /// the score without being run again by themselves.
 #[test]

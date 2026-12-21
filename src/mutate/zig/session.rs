@@ -245,8 +245,8 @@ fn passed(body: &[u8], index: u32) -> Option<bool> {
     (status <= STATUS_MAX).then_some(status != FAILED && flags >> COUNTS_SHIFT == 0)
 }
 
-/// How many tests the binary has, when it answers as Zig's own runner does.
-pub fn count(command: &mut Command) -> Option<u32> {
+/// The names of the binary's tests, in its order, when it answers as Zig's own runner does.
+pub fn names(command: &mut Command) -> Option<Vec<String>> {
     let mut session = Session::start(command, false).ok()?;
     if !session.ask(ASK_TESTS, &[]) {
         return None;
@@ -254,7 +254,28 @@ pub fn count(command: &mut Command) -> Option<u32> {
     let Next::Message(_, body) = session.wait_for(SAYS_TESTS, START_MAX) else {
         return None;
     };
-    number(&body, 4)
+    names_of(&body)
+}
+
+/// The test names in a `std.zig.Server.TestMetadata` message: its two lengths, then where
+/// each name starts in the strings, then each expected panic message's place, then the
+/// strings, each ending in a zero byte.
+fn names_of(body: &[u8]) -> Option<Vec<String>> {
+    let strings_length = usize::try_from(number(body, 0)?).ok()?;
+    let count = usize::try_from(number(body, 4)?).ok()?;
+    let strings_start = HEADER_BYTES.checked_add(count.checked_mul(8)?)?;
+    if body.len() != strings_start.checked_add(strings_length)? {
+        return None;
+    }
+    let strings = &body[strings_start..];
+    (0..count)
+        .map(|index| {
+            let start = usize::try_from(number(body, HEADER_BYTES + index * 4)?).ok()?;
+            let rest = strings.get(start..)?;
+            let end = rest.iter().position(|&byte| byte == 0)?;
+            Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+        })
+        .collect()
 }
 
 /// Runs one test in a process of its own. Returns how long it took and what it printed, or
@@ -350,7 +371,18 @@ test \"leaks\" { _ = try std.testing.allocator.create(u32); }
             String::from_utf8_lossy(&built.stderr)
         );
         let command = || Command::new(dir.path().join("tests"));
-        assert_eq!(count(&mut command()), Some(5));
+        let names = names(&mut command()).expect("Zig's runner lists its tests");
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "a.test.passes",
+                "a.test.fails",
+                "a.test.crashes",
+                "a.test.hangs",
+                "a.test.leaks"
+            ]
+        );
         let test = |index| Test {
             index,
             limit: Duration::from_secs(1),
@@ -368,7 +400,23 @@ test \"leaks\" { _ = try std.testing.allocator.create(u32); }
     #[cfg(unix)]
     #[test]
     fn another_program_has_no_count() {
-        assert_eq!(count(&mut Command::new("true")), None);
-        assert_eq!(count(Command::new("echo").arg("hello there, all")), None);
+        assert_eq!(names(&mut Command::new("true")), None);
+        assert_eq!(names(Command::new("echo").arg("hello there, all")), None);
+    }
+
+    /// The metadata's lengths must agree with its body, and each name must be in its strings.
+    #[test]
+    fn names_are_read_from_the_metadata() {
+        let mut body = 7_u32.to_le_bytes().to_vec(); // "\0ab\0c\0" and one more byte.
+        body.extend(2_u32.to_le_bytes());
+        for place in [1_u32, 4, 0, 0] {
+            body.extend(place.to_le_bytes());
+        }
+        body.extend(b"\0ab\0c\0\0");
+        assert_eq!(names_of(&body), Some(vec!["ab".to_owned(), "c".to_owned()]));
+        assert_eq!(names_of(&body[..body.len() - 1]), None, "too short");
+        let mut wrong = body.clone();
+        wrong[HEADER_BYTES] = 40;
+        assert_eq!(names_of(&wrong), None, "a name outside the strings");
     }
 }

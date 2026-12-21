@@ -415,13 +415,18 @@ impl Alone<'_> {
                 Outcome::NoCompile | Outcome::TimedOut => return Some(Verdict::of(outcome)),
                 Outcome::Caught => return None, // It failed, but not at the project's code.
             }
-            let limits = self.limits.get(&unit.name).copied();
-            let limits = limits.unwrap_or_else(|| Limits::same(timeout));
+            let baseline = self.limits.get(&unit.name).copied();
+            let limits = baseline.unwrap_or_else(|| Limits::same(timeout));
             for run in &unit.runs {
                 let mut run = in_copy(self.build_root, copy, run);
                 run.argv[0] = binary.to_string_lossy().into_owned();
                 let run = run.direct(self.chosen.seeds[1]);
-                let noticed = match direct::run(&mut run.command(copy), limits, true).end {
+                let mut end = direct::run(&mut run.command(copy), limits, true).end;
+                if end == End::TimedOut && baseline.is_some() {
+                    // Its limit came from an unchanged run, timed while less was compiling.
+                    end = direct::run(&mut run.command(copy), Limits::same(timeout), true).end;
+                }
+                let noticed = match end {
                     End::Passed => continue,
                     End::Failed => Outcome::Caught,
                     End::TimedOut => Outcome::TimedOut,

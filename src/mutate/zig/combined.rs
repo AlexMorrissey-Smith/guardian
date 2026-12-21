@@ -8,7 +8,11 @@
 //!
 //! - A mutant whose copy doesn't compile is counted as not compiling, and the rest are built
 //!   again, up to `ROUNDS_MAX` times. An error elsewhere sends all of them to be run one by one.
-//! - The tests must pass with no mutant chosen, or all of them are run one by one.
+//! - The tests must pass with no mutant chosen, or all of them are run one by one. Where a
+//!   binary fails as a whole but some of its tests pass by themselves, only the tests that fail
+//!   alone are set aside, and named: a test that reads the source tree, such as a self-lint,
+//!   sees guardian's mutants there. Its mutants are then judged by the binary's other tests, and
+//!   one they miss still runs by itself, where every test runs.
 //! - Which functions a binary calls is what it called in a run of the original code. Until a
 //!   mutated function is called, a run is the same as that one, so a binary that never called it
 //!   can't notice its mutants.
@@ -84,17 +88,7 @@ pub fn run(
     results: &mut Results,
 ) -> Shown {
     let none = Shown::default();
-    let copyables: Vec<Vec<Copyable>> = targets
-        .iter()
-        .zip(results.iter())
-        .map(|(target, known)| {
-            if known.iter().all(Option::is_some) {
-                Vec::new()
-            } else {
-                combine::copyable(&target.text)
-            }
-        })
-        .collect();
+    let copyables = copyables_of(targets, results);
     let mut active = active(targets, &copyables, results, chosen);
     if active.len() < 2 {
         return none; // One mutant gains nothing from a build of its own.
@@ -115,23 +109,7 @@ pub fn run(
     let Some(output) = build.compile(&copyables, &mut active, results, recorder) else {
         return none;
     };
-    if chosen.units.is_ok() {
-        drop_debug_objects(&copy);
-    }
-    // Nothing compiles from here on, and a test binary mostly keeps one core busy.
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let runners = if chosen.units.is_ok() && workers == super::default_workers() {
-        cores
-    } else {
-        workers
-    };
-    let places: Vec<PathBuf> = (0..runners.clamp(1, active.len()))
-        .map(|worker| copy.with_extension(format!("worker{worker}")))
-        .collect();
-    progress::phase("copying the build for each worker", 0.0);
-    for place in &places {
-        super::clone_cache(&copy, place);
-    }
+    let places = worker_places(&copy, chosen, workers, active.len());
     let binaries = chosen
         .units
         .as_ref()
@@ -142,27 +120,13 @@ pub fn run(
             let waiting = results.iter().flatten().filter(|known| known.is_none());
             let alone = waiting.count().saturating_sub(active.len());
             progress::later(alone_seconds(alone, active.len(), chosen, workers));
-            let (verdicts, unnoticed) = run_direct(&binaries, &places, targets, &active, recorder);
-            let limits = binaries
-                .iter()
-                .map(|binary| (binary.name.clone(), binary.limits));
-            let shown = Shown {
-                limits: limits.collect(),
-                unnoticed,
-            };
-            (verdicts, shown)
+            build.run_direct(&binaries, &places, &active, recorder)
         }
         Err(reason) => {
             eprintln!("guardian: the test binaries can't be run directly: {reason}");
-            if !build.passes_unchanged() {
-                eprintln!(
-                    "guardian: the combined build fails with no mutant chosen; mutants run one by \
-                     one"
-                );
+            let Some(verdicts) = build.run_whole(&places, &active, recorder) else {
                 return none;
-            }
-            eprintln!("guardian: each mutant runs the whole test command");
-            let verdicts = build.run_each(&places, &active, recorder);
+            };
             (verdicts, none)
         }
     };
@@ -173,6 +137,44 @@ pub fn run(
         super::remove_directory(place);
     }
     shown
+}
+
+/// What of each file the combined build can copy, for those with mutants left to run.
+fn copyables_of(targets: &[Target], results: &Results) -> Vec<Vec<Copyable>> {
+    targets
+        .iter()
+        .zip(results.iter())
+        .map(|(target, known)| {
+            if known.iter().all(Option::is_some) {
+                Vec::new()
+            } else {
+                combine::copyable(&target.text)
+            }
+        })
+        .collect()
+}
+
+/// A clone of the combined build for each worker that runs its mutants, without the objects
+/// that its test binaries were linked from where those binaries run directly.
+fn worker_places(copy: &Path, chosen: &Chosen, workers: usize, mutants: usize) -> Vec<PathBuf> {
+    if chosen.units.is_ok() {
+        drop_debug_objects(copy);
+    }
+    // Nothing compiles from here on, and a test binary mostly keeps one core busy.
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    let runners = if chosen.units.is_ok() && workers == super::default_workers() {
+        cores
+    } else {
+        workers
+    };
+    let places: Vec<PathBuf> = (0..runners.clamp(1, mutants))
+        .map(|worker| copy.with_extension(format!("worker{worker}")))
+        .collect();
+    progress::phase("copying the build for each worker", 0.0);
+    for place in &places {
+        super::clone_cache(copy, place);
+    }
+    places
 }
 
 /// A guess at the time that mutants run by themselves take after the combined build: those that
@@ -263,6 +265,17 @@ struct Binary {
     /// Its tests that call mutated functions, quickest first. None when they can't be run one
     /// by one, so that it has to run whole.
     tests: Option<Vec<Timed>>,
+    /// False when a run of the whole binary fails with no mutant chosen, so that only its
+    /// tests that pass alone can judge a mutant.
+    runs_whole: bool,
+}
+
+/// What running each test of a binary alone showed.
+struct Tests {
+    /// Those that pass alone and call mutated functions, quickest first.
+    timed: Vec<Timed>,
+    /// The names of those that fail alone with no mutant chosen.
+    failing: Vec<String>,
 }
 
 /// A test that passes by itself, and what that run showed.
@@ -304,6 +317,10 @@ impl Binary {
         command.env(combine::VARIABLE, number.to_string());
         match self.callers(first) {
             Some(tests) if !tests.is_empty() => session::run(&mut command, &tests),
+            // A whole run fails anyway. Its tests that pass don't call the function.
+            Some(_) | None if !self.runs_whole => {
+                End::NotRun("it fails with no mutant chosen".to_owned())
+            }
             // It called the function only in a whole run.
             Some(_) | None => direct::run(&mut command, self.limits, self.stops_at_failure).end,
         }
@@ -488,7 +505,9 @@ impl Build<'_> {
         Ok(runs)
     }
 
-    /// Runs a binary with no mutant chosen, once for its time and once for what it calls.
+    /// Runs a binary with no mutant chosen, once for its time and once for what it calls, and
+    /// each of its tests alone. A binary that fails whole is kept when some of its tests pass
+    /// alone: those that fail alone are left out, and only the rest run its mutants.
     fn time(&self, run: &Invocation, place: &Path) -> Result<Binary, String> {
         let from = place.with_file_name(self.copy.file_name().expect("the copy has a name"));
         let file = run.name().to_owned();
@@ -517,26 +536,14 @@ impl Build<'_> {
                 tests,
             )
         });
-        if timed.end != End::Passed || called.end != End::Passed || tests.is_none() {
+        if !all_pass(&timed, &called, tests.as_ref()) {
             // Runs side by side can get in each other's way, such as by writing the same file.
             timed = ran(&again, "0");
             called = ran(&run, combine::REACH);
             tests = tests_of(&moved, place);
         }
-        for unchanged in [&timed, &called] {
-            if unchanged.end != End::Passed {
-                return Err(format!(
-                    "`{name}` fails by itself with no mutant chosen ({:?})\n{}",
-                    unchanged.end,
-                    crate::check::failure_text(LANGUAGE, &unchanged.output)
-                ));
-            }
-        }
-        if tests.is_none() {
-            eprintln!("guardian: the tests of `{name}` can't be run one by one, so it runs whole");
-        }
-        let mut reached = combine::reached(&called.output);
-        reached.extend(tests.iter().flatten().flat_map(|test| &test.reached));
+        let (runs_whole, tests) = usable(name, &timed, &called, tests)?;
+        let (reached, elapsed) = reached_and_elapsed(runs_whole, &timed, &called, tests.as_ref());
         let units = self.chosen.units.as_ref().map_err(String::clone)?;
         let draws = units
             .units
@@ -547,12 +554,56 @@ impl Build<'_> {
             run,
             again: (draws && self.chosen.skips_proven).then_some(again),
             seeds: self.chosen.seeds,
-            tests,
-            elapsed: timed.elapsed,
+            tests: tests.map(|tests| tests.timed),
+            runs_whole,
+            elapsed,
             limits: Limits::from_baseline(&timed),
             reached,
             stops_at_failure: !direct::looks_failed(&timed.output),
         })
+    }
+
+    /// Runs each mutant in the binaries that call its function, and says what they showed.
+    fn run_direct(
+        &self,
+        binaries: &[Binary],
+        places: &[PathBuf],
+        active: &[Active],
+        recorder: &Recorder<'_>,
+    ) -> (Vec<Option<Verdict>>, Shown) {
+        let (verdicts, mut unnoticed) =
+            run_direct(binaries, places, self.targets, active, recorder);
+        if let Ok(units) = &self.chosen.units {
+            drop_set_aside(&mut unnoticed, binaries, units, self.targets);
+        }
+        // One with tests set aside was timed failing, which says nothing of a passing run.
+        let limits = binaries
+            .iter()
+            .filter(|binary| binary.runs_whole)
+            .map(|binary| (binary.name.clone(), binary.limits));
+        let shown = Shown {
+            limits: limits.collect(),
+            unnoticed,
+        };
+        (verdicts, shown)
+    }
+
+    /// Runs the whole command once per mutant, when it passes with none chosen. None when it
+    /// doesn't, which leaves them all to run one by one.
+    fn run_whole(
+        &self,
+        places: &[PathBuf],
+        active: &[Active],
+        recorder: &Recorder<'_>,
+    ) -> Option<Vec<Option<Verdict>>> {
+        if !self.passes_unchanged() {
+            eprintln!(
+                "guardian: the combined build fails with no mutant chosen; mutants run one by one"
+            );
+            return None;
+        }
+        eprintln!("guardian: each mutant runs the whole test command");
+        Some(self.run_each(places, active, recorder))
     }
 
     /// Runs the whole command with no mutant chosen, in a clone of the copy so that the passes
@@ -619,27 +670,116 @@ impl Build<'_> {
     }
 }
 
-/// Times each test in a process of its own, and sees what it calls. None unless every test
-/// passes alone, and all of them pass in the order that mutants will run them in.
-fn tests_of(run: &Invocation, place: &Path) -> Option<Vec<Timed>> {
+/// Whether every unchanged run passed, and every test alone.
+fn all_pass(timed: &direct::Ran, called: &direct::Ran, tests: Option<&Tests>) -> bool {
+    let is_whole = timed.end == End::Passed && called.end == End::Passed;
+    is_whole && tests.is_some_and(|tests| tests.failing.is_empty())
+}
+
+/// What a binary's unchanged runs called, by the number of each function's first mutant, and
+/// how long they took: its whole runs where they pass, or else its tests that pass alone.
+fn reached_and_elapsed(
+    runs_whole: bool,
+    timed: &direct::Ran,
+    called: &direct::Ran,
+    tests: Option<&Tests>,
+) -> (BTreeSet<u32>, Duration) {
+    let mut reached = if runs_whole {
+        combine::reached(&called.output)
+    } else {
+        BTreeSet::new()
+    };
+    reached.extend(
+        tests
+            .iter()
+            .flat_map(|tests| &tests.timed)
+            .flat_map(|test| &test.reached),
+    );
+    let elapsed = match tests {
+        Some(tests) if !runs_whole => tests.timed.iter().map(|test| test.elapsed).sum(),
+        Some(_) | None => timed.elapsed,
+    };
+    (reached, elapsed)
+}
+
+/// Whether a binary runs whole, and which of its tests run one by one, from its unchanged runs.
+/// Fails when it fails whole and no test of its own is to blame.
+fn usable(
+    name: &str,
+    timed: &direct::Ran,
+    called: &direct::Ran,
+    tests: Option<Tests>,
+) -> Result<(bool, Option<Tests>), String> {
+    let runs_whole = timed.end == End::Passed && called.end == End::Passed;
+    let failing = tests.as_ref().map_or(&[][..], |tests| &tests.failing[..]);
+    if !runs_whole && failing.is_empty() {
+        let unchanged = if timed.end == End::Passed {
+            called
+        } else {
+            timed
+        };
+        return Err(format!(
+            "`{name}` fails by itself with no mutant chosen ({:?})\n{}",
+            unchanged.end,
+            crate::check::failure_text(LANGUAGE, &unchanged.output)
+        ));
+    }
+    let tests = if runs_whole {
+        // Some of them fail alone but pass together, so the binary runs whole.
+        tests.filter(|tests| tests.failing.is_empty())
+    } else {
+        tests
+    };
+    match &tests {
+        None => {
+            eprintln!("guardian: the tests of `{name}` can't be run one by one, so it runs whole");
+        }
+        Some(tests) if !runs_whole => {
+            eprintln!(
+                "guardian: `{name}` fails with no mutant chosen, so its mutants are judged \
+                 without the tests that fail by themselves there (they may read the mutated \
+                 source); a survivor still runs by itself with every test:"
+            );
+            for test in &tests.failing {
+                eprintln!("    {test}");
+            }
+        }
+        Some(_) => {}
+    }
+    Ok((runs_whole, tests))
+}
+
+/// Times each test in a process of its own, and sees what it calls. Names those that fail
+/// alone. None when none passes alone, or those that do don't all pass in the order that
+/// mutants will run them in.
+fn tests_of(run: &Invocation, place: &Path) -> Option<Tests> {
     let command = |value: &str| {
         let mut command = run.command(place);
         command.env(combine::VARIABLE, value);
         command
     };
-    let count = session::count(&mut command("0"))?;
+    let names = session::names(&mut command("0"))?;
+    let count = u32::try_from(names.len()).ok()?;
     let mut tests = Vec::new();
+    let mut failing = Vec::new();
     for index in 0..count {
         let test = session::Test {
             index,
             limit: BASELINE_TIMEOUT,
         };
-        let (elapsed, output) = session::alone(&mut command(combine::REACH), test)?;
+        let Some((elapsed, output)) = session::alone(&mut command(combine::REACH), test) else {
+            failing.push(names[usize::try_from(index).ok()?].clone());
+            continue;
+        };
         tests.push(Timed {
             index,
             elapsed,
             reached: combine::reached(&output),
         });
+    }
+    assert_eq!(tests.len() + failing.len(), names.len());
+    if tests.is_empty() && !failing.is_empty() {
+        return None; // Nothing here can judge a mutant.
     }
     tests.retain(|test| !test.reached.is_empty());
     tests.sort_by_key(|test| test.elapsed);
@@ -651,7 +791,10 @@ fn tests_of(run: &Invocation, place: &Path) -> Option<Vec<Timed>> {
         })
         .collect();
     let passes = all.is_empty() || session::run(&mut command("0"), &all) == End::Passed;
-    passes.then_some(tests)
+    passes.then_some(Tests {
+        timed: tests,
+        failing,
+    })
 }
 
 /// Runs each mutant in the binaries that call its function, quickest first, up to the first
@@ -742,6 +885,29 @@ fn run_direct(
         verdicts[at] = verdict;
     }
     (verdicts, unnoticed)
+}
+
+/// Takes out the mutants that nothing noticed in a file that a binary with tests set aside
+/// holds: those tests may call their functions, so the combined build proves nothing about
+/// them, and each is run by itself in full.
+fn drop_set_aside(
+    unnoticed: &mut Unnoticed,
+    binaries: &[Binary],
+    units: &units::Units,
+    targets: &[Target],
+) {
+    let set_aside: Vec<&str> = binaries
+        .iter()
+        .filter(|binary| !binary.runs_whole)
+        .map(|binary| binary.name.as_str())
+        .collect();
+    if set_aside.is_empty() {
+        return;
+    }
+    unnoticed.retain(|&(file, _), _| {
+        let mut holding = units.holding(&targets[file].path);
+        !holding.any(|unit| set_aside.contains(&unit.name.as_str()))
+    });
 }
 
 /// The number that a function's chooser gives for it: its first mutant's.
