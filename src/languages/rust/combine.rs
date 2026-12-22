@@ -146,7 +146,7 @@ fn edits_of(text: &str, choice: &Choice<'_>) -> Vec<Edit> {
     assert!(start < end, "a mutant changes some text");
     assert!(end <= text.len(), "in this file");
     let on = switch(number);
-    let size = i64::try_from(end - start).unwrap_or(i64::MAX);
+    let size = i64::try_from(end - start).expect("a file is under 2^63 bytes");
     let open = |at: usize, inserted: String, width: i64| Edit {
         at,
         order: (1, -width),
@@ -186,7 +186,7 @@ fn edits_of(text: &str, choice: &Choice<'_>) -> Vec<Edit> {
         }
         Site::Operator { whole, .. } => {
             assert!(whole.0 < start, "the left operand comes first");
-            let width = i64::try_from(whole.1 - whole.0).unwrap_or(i64::MAX);
+            let width = i64::try_from(whole.1 - whole.0).expect("a file is under 2^63 bytes");
             let (before, between, after) = operator_pieces(mutant, &on);
             vec![
                 open(whole.0, before, width),
@@ -460,7 +460,7 @@ fn main() {
         let dir = crate::testing::TempDir::new("combine");
         let run = compiled(&dir, &source);
         assert_eq!(run(0), Some(1), "unchanged, `f` is true");
-        let reach = std::fs::read_to_string(dir.path().join("reach")).unwrap_or_default();
+        let reach = crate::read::log(&dir.path().join("reach"));
         assert!(
             !reached(&reach).is_empty(),
             "the unchanged run notes what it reached"
@@ -555,7 +555,7 @@ fn main() {
         };
         let reach = dir.path().join("reach");
         assert_eq!(run(&[(REACH, &reach.to_string_lossy())]), (true, false));
-        let counts = reached(&std::fs::read_to_string(&reach).unwrap_or_default());
+        let counts = reached(&crate::read::log(&reach));
         assert_eq!(
             counts.get(&number("+")),
             Some(&32),

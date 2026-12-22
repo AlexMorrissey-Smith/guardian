@@ -7,3 +7,8 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
 allow-dbg-in-tests = false
+# R7: on a `Result`, these replace an error with a value and say nothing.
+disallowed-methods = [
+	{ path = "core::result::Result::unwrap_or", reason = "R7: it drops the error" },
+	{ path = "core::result::Result::unwrap_or_default", reason = "R7: it drops the error" },
+]

@@ -71,7 +71,7 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
     let command = configured.as_deref().unwrap_or(&default);
     let saved = Saved::open(
         build_root,
-        &saved::identity(&compiler, command),
+        &saved::identity(&compiler, command)?,
         depends(&workspace, &targets, &packages, configured.is_some()),
     );
     let recorder = Recorder::new(build_root, &saved);
@@ -87,9 +87,12 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
         let engine = Engine {
             build_root,
             home: cargo::mutation_home(build_root)?,
-            inner: build_root
-                .strip_prefix(&workspace.root)
-                .unwrap_or(Path::new("")),
+            // A member can be outside its workspace's folder.
+            inner: if build_root.starts_with(&workspace.root) {
+                crate::read::inside(build_root, &workspace.root)
+            } else {
+                Path::new("")
+            },
             workspace: &workspace,
             packages: &packages,
             configured,
@@ -155,7 +158,7 @@ fn owner<'a>(workspace: &'a Workspace, path: &Path) -> Result<&'a Package, &'sta
         path.starts_with(folder),
         "a package's folder holds its files"
     );
-    let inside = path.strip_prefix(folder).unwrap_or(path);
+    let inside = crate::read::inside(path, folder);
     if inside == Path::new("build.rs") {
         return Err("a build script");
     }
@@ -178,7 +181,8 @@ fn leave_out_test_support(build_root: &Path, targets: &mut [Target]) -> Result<(
         if path.extension().is_none_or(|extension| extension != "rs") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         for module in mutants::test_modules(&text) {
             support.extend(module_files(&path, &module));
         }
@@ -569,7 +573,7 @@ impl Engine<'_> {
             Ended::Silent(_) => "hang",
             Ended::NotRun(error) => return Err(format!("{}: {error}", argv[0])),
         };
-        let output = std::fs::read_to_string(&log).unwrap_or_default();
+        let output = crate::read::log(&log);
         Err(format!(
             "the tests {what} before any change, in a copy of the project without `.git` (`{}`); \
              fix them first.\n{}",

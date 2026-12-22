@@ -13,7 +13,7 @@ use std::path::Path;
 const NAME: &str = "zig-fmt";
 
 /// Whether any Zig source under `root` declares a test: `zig build test` succeeds in silence with
-/// none. Sources that can't be listed are taken to have one.
+/// none. Sources that can't be listed or read are taken to have one.
 pub fn has_tests(project: &Project, root: &Path) -> bool {
     assert!(root.is_absolute(), "a build's root is a whole path");
     let folder = project.relative(root).unwrap_or_else(|| ".".to_owned());
@@ -23,9 +23,13 @@ pub fn has_tests(project: &Project, root: &Path) -> bool {
     assert!(sources.iter().all(|path| !path.starts_with('/')));
     let mut sources = sources.iter();
     sources.any(|path| {
-        let is_zig = languages::detect(path) == Some(Language::Zig);
-        let text = std::fs::read_to_string(project.root.join(path));
-        is_zig && text.unwrap_or_default().lines().any(declares_test)
+        if languages::detect(path) != Some(Language::Zig) {
+            return false;
+        }
+        let Ok(text) = std::fs::read_to_string(project.root.join(path)) else {
+            return true;
+        };
+        text.lines().any(declares_test)
     })
 }
 

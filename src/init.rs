@@ -236,14 +236,36 @@ fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String
         write(directory, "src/main.rs", RUST_MAIN, false)?;
         write(directory, "src/lib.rs", RUST_LIB, false)?;
     }
-    write(
-        directory,
-        "clippy.toml",
-        &clippy::config_text(lints)?,
-        false,
-    )?;
+    write_clippy_config(directory, lints)?;
     write_shared(registry, Language::Rust, directory, RUST_GITIGNORE)?;
     Ok(name)
+}
+
+/// Writes `clippy.toml`. A project's own is kept, and Clippy reads no other, so what that one
+/// leaves out of R7 is said.
+fn write_clippy_config(
+    directory: &Path,
+    lints: &crate::registry::LintSettings,
+) -> Result<(), String> {
+    let own = [".clippy.toml", "clippy.toml"].map(|name| directory.join(name));
+    let Some(own) = own.iter().find(|path| path.is_file()) else {
+        return write(
+            directory,
+            "clippy.toml",
+            &clippy::config_text(lints)?,
+            false,
+        );
+    };
+    let name = crate::read::inside(own, directory).display();
+    eprintln!("guardian: kept your {name}");
+    let text = std::fs::read_to_string(own).map_err(|error| format!("{name}: {error}"))?;
+    if let Some(missing) = clippy::missing_bans(&text, lints) {
+        eprintln!(
+            "guardian: {name} doesn't ban the methods that drop an error (R7). To have Clippy \
+             report them, add:\n{missing}"
+        );
+    }
+    Ok(())
 }
 
 /// Makes sure the project is checked in `language`, and that the hooks act in it. An AGENTS.md

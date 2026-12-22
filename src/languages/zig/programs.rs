@@ -61,7 +61,7 @@ pub fn programs(root: &Path) -> Result<Vec<Program>, String> {
         environment: Vec::new(),
         argv: ["zig", "test", entry].map(str::to_owned).to_vec(),
     };
-    Ok(with_mains(root, &[compile]))
+    with_mains(root, &[compile])
 }
 
 fn from_build(root: &Path) -> Result<Vec<Program>, String> {
@@ -81,7 +81,7 @@ fn from_build(root: &Path) -> Result<Vec<Program>, String> {
     if compiles.is_empty() {
         return Err(format!("`{}` compiles no tests", command.join(" ")));
     }
-    Ok(with_mains(root, &compiles))
+    with_mains(root, &compiles)
 }
 
 /// One compile for each of the project's own root files, in debug mode: the same tests in
@@ -95,7 +95,7 @@ fn chosen(compiles: &[Invocation], root: &Path) -> Vec<Invocation> {
             continue;
         };
         let path = Path::new(file);
-        let is_ours = path.strip_prefix(root).unwrap_or(path).is_relative()
+        let is_ours = crate::read::inside(path, root).is_relative()
             && !file.starts_with("..")
             && super::super::detect(file) == Some(Language::Zig);
         if action == "translate-c" || !is_ours || !seen.insert((action == "test", file.to_owned()))
@@ -133,7 +133,7 @@ fn root_file(compile: &Invocation) -> Option<&str> {
 
 /// Names them, and adds the program itself where a tested file has a `main`: the tests alone
 /// leave out `main`, and everything that only it calls.
-fn with_mains(root: &Path, compiles: &[Invocation]) -> Vec<Program> {
+fn with_mains(root: &Path, compiles: &[Invocation]) -> Result<Vec<Program>, String> {
     let mut programs: Vec<Program> = Vec::new();
     let mut mains = Vec::new();
     for compile in compiles {
@@ -144,7 +144,8 @@ fn with_mains(root: &Path, compiles: &[Invocation]) -> Vec<Program> {
         let has_program = compiles
             .iter()
             .any(|other| other.argv[1] == "build-exe" && root_file(other) == Some(file));
-        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        let text = std::fs::read_to_string(root.join(file));
+        let text = text.map_err(|error| format!("{file}: {error}"))?;
         if is_test && !has_program && text.lines().any(|line| line.starts_with("pub fn main(")) {
             let mut main = compile.clone();
             "build-exe".clone_into(&mut main.argv[1]);
@@ -164,7 +165,7 @@ fn with_mains(root: &Path, compiles: &[Invocation]) -> Vec<Program> {
         });
     }
     programs.extend(mains);
-    programs
+    Ok(programs)
 }
 
 #[cfg(test)]

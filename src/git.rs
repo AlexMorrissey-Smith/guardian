@@ -202,7 +202,7 @@ impl Fingerprint {
         assert!(files.len() <= FILES_MAX);
         for file in files {
             self.update(file.as_bytes());
-            self.update(&std::fs::read(root.join(&file)).unwrap_or_default());
+            self.update(&crate::read::to_hash(&root.join(&file)));
         }
     }
 
@@ -263,7 +263,7 @@ pub fn collect_files(root: &Path, folder: &Path, files: &mut BTreeSet<String>) {
                 pending.push(entry.path());
             } else if kind.is_file() && files.len() < FILES_MAX {
                 let path = entry.path();
-                let shown = path.strip_prefix(root).unwrap_or(&path);
+                let shown = crate::read::inside(&path, root);
                 files.insert(shown.to_string_lossy().into_owned());
             }
         }

@@ -115,6 +115,7 @@ const _: () = {
 ### R7
 
 - No `.unwrap()` outside tests: use `?`, handle the case, or `.expect("<proof>")`.
+- No `.unwrap_or(value)` or `.unwrap_or_default()` on a `Result`, in tests too: each replaces the error with a value and says nothing (Clippy: `disallowed_methods`). Use `?`, or `.unwrap_or_else(|error| ...)` that uses the error. On an `Option` they are fine, since there is no error to lose.
 - No discarded `Result` (`let _ = f();`, `.ok();`) without a comment saying why it doesn't matter. `drop(f())`, `let _unused = f();` and `if let Ok(()) = f() {}` are the same by another name.
 - No `Err(_) => {}`. `Err(error) => return Err(error.into())` is fine; naming each variant is better (S16).
 - **Public functions return a concrete error enum,** not `Box<dyn Error>` or `anyhow::Error`. `anyhow` MAY be used in `main` and tools.

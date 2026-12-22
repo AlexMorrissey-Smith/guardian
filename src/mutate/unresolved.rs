@@ -66,7 +66,7 @@ impl Score {
 
 impl Unresolved {
     pub fn load(project_root: &Path) -> Unresolved {
-        let text = std::fs::read_to_string(project_root.join(FILE)).unwrap_or_default();
+        let text = crate::read::kept(&project_root.join(FILE));
         let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (path, key) in text.lines().filter_map(|line| line.split_once('\t')) {
             keys.entry(path.to_owned())

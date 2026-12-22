@@ -82,7 +82,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let _watch = progress::Watch::begin(&project.root)?;
     let mut report = Report {
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
-        fingerprint: fingerprint(&project.root, &wanted),
+        fingerprint: fingerprint(&project.root, &wanted)?,
         passed: false,
         last_pass,
     };
@@ -659,7 +659,8 @@ fn new_file_wide(project: &Project, base: &str) -> Result<String, String> {
         if languages::detect(&path).is_none() || project.is_ignored(&path)? {
             continue;
         }
-        let text = std::fs::read_to_string(project.root.join(&path)).unwrap_or_default();
+        let text = std::fs::read_to_string(project.root.join(&path))
+            .map_err(|error| format!("{path}: {error}"))?;
         let header = text.lines().take(crate::finding::header_len(&text));
         for (index, line) in header.enumerate() {
             let number = index + 1;
@@ -751,7 +752,7 @@ pub fn failure_detail(
     log: &Path,
     silent: Option<std::time::Duration>,
 ) -> String {
-    let output = std::fs::read_to_string(log).unwrap_or_default();
+    let output = crate::read::log(log);
     let mut text = String::new();
     if let Some(idle) = silent {
         append(
@@ -816,7 +817,7 @@ fn tail(output: &str) -> String {
 /// What to compare with when no base is given ([`crate::base::choose`]).
 pub fn default_base(root: &Path) -> Base {
     let last_pass = read_report(root).and_then(|report| report.last_pass);
-    let text = std::fs::read_to_string(root.join(REPORT)).unwrap_or_default();
+    let text = crate::read::kept(&root.join(REPORT));
     let compared = text.lines().find_map(|line| line.strip_prefix("base: "));
     crate::base::choose(root, last_pass, compared.map(str::to_owned))
 }
@@ -866,10 +867,10 @@ fn parse_report(text: &str) -> Option<Report> {
 
 /// A hash of every source file in these languages that git tracks or would: equal fingerprints
 /// mean the source is exactly what was checked. Committing it changes nothing.
-pub fn fingerprint(root: &Path, wanted: &[Language]) -> String {
+pub fn fingerprint(root: &Path, wanted: &[Language]) -> Result<String, String> {
     let mut fingerprint = Fingerprint::new();
     let listing = ["--cached", "--others", "--exclude-standard"];
-    let mut paths = listed_sources(root, wanted, &listing);
+    let mut paths = listed_sources(root, wanted, &listing)?;
     paths.sort();
     paths.dedup(); // One with a conflict is listed for each side.
     for (path, hash) in paths.iter().zip(git::hash_files(root, &paths)) {
@@ -879,39 +880,40 @@ pub fn fingerprint(root: &Path, wanted: &[Language]) -> String {
             fingerprint.update(hash.as_bytes());
         }
     }
-    fingerprint.hex()
+    Ok(fingerprint.hex())
 }
 
 /// Source files in these languages changed since `since`, including untracked ones.
-pub fn changed_sources(root: &Path, since: &str, wanted: &[Language]) -> Vec<String> {
+pub fn changed_sources(
+    root: &Path,
+    since: &str,
+    wanted: &[Language],
+) -> Result<Vec<String>, String> {
     let mut arguments = vec!["diff", "--name-only", "--no-renames", since, "--"];
     arguments.extend(languages::pathspecs(wanted));
-    let diff = git::run(root, &arguments).unwrap_or_default();
+    let diff = git::run(root, &arguments)?;
     let mut paths: Vec<String> = diff.lines().map(str::to_owned).collect();
     paths.extend(listed_sources(
         root,
         wanted,
         &["--others", "--exclude-standard"],
-    ));
+    )?);
     paths.retain(|path| languages::detect(path).is_some() && root.join(path).is_file());
     paths.sort();
     paths.dedup();
-    paths
+    Ok(paths)
 }
 
 /// The source files in these languages that `git ls-files` lists with these flags.
-fn listed_sources(root: &Path, wanted: &[Language], flags: &[&str]) -> Vec<String> {
+fn listed_sources(root: &Path, wanted: &[Language], flags: &[&str]) -> Result<Vec<String>, String> {
     assert!(!flags.is_empty(), "or it lists what is tracked alone");
     let mut arguments = vec!["ls-files", "-z"];
     arguments.extend(flags);
     arguments.push("--");
     arguments.extend(languages::pathspecs(wanted));
-    let listed = git::run(root, &arguments).unwrap_or_default();
-    listed
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let listed = git::run(root, &arguments)?;
+    let paths = listed.split('\0').filter(|path| !path.is_empty());
+    Ok(paths.map(str::to_owned).collect())
 }
 
 #[cfg(test)]
@@ -969,20 +971,33 @@ mod tests {
         dir.write("a.zig", "const a = 1;\n");
         dir.git(&["add", "."]);
         dir.git(&["commit", "-qm", "start"]);
-        let clean = fingerprint(dir.path(), &[Language::Zig]);
+        let clean = fingerprint(dir.path(), &[Language::Zig]).expect("listed");
         dir.write("notes.md", "unrelated\n");
-        assert_eq!(fingerprint(dir.path(), &[Language::Zig]), clean);
+        assert_eq!(
+            fingerprint(dir.path(), &[Language::Zig]).expect("listed"),
+            clean
+        );
         dir.write("a.zig", "const a = 2;\n");
-        let edited = fingerprint(dir.path(), &[Language::Zig]);
+        let edited = fingerprint(dir.path(), &[Language::Zig]).expect("listed");
         assert_ne!(edited, clean);
         dir.git(&["commit", "-qam", "same source"]);
-        assert_eq!(fingerprint(dir.path(), &[Language::Zig]), edited);
+        assert_eq!(
+            fingerprint(dir.path(), &[Language::Zig]).expect("listed"),
+            edited
+        );
         dir.git(&["reset", "-q", "--soft", "HEAD~1"]);
         dir.write("b.zig", "const b = 1;\n");
-        assert_ne!(fingerprint(dir.path(), &[Language::Zig]), edited);
+        assert_ne!(
+            fingerprint(dir.path(), &[Language::Zig]).expect("listed"),
+            edited
+        );
         assert_eq!(
-            changed_sources(dir.path(), "HEAD", &[Language::Zig]),
+            changed_sources(dir.path(), "HEAD", &[Language::Zig]).expect("compared"),
             ["a.zig", "b.zig"]
         );
+        // What git can't say isn't that nothing changed.
+        assert!(changed_sources(dir.path(), "gone", &[Language::Zig]).is_err());
+        let outside = TempDir::new("no-git");
+        assert!(fingerprint(outside.path(), &[Language::Zig]).is_err());
     }
 }

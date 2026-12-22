@@ -75,7 +75,7 @@ impl Saved {
     pub fn open(build_root: &Path, identity: &str, depends: Depends) -> Saved {
         let path = build_root.join(FILE);
         let header = format!("{HEADER}{identity}\n");
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = crate::read::kept(&path);
         let known = match text.strip_prefix(&header) {
             Some(lines) => parse(lines),
             None => BTreeMap::new(),
@@ -133,7 +133,7 @@ pub fn merge(build_root: &Path, others: &[std::path::PathBuf]) -> Result<usize, 
         let text = std::fs::read_to_string(other);
         texts.push(text.map_err(|error| format!("{}: {error}", other.display()))?);
     }
-    let own = std::fs::read_to_string(&path).unwrap_or_default();
+    let own = crate::read::kept(&path);
     let header = |text: &str| text.lines().next().unwrap_or_default().to_owned();
     let wanted = header(if own.is_empty() { &texts[0] } else { &own });
     if !wanted.starts_with(HEADER) {
@@ -241,16 +241,17 @@ fn parse(lines: &str) -> BTreeMap<String, (String, Verdict)> {
 
 /// What every kept result shares: this build of guardian, the compiler's version, and the test
 /// command. Guardian is known by its own program, so any change to it counts.
-pub fn identity(compiler: &str, command: &[String]) -> String {
+pub fn identity(compiler: &str, command: &[String]) -> Result<String, String> {
     let mut fingerprint = Fingerprint::new();
     fingerprint.update(env!("CARGO_PKG_VERSION").as_bytes());
     let program = std::env::current_exe().and_then(std::fs::read);
-    fingerprint.update(&program.unwrap_or_default());
+    let program = program.map_err(|error| format!("guardian's own program: {error}"))?;
+    fingerprint.update(&program);
     fingerprint.update(compiler.as_bytes());
     for word in command {
         fingerprint.update(word.as_bytes());
     }
-    fingerprint.hex()
+    Ok(fingerprint.hex())
 }
 
 #[cfg(test)]

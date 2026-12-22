@@ -220,7 +220,7 @@ pub fn output(command: &mut Command) -> std::io::Result<Output> {
     let (stdout, stderr) = std::thread::scope(|scope| {
         let errors = scope.spawn(|| read_all(stderr));
         let text = read_all(stdout);
-        (text, errors.join().unwrap_or_default())
+        (text, errors.join().expect("reading a pipe doesn't panic"))
     });
     // R2 exception: ends when the child does. Only short commands run this way.
     loop {
@@ -350,7 +350,9 @@ impl Run {
     /// Records the run under `root`, after stopping what runs that were killed there left.
     pub fn begin(root: &Path) -> Result<Run, String> {
         stop_leftovers(root);
-        let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        // It only has to differ from other runs', so a clock set before 1970 does too.
+        let since = std::time::UNIX_EPOCH.elapsed();
+        let since = since.unwrap_or_else(|error| error.duration());
         let token = format!("{}-{}", std::process::id(), since.as_nanos());
         let path = root.join(RUNS).join(&token);
         let failed = |error: std::io::Error| format!("{}: {error}", path.display());

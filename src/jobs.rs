@@ -123,7 +123,10 @@ fn configured(folder: &Path) -> Option<i64> {
 /// As cargo counts them: a negative number is that many fewer than the cores.
 fn counted(jobs: i64, cores: usize) -> usize {
     assert!(cores > 0, "something runs guardian");
-    let size = usize::try_from(jobs.unsigned_abs()).unwrap_or(usize::MAX);
+    let Ok(size) = usize::try_from(jobs.unsigned_abs()) else {
+        // More than can be counted: every core, or every core fewer.
+        return if jobs < 0 { 1 } else { cores };
+    };
     let counted = if jobs < 0 {
         cores.saturating_sub(size)
     } else {

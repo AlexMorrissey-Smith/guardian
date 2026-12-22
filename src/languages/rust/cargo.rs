@@ -371,7 +371,7 @@ fn package(
         has_own_lints: read.contains_key("lints"),
         has_own_harness: has_own_harness(&read),
         needs: needs(value, folders),
-        manifest: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+        manifest: crate::read::inside(path, root).to_path_buf(),
         targets: listed.iter().filter_map(target).collect(),
     })
 }
@@ -481,7 +481,7 @@ fn remove_others(destination: &Path, files: &BTreeSet<&str>) -> Result<(), Strin
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             let path = entry.path();
             assert!(path.starts_with(destination), "only the copy is changed");
-            let inside = path.strip_prefix(destination).unwrap_or(&path);
+            let inside = crate::read::inside(&path, destination);
             let name = inside.to_string_lossy();
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 folders.push(path);

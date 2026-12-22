@@ -48,7 +48,7 @@ pub fn current(executable: &Path) -> Result<Option<String>, String> {
     let mut runs = runs(executable)?;
     name.push(".guardian-ir");
     let kept = executable.with_file_name(name);
-    let last = std::fs::read_to_string(&kept).unwrap_or_default();
+    let last = crate::read::kept(&kept);
     let last_run = last
         .lines()
         .next()

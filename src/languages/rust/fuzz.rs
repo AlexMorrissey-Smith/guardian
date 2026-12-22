@@ -327,7 +327,10 @@ fn has_fuzz_test(text: &str) -> bool {
         }
         false
     });
-    found.unwrap_or(false)
+    found.unwrap_or_else(|error| {
+        eprintln!("guardian: looking for fuzz tests: {error}");
+        false
+    })
 }
 
 /// The names of the cargo-fuzz targets that `root`'s `fuzz/Cargo.toml` declares.

@@ -340,7 +340,7 @@ impl Units {
                     continue;
                 }
                 let path = Path::new(folder).join(file);
-                let path = path.strip_prefix(build_root).unwrap_or(&path);
+                let path = crate::read::inside(&path, build_root);
                 let path = path.to_string_lossy().replace('\\', "/");
                 roots.insert(path.trim_start_matches("./").to_owned());
             }
@@ -467,7 +467,7 @@ fn unit(root: &Path, compile: Invocation, runs: Vec<Invocation>) -> Unit {
     match &files {
         Some(files) => {
             for file in files {
-                let contents = std::fs::read(root.join(file)).unwrap_or_default();
+                let contents = crate::read::to_hash(&root.join(file));
                 fingerprint.update(file.as_bytes());
                 fingerprint.update(&contents);
                 draws |= String::from_utf8_lossy(&contents).contains("random_seed");

@@ -161,7 +161,7 @@ fn gather_report(registry: &Registry, project: &Project) -> Result<Report, Strin
         checked,
         items,
         lint,
-        hotspots: audit::hotspots(&weighed, &audit::churn(&project.root), HOTSPOTS_MAX),
+        hotspots: audit::hotspots(&weighed, &audit::churn(&project.root)?, HOTSPOTS_MAX),
         exceptions,
         worth_adding: worth::adding(project)?,
         since: None,
@@ -634,9 +634,10 @@ fn check_status(project: &Project, checked: Option<&Checked>) -> String {
             .to_owned();
     };
     let short: String = checked.commit.chars().take(7).collect();
-    let is_current = project
+    let now = project
         .languages()
-        .is_ok_and(|wanted| checked.fingerprint == check::fingerprint(&project.root, &wanted));
+        .and_then(|wanted| check::fingerprint(&project.root, &wanted));
+    let is_current = now.is_ok_and(|now| checked.fingerprint == now);
     if is_current {
         return format!("{}, from {short}, current", checked.result);
     }

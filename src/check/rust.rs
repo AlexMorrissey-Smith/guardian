@@ -157,7 +157,7 @@ impl<'a> Tests<'a> {
         );
         let failed = self.is_again.then(|| {
             let log = super::step_log(&self.project.root, &step_name(name, self.label));
-            nextest::failures(&std::fs::read_to_string(log).unwrap_or_default())
+            nextest::failures(&crate::read::log(&log))
         });
         let failed = failed.flatten();
         let chosen = failed
@@ -297,7 +297,7 @@ impl<'a> Tests<'a> {
             return Ran::Failed;
         }
         let log = super::step_log(&self.project.root, &step);
-        if !nextest::ran_nothing(&std::fs::read_to_string(log).unwrap_or_default()) {
+        if !nextest::ran_nothing(&crate::read::log(&log)) {
             return Ran::Tests;
         }
         steps.truncate(length_before);
@@ -355,12 +355,12 @@ pub fn format(
     changed: &BTreeMap<String, ChangedLines>,
     label: &str,
     steps: &mut String,
-) -> bool {
+) -> Result<bool, String> {
     let mut arguments = vec!["fmt", "--check"];
     if build.workspace.is_workspace {
         arguments.push("--all");
     }
-    let has_settings = has_format_settings(project);
+    let has_settings = has_format_settings(project)?;
     if !has_settings {
         // rustfmt would take the user's own from their home folder, and each user has others.
         arguments.extend(DEFAULT_FORMAT);
@@ -373,7 +373,7 @@ pub fn format(
     let failure = match run_logged(&mut command, &log, idle_limit()) {
         Ended::Exited(status) if status.success() => None,
         Ended::Exited(_) => {
-            let output = std::fs::read_to_string(&log).unwrap_or_default();
+            let output = crate::read::log(&log);
             let path_of = |file: &str| project_path(project, build, file);
             match crate::config::ignored(&project.root) {
                 Ok(ignored) => unformatted(&output, |file| {
@@ -393,13 +393,28 @@ pub fn format(
     let detail = failure.as_deref().unwrap_or_default();
     steps.push_str(detail);
     eprint!("{detail}");
-    failure.is_none()
+    Ok(failure.is_none())
 }
 
-/// Whether the project says how it is formatted. An error in listing its files is one that the
-/// other steps report.
-fn has_format_settings(project: &Project) -> bool {
-    let files = project.files().unwrap_or_default();
+/// The same, where what stops it from running fails the step.
+fn is_formatted(
+    project: &Project,
+    build: &Build,
+    changed: &BTreeMap<String, ChangedLines>,
+    label: &str,
+    steps: &mut String,
+) -> bool {
+    let formatted = format(project, build, changed, label, steps);
+    formatted.unwrap_or_else(|reason| {
+        let name = step_name("rust-fmt", label);
+        append(steps, format_args!("{name}: fail: {reason}\n"));
+        false
+    })
+}
+
+/// Whether the project says how it is formatted.
+fn has_format_settings(project: &Project) -> Result<bool, String> {
+    let files = project.files()?;
     let is_settings = |path: &str| {
         let name = Path::new(path).file_name().and_then(|name| name.to_str());
         name.is_some_and(|name| FORMAT_SETTINGS.contains(&name))
@@ -409,7 +424,7 @@ fn has_format_settings(project: &Project) -> bool {
     let mut at_root = FORMAT_SETTINGS
         .map(|name| project.root.join(name))
         .into_iter();
-    files.iter().any(|path| is_settings(path)) || at_root.any(|path| path.is_file())
+    Ok(files.iter().any(|path| is_settings(path)) || at_root.any(|path| path.is_file()))
 }
 
 /// What the step says of `output`, which is only of files that count: which they are and what
@@ -457,9 +472,9 @@ fn unformatted_text(
 /// The project-relative path of a file that a command in the build's place names in full. The
 /// place can be a copy of the workspace, and a temporary folder can have two names.
 fn project_path(project: &Project, build: &Build, file: &str) -> Option<String> {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let file = real(Path::new(file));
-    let inside = file.strip_prefix(real(&build.place.directory)).ok()?;
+    let file = crate::read::canonical(Path::new(file));
+    let place = crate::read::canonical(&build.place.directory);
+    let inside = file.strip_prefix(place).ok()?;
     project.relative(&build.workspace.root.join(inside))
 }
 
@@ -520,7 +535,7 @@ pub fn lints(
             return false;
         }
     };
-    let formatted = format(project, build, &changed, label, steps);
+    let formatted = is_formatted(project, build, &changed, label, steps);
     let _step = crate::progress::Step::start(&name);
     let log = |number: usize| {
         let suffix = if number == 0 {

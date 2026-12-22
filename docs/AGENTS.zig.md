@@ -11,31 +11,31 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 
 ## 1. Quick reference
 
-| ID | Rule | Checked by |
-| --- | --- | --- |
-| R1 | No recursion; simple control flow | `lint` within a file; `callgraph` across files |
-| R2 | Every loop, queue and buffer has a fixed upper bound | `lint`: `while (true)`; other loops are S26 |
-| R3 | No allocation after initialization; no large stack frames | `lint`: allocators and allocating calls outside setup, arrays with a literal size; `callgraph`: every stack array |
-| R4 | Functions are 60 lines or fewer | `lint` |
-| R5 | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail |
-| R6 | Smallest possible scope; no mutable globals | `lint`: container-level `var` |
-| R7 | Handle every error; validate every parameter | `lint`: `catch {}`, `orelse unreachable`, error switches, `_ = f()`, proofs, error sets |
-| R8 | No metaprogramming beyond the simple | `lint`: reflection built-ins, `@cImport` |
-| R9 | One level of pointers; no function pointers; casts justified | `lint` |
-| R10 | Tests pass in debug and safe builds; every check is clean | `guardian check`; `lint`: files nothing imports, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety(false)` |
-| R11 | Lines are 100 columns or fewer | `lint` |
-| R12 | Split compound assertions | `lint` |
-| R13 | Simple, positive conditions | Review |
-| R14 | Index, count and size are different quantities | Review |
-| R15 | Explicit options at call sites | Review |
-| R16 | Explicitly sized integers for data; checked conversions | Review |
-| R17 | Names carry meaning; units and qualifiers go last | Review |
-| R18 | Comments explain why | Review |
-| R19 | Large values are built in place and never copied | Review |
-| R20 | No new dependencies, no new TODOs | `lint`: `TODO`, `FIXME`, `XXX` |
-| R22 | Every buffer travels with its size | `lint`: many-item pointers (R9); review |
-| R24 | Ownership and lifetime are explicit | `lint`: a returned local, a sentinel lost before `free`; review; `std.testing.allocator` finds leaks |
-| R25 | Shared state is atomic or locked | Review |
+| ID  | Rule                                                             | Checked by                                                                                                            |
+| --- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| R1  | No recursion; simple control flow                                | `lint` within a file; `callgraph` across files                                                                        |
+| R2  | Every loop, queue and buffer has a fixed upper bound             | `lint`: `while (true)`; other loops are S26                                                                           |
+| R3  | No allocation after initialization; no large stack frames        | `lint`: allocators and allocating calls outside setup, arrays with a literal size; `callgraph`: every stack array     |
+| R4  | Functions are 60 lines or fewer                                  | `lint`                                                                                                                |
+| R5  | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail                                                                  |
+| R6  | Smallest possible scope; no mutable globals                      | `lint`: container-level `var`                                                                                         |
+| R7  | Handle every error; validate every parameter                     | `lint`: `catch {}`, `orelse unreachable`, error switches, `_ = f()`, proofs, error sets                               |
+| R8  | No metaprogramming beyond the simple                             | `lint`: reflection built-ins, `@cImport`                                                                              |
+| R9  | One level of pointers; no function pointers; casts justified     | `lint`                                                                                                                |
+| R10 | Tests pass in debug and safe builds; every check is clean        | `guardian check`; `lint`: files nothing imports, tests that expect nothing, `SkipZigTest`, `@setRuntimeSafety(false)` |
+| R11 | Lines are 100 columns or fewer                                   | `lint`                                                                                                                |
+| R12 | Split compound assertions                                        | `lint`                                                                                                                |
+| R13 | Simple, positive conditions                                      | Review                                                                                                                |
+| R14 | Index, count and size are different quantities                   | Review                                                                                                                |
+| R15 | Explicit options at call sites                                   | Review                                                                                                                |
+| R16 | Explicitly sized integers for data; checked conversions          | Review                                                                                                                |
+| R17 | Names carry meaning; units and qualifiers go last                | Review                                                                                                                |
+| R18 | Comments explain why                                             | Review                                                                                                                |
+| R19 | Large values are built in place and never copied                 | Review                                                                                                                |
+| R20 | No new dependencies, no new TODOs                                | `lint`: `TODO`, `FIXME`, `XXX`                                                                                        |
+| R22 | Every buffer travels with its size                               | `lint`: many-item pointers (R9); review                                                                               |
+| R24 | Ownership and lifetime are explicit                              | `lint`: a returned local, a sentinel lost before `free`; review; `std.testing.allocator` finds leaks                  |
+| R25 | Shared state is atomic or locked                                 | Review                                                                                                                |
 
 ## 2. Workflow
 
@@ -312,34 +312,34 @@ Each behavior change gets the tests that apply:
 
 ## 8. Suggestions
 
-| ID | Protects | Fires on | Found by |
-| --- | --- | --- | --- |
-| S1 | R4 | A function at 80% of the length limit | `lint` |
-| S2 | R5 | A function over 5 lines with no assertions | `lint` |
-| S3 | R13 | A negated condition, `!(...)` | `lint` |
-| S4 | R13 | An `if` / `else if` chain of three or more branches | `lint` |
-| S5 | R14 | A plain `/` on integers | `lint` |
-| S6 | R15 | Options left unnamed at the call site | `lint`: `.{}` (format calls excepted) |
-| S7 | R15 | Parameters a call can mix up: two adjacent of one number or `bool` type, or too many | `lint` |
-| S8 | R16 | A platform-sized integer in a struct field | `lint`: `usize` |
-| S9 | R17 | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`) | `lint` |
-| S10 | R17 | A `max_` or `min_` prefix | `lint` |
-| S11 | R8, R9 | A parameter whose type accepts anything | `lint`: `anytype` (format `args` excepted) |
-| S12 | R7 | Error propagation written the long way | `lint`: `catch \|e\| return e` |
-| S13 | R20 | Printing outside a test | `lint`: `std.debug.print` |
-| S14 | R3 | A stack array of 1 KiB or more | `callgraph` |
-| S15 | R5, R10 | A code change that no test or assertion notices | `mutate` |
-| S16 | R7 | A catch-all over errors or enum values | `lint`: `else` in an error switch, or over values of an enum in the same file |
-| S17 | R7 | A declared error nothing produces | `lint`: error-set member |
-| S18 | R7, R24 | A failure path that leaves state half-changed | `lint`: a `try` or `return error.X` after an acquisition, with no `errdefer` |
-| S20 | R24 | A freed pointer left set | `lint`: a field that points to released memory when its function ends |
-| S26 | R2 | A `while` whose bound isn't clear | `lint`: a `while` that doesn't count, with no comment |
-| S27 | R7 | An assumption with no reason given | `lint`: `.?` and `unreachable` |
-| S28 | R10 | A clock, random source or I/O that a test can't replace | `lint`: `std.time` and `std.crypto.random` reads, system calls, outside `main` |
-| S29 | R10 | A round trip that no test makes | `lint`: `encode`/`decode` and the like, in a file with tests |
-| S30 | R20 | A private declaration that nothing uses | `lint` |
-| S31 | R24 | Something used, released or returned after it was released | `lint`: follows each path, through calls to functions it can find |
-| S32 | R24 | A path that forgets to release something | `lint`: what one path releases and another doesn't |
+| ID  | Protects | Fires on                                                                             | Found by                                                                       |
+| --- | -------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| S1  | R4       | A function at 80% of the length limit                                                | `lint`                                                                         |
+| S2  | R5       | A function over 5 lines with no assertions                                           | `lint`                                                                         |
+| S3  | R13      | A negated condition, `!(...)`                                                        | `lint`                                                                         |
+| S4  | R13      | An `if` / `else if` chain of three or more branches                                  | `lint`                                                                         |
+| S5  | R14      | A plain `/` on integers                                                              | `lint`                                                                         |
+| S6  | R15      | Options left unnamed at the call site                                                | `lint`: `.{}` (format calls excepted)                                          |
+| S7  | R15      | Parameters a call can mix up: two adjacent of one number or `bool` type, or too many | `lint`                                                                         |
+| S8  | R16      | A platform-sized integer in a struct field                                           | `lint`: `usize`                                                                |
+| S9  | R17      | An abbreviation in a name (`idx`, `cnt`, `src`, `dst`, `buf`)                        | `lint`                                                                         |
+| S10 | R17      | A `max_` or `min_` prefix                                                            | `lint`                                                                         |
+| S11 | R8, R9   | A parameter whose type accepts anything                                              | `lint`: `anytype` (format `args` excepted)                                     |
+| S12 | R7       | Error propagation written the long way                                               | `lint`: `catch \|e\| return e`                                                 |
+| S13 | R20      | Printing outside a test                                                              | `lint`: `std.debug.print`                                                      |
+| S14 | R3       | A stack array of 1 KiB or more                                                       | `callgraph`                                                                    |
+| S15 | R5, R10  | A code change that no test or assertion notices                                      | `mutate`                                                                       |
+| S16 | R7       | A catch-all over errors or enum values                                               | `lint`: `else` in an error switch, or over values of an enum in the same file  |
+| S17 | R7       | A declared error nothing produces                                                    | `lint`: error-set member                                                       |
+| S18 | R7, R24  | A failure path that leaves state half-changed                                        | `lint`: a `try` or `return error.X` after an acquisition, with no `errdefer`   |
+| S20 | R24      | A freed pointer left set                                                             | `lint`: a field that points to released memory when its function ends          |
+| S26 | R2       | A `while` whose bound isn't clear                                                    | `lint`: a `while` that doesn't count, with no comment                          |
+| S27 | R7       | An assumption with no reason given                                                   | `lint`: `.?` and `unreachable`                                                 |
+| S28 | R10      | A clock, random source or I/O that a test can't replace                              | `lint`: `std.time` and `std.crypto.random` reads, system calls, outside `main` |
+| S29 | R10      | A round trip that no test makes                                                      | `lint`: `encode`/`decode` and the like, in a file with tests                   |
+| S30 | R20      | A private declaration that nothing uses                                              | `lint`                                                                         |
+| S31 | R24      | Something used, released or returned after it was released                           | `lint`: follows each path, through calls to functions it can find              |
+| S32 | R24      | A path that forgets to release something                                             | `lint`: what one path releases and another doesn't                             |
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
 - A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".

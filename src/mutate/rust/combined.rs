@@ -260,7 +260,13 @@ impl Build<'_> {
                     .strip_prefix(&engine.workspace.root)
                     .ok()?
                     .to_path_buf();
-                let text = std::fs::read_to_string(root).unwrap_or_default();
+                let text = match std::fs::read_to_string(root) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("guardian: {}: {error}", root.display());
+                        return None;
+                    }
+                };
                 if text.contains("#![no_std]") {
                     eprintln!(
                         "guardian: {} is `no_std`; mutants are built one by one",
@@ -442,8 +448,14 @@ impl Build<'_> {
             let mut command = self.test_command(&binaries[*binary]);
             command.args(["--exact", name]).env(combine::REACH, &reach);
             let (outcome, elapsed) = self.run_test(command, 0, BASELINE_LIMIT, worker);
-            let text = std::fs::read_to_string(&reach).unwrap_or_default();
-            (outcome, elapsed, combine::reached(&text))
+            match std::fs::read_to_string(&reach) {
+                Ok(text) => (outcome, elapsed, combine::reached(&text)),
+                Err(error) => {
+                    // What it reaches isn't known, so it can't be chosen by that.
+                    eprintln!("guardian: {}: {error}", reach.display());
+                    (Outcome::NoCompile, elapsed, combine::reached(""))
+                }
+            }
         });
         let mut tests = Vec::new();
         let mut set_aside = Vec::new();
@@ -603,7 +615,7 @@ fn read_message(
                 .filter(|span| span["is_primary"].as_bool() == Some(true));
             for span in primary {
                 let file = Path::new(span["file_name"].as_str().unwrap_or_default());
-                let file = file.strip_prefix(copy).unwrap_or(file).to_path_buf();
+                let file = crate::read::inside(file, copy).to_path_buf();
                 let at = span["byte_start"]
                     .as_u64()
                     .and_then(|at| usize::try_from(at).ok());

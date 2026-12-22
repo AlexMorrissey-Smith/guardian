@@ -62,7 +62,7 @@ impl Kept {
         } else {
             None
         };
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let text = crate::read::kept(&file);
         let known = hashes.as_ref();
         Kept {
             targets: known.and_then(|known| targets(build, build_root, known)),
@@ -215,7 +215,7 @@ fn tools(root: &Path) -> String {
     for folder in root.ancestors().skip(1) {
         for name in SETTINGS {
             // Most aren't there.
-            tools.update(&std::fs::read(folder.join(name)).unwrap_or_default());
+            tools.update(&crate::read::to_hash(&folder.join(name)));
         }
     }
     let hash = tools.hex();

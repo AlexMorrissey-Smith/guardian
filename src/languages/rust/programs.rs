@@ -93,7 +93,7 @@ impl Program {
             "it is from the workspace's root"
         );
         // Both sides as the system names them, since a temporary folder can have two names.
-        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let real = crate::read::canonical;
         let manifest = real(&self.build.place.directory.join(&self.manifest));
         assert!(manifest.is_absolute());
         let own = found

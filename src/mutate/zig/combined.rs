@@ -972,7 +972,7 @@ impl Library {
         let folder = output.ok().and_then(|output| {
             let text = String::from_utf8_lossy(&output.stdout).into_owned();
             let folder = PathBuf::from(combine::library_of(&text)?);
-            Some(folder.canonicalize().unwrap_or(folder))
+            Some(crate::read::canonical(&folder))
         });
         Library {
             folder,
@@ -985,7 +985,7 @@ impl Library {
             return path.contains("/lib/zig/");
         };
         let path = self.from.join(path);
-        path.canonicalize().unwrap_or(path).starts_with(folder)
+        crate::read::canonical(&path).starts_with(folder)
     }
 }
 

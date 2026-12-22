@@ -45,7 +45,8 @@ pub fn adding(project: &Project) -> Result<Vec<Worth>, String> {
     let whole = whole.unwrap_or_else(|| ".".to_owned());
     let mut sources = Vec::new();
     for path in project.sources(&[whole])? {
-        let text = std::fs::read_to_string(project.root.join(&path)).unwrap_or_default();
+        let text = std::fs::read_to_string(project.root.join(&path))
+            .map_err(|error| format!("{path}: {error}"))?;
         if let Some(language) = languages::detect(&path) {
             sources.push(source(path, language, text));
         }

@@ -417,7 +417,8 @@ pub fn default_workers() -> usize {
 /// As many of the `wanted` workers as this much memory is enough for.
 fn workers_for(wanted: usize, memory: u64) -> usize {
     assert!(wanted > 0, "something runs the tests");
-    let fitting = usize::try_from(memory / WORKER_BYTES).unwrap_or(usize::MAX);
+    let fitting = usize::try_from(memory / WORKER_BYTES);
+    let fitting = fitting.expect("even 32 bits count this many times 4 GiB");
     let workers = fitting.clamp(WORKERS_ANYWHERE_MAX, WORKERS_DEFAULT_MAX);
     assert!(workers >= WORKERS_ANYWHERE_MAX);
     workers.min(wanted)
@@ -916,7 +917,11 @@ fn run_timed(
         crate::process::kill_group(&mut child);
         return (Outcome::TimedOut, String::new());
     };
-    let output = std::fs::read_to_string(errors).unwrap_or_default();
+    let output = match crate::read::output(errors) {
+        Ok(output) => output,
+        // As above: with no output, a failure can't be told from code that doesn't compile.
+        Err(error) => return (Outcome::NoCompile, error),
+    };
     let outcome = if status.success() {
         Outcome::Survived
     } else if languages::is_compile_error(language, &output) {
@@ -967,7 +972,7 @@ fn make_copies(
     // Canonical, as `build_root` is, so a cache named through a symlink still matches.
     let skipped: Vec<PathBuf> = languages::cache_directories(language, build_root)
         .into_iter()
-        .map(|cache| cache.canonicalize().unwrap_or(cache))
+        .map(|cache| crate::read::canonical(&cache))
         .collect();
     let source = CopySource {
         root: build_root,

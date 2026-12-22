@@ -1211,6 +1211,36 @@ fn check_fails_on_clippy_rule_findings() {
     );
 }
 
+/// A default for a `Result` drops its error, which is R7. One for an `Option` drops nothing, and
+/// neither does one that is given the error.
+#[test]
+fn check_fails_on_a_default_that_drops_an_error() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "defaults",
+        "pub fn parse(text: &str) -> u32 {\n    text.parse().unwrap_or(1)\n}\n\n\
+         pub fn parse_or_none(text: &str) -> u32 {\n    text.parse().unwrap_or_default()\n}\n\n\
+         pub fn first(numbers: &[u32]) -> u32 {\n    \
+         numbers.first().copied().unwrap_or(1) + numbers.last().copied().unwrap_or_default()\n}\n\n\
+         pub fn length(text: &str) -> usize {\n    \
+         let number: Result<usize, std::num::ParseIntError> = text.parse();\n    \
+         number.unwrap_or_else(|error| error.to_string().len())\n}\n",
+    );
+    repo.commit();
+    let check = repo.guardian(&["check", EVERY_LINE]);
+    let report = check_report(&repo);
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert!(
+        report.contains("rust-clippy: fail (2 rule violation(s); guardian's levels)"),
+        "{report}"
+    );
+    for place in ["src/lib.rs:2:18: R7", "src/lib.rs:6:18: R7"] {
+        assert!(report.contains(place), "{place}\n{report}");
+    }
+}
+
 /// A project can take guardian up as it goes. What Clippy and rustfmt say of old code fails
 /// nothing until it changes, and with no `rustfmt.toml`, rustfmt's defaults count, not the
 /// settings of whoever runs it.

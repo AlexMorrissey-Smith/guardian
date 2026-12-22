@@ -215,7 +215,6 @@ impl Run<'_> {
             command.env("CLIPPY_CONF_DIR", &directory);
         }
         let ended = crate::process::run_logged(&mut command, log, crate::process::idle_limit());
-        let stdout = std::fs::read_to_string(log).unwrap_or_default();
         let ok = match ended {
             crate::process::Ended::Exited(status) => status.success(),
             crate::process::Ended::Silent(idle) => {
@@ -226,6 +225,7 @@ impl Run<'_> {
             }
             crate::process::Ended::NotRun(error) => return Err(format!("cargo clippy: {error}")),
         };
+        let stdout = crate::read::output(log)?;
         if !ok && parse(&stdout, self.lints, |_| true).is_empty() {
             let tail: Vec<&str> = stdout.lines().rev().take(20).collect();
             let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -240,9 +240,8 @@ impl Run<'_> {
 /// project's code to fix.
 fn is_member(build: &Build, manifest: &str) -> bool {
     // Both sides as the system names them, since a temporary folder can have two names.
-    let path = std::fs::canonicalize(manifest).unwrap_or_else(|_| manifest.into());
-    let directory = &build.place.directory;
-    let directory = std::fs::canonicalize(directory).unwrap_or_else(|_| directory.clone());
+    let path = crate::read::canonical(Path::new(manifest));
+    let directory = crate::read::canonical(&build.place.directory);
     let Ok(relative) = path.strip_prefix(&directory) else {
         return false;
     };
@@ -339,6 +338,21 @@ pub fn cargo_lints(lints: &LintSettings) -> String {
 /// The `clippy.toml` `check` uses when the project has none.
 pub fn config_text(lints: &LintSettings) -> Result<String, String> {
     toml::to_string(&lints.config).map_err(|error| format!("clippy.toml: {error}"))
+}
+
+/// The registry's `disallowed-methods`, as lines to add to a `clippy.toml` that holds `text`.
+/// None when it names them all.
+pub fn missing_bans(text: &str, lints: &LintSettings) -> Option<String> {
+    let bans = lints.config.get("disallowed-methods")?.as_array()?;
+    assert!(!bans.is_empty(), "the registry bans some");
+    let path_of = |ban: &toml::Value| ban.get("path")?.as_str().map(str::to_owned);
+    let is_named = |path: &String| text.contains(&format!("\"{path}\""));
+    if bans.iter().filter_map(path_of).all(|path| is_named(&path)) {
+        return None;
+    }
+    let added: Vec<String> = bans.iter().map(|ban| format!("    {ban},")).collect();
+    assert_eq!(added.len(), bans.len(), "a line for each");
+    Some(format!("disallowed-methods = [\n{}\n]", added.join("\n")))
 }
 
 fn write_config(directory: &Path, lints: &LintSettings) -> Result<(), String> {
@@ -462,6 +476,20 @@ mod tests {
             .rust
             .lints
             .expect("the registry has Rust lint settings")
+    }
+
+    /// The `clippy.toml` that guardian writes bans what drops an error, and what is missing from
+    /// a project's own can be added to it as it is.
+    #[test]
+    fn a_configuration_without_the_bans_is_told_which() {
+        let lints = lints();
+        let written = config_text(&lints).expect("it is TOML");
+        assert_eq!(missing_bans(&written, &lints), None);
+        let own = "max-fn-params-bools = 2\n";
+        let missing = missing_bans(own, &lints).expect("it bans nothing");
+        let whole = format!("{own}{missing}\n");
+        assert!(whole.parse::<toml::Table>().is_ok(), "{whole}");
+        assert_eq!(missing_bans(&whole, &lints), None);
     }
 
     /// Groups come first and denials last, so a single lint can override its group.

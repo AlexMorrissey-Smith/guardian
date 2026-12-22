@@ -185,12 +185,14 @@ fn find(project: &Project, cwd: &Path) -> Result<Scope, String> {
         unreached: unreached(project, &checked)?,
         conditional: conditional(project, &checked),
         without_rules: without_rules(project)?,
-        base: project.git.then(|| {
+        base: if project.git {
             let base = check::default_base(&project.root);
-            let changed = check::changed_sources(&project.root, &base.commit, &wanted);
+            let changed = check::changed_sources(&project.root, &base.commit, &wanted)?;
             let own = changed.iter().filter(|path| checked.contains(path)).count();
-            (base, own)
-        }),
+            Some((base, own))
+        } else {
+            None
+        },
         languages: wanted,
         checked,
         left_out,

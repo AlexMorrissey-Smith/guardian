@@ -237,7 +237,7 @@ fn run_one(
         .envs(run.environment.iter().map(|(name, value)| (name, value)))
         .current_dir(&run.directory);
     let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
-    let output = std::fs::read_to_string(&log).unwrap_or_default();
+    let output = crate::read::log(&log);
     let found = saved_inputs(language, &output);
     for path in &found {
         keep(root, &run.directory.join(path));

@@ -1,11 +1,12 @@
 //! Error-handling checks (R7, S16–S18) for Rust. Clippy covers the rest of R7: `unwrap_used`,
+//! `disallowed_methods` (`unwrap_or` and `unwrap_or_default` on a `Result`),
 //! `let_underscore_must_use`, `unused_result_ok` and, for a function that never fails,
 //! `unnecessary_wraps`.
 //!
 //! - R7: an `Err(...)` arm with an empty body, which drops the error.
 //! - R7: `if let Ok(..) = f() {}`, and, where `f` is in this file and returns a `Result`,
-//!   `drop(f())` and `let _unused = f();`. Without types, a variable's `drop` and
-//!   `.unwrap_or_default()` can't be told from the ones that drop no error.
+//!   `drop(f())` and `let _unused = f();`. Without types, a variable's `drop`
+//!   can't be told from one that drops no error.
 //! - S16: an `Err(_)` arm, which handles every error alike, including ones added later.
 //! - S17: a variant of an `*Error` enum declared here that nothing in this file constructs.
 //! - S18: a `?` that can return after the function changed `self`, leaving it half-updated.

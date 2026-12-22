@@ -286,6 +286,27 @@ fn stop_hook_wants_a_passing_check() {
     );
 }
 
+/// The last check's commit can be none, from before the first, or gone since. git can't compare
+/// with it, which doesn't mean that nothing changed.
+#[test]
+fn stop_hook_compares_when_the_checked_commit_is_gone() {
+    let repo = opted_in("stop-hook-gone");
+    repo.commit();
+    let stop = serde_json::json!({ "hook_event_name": "Stop", "cwd": repo.path });
+    repo.write("src/a.zig", "const a = 1;\n");
+    repo.commit();
+    repo.write("src/a.zig", "const a = 2;\n");
+    for commit in ["none", "0123456789012345678901234567890123456789"] {
+        repo.write(
+            ".guardian/check-report.txt",
+            &format!("commit: {commit}\nfingerprint: f00d\nresult: pass\n"),
+        );
+        let blocked = hook(&repo, &stop);
+        let text = stdout(&blocked);
+        assert!(text.contains("src/a.zig"), "{text}{}", stderr(&blocked));
+    }
+}
+
 /// The Stop hook passes over changes in the folders in `ignore`, and blocks with the error when
 /// the setting can't be read.
 #[test]
@@ -412,6 +433,24 @@ fn init_rust_beside_zig_names_both() {
         config.contains("languages = [\"zig\", \"rust\"]"),
         "{config}"
     );
+}
+
+/// `init rust` keeps a project's own `clippy.toml`, and says what it doesn't ban.
+#[test]
+fn init_rust_says_what_your_clippy_configuration_lacks() {
+    let repo = Repo::new("init-rust-clippy");
+    let own = "max-fn-params-bools = 2\n";
+    repo.write("clippy.toml", own);
+    let init = repo.guardian(&["init", "rust", ".", "--no-check", "--no-git"]);
+    let said = stderr(&init);
+    assert!(init.status.success(), "{said}");
+    assert!(said.contains("kept your clippy.toml"), "{said}");
+    assert!(
+        said.contains("core::result::Result::unwrap_or_default"),
+        "{said}"
+    );
+    let kept = std::fs::read_to_string(repo.file("clippy.toml")).expect("it stays");
+    assert_eq!(kept, own);
 }
 
 /// A folder in `ignore` is left out of `lint`, but a file in it that is named is still linted.

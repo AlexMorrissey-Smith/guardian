@@ -232,17 +232,21 @@ pub struct Hotspot {
     pub commits: usize,
 }
 
-/// Commits in the last `CHURN_SINCE` that touched each file. Empty outside git.
-pub fn churn(root: &Path) -> BTreeMap<String, usize> {
-    let since = format!("--since={CHURN_SINCE}");
-    let listed = crate::git::run(root, &["log", &since, "--format=", "--name-only"]);
+/// Commits in the last `CHURN_SINCE` that touched each file. Empty before the first
+/// commit, and outside git.
+pub fn churn(root: &Path) -> Result<BTreeMap<String, usize>, String> {
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for path in listed.unwrap_or_default().lines() {
+    if crate::git::head(root).is_none() {
+        return Ok(counts);
+    }
+    let since = format!("--since={CHURN_SINCE}");
+    let listed = crate::git::run(root, &["log", &since, "--format=", "--name-only"])?;
+    for path in listed.lines() {
         if !path.trim().is_empty() {
             *counts.entry(path.to_owned()).or_default() += 1;
         }
     }
-    counts
+    Ok(counts)
 }
 
 /// Files ranked by weighted findings times commits, most first; a file with fewer than

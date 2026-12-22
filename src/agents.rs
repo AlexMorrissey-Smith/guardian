@@ -683,7 +683,8 @@ mod tests {
     /// The text as it was before an editor lined its tables up.
     fn unpadded(text: &str) -> String {
         let mut squeezed = text.to_owned();
-        for _ in 0..10 {
+        // Each pass takes a quarter off a row of dashes, and a formatter makes them wide.
+        for _ in 0..40 {
             squeezed = squeezed.replace("  ", " ").replace("----", "---");
         }
         squeezed

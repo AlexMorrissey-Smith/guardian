@@ -67,72 +67,25 @@ pub fn run(request: &Request<'_>, tallies: &mut [Tally]) -> Result<Tested, Strin
         .filter(|target| !target.mutants.is_empty())
         .map(|target| target.path.clone())
         .collect();
-    let cache = build_root.join(CACHE);
-    // Without its history, a pass in the cache would hide a test binary.
-    if is_larger(&cache, CACHE_BYTES_MAX) || !build_root.join(HISTORY).is_file() {
-        remove_directory(&cache);
-    }
+    clear_useless_cache(build_root);
     progress::phase("running the unchanged tests", 0.0);
     let chosen = choose_command(build_root, &files, seed)?;
-    let mut owned = if keeps_tests {
+    let given = if keeps_tests {
         given.iter().map(Target::copy).collect()
     } else {
         without_tests(build_root, given, &chosen)?
     };
-    progress::phase("leaving out mutants that can't compile", 0.0);
-    let left_out = first_pass::drop_failing(build_root, &mut owned);
-    for (tally, count) in tallies.iter_mut().zip(left_out) {
-        tally.left_out = count;
-    }
-    let skips_static = skips_static(build_root)?;
-    for (target, tally) in owned.iter_mut().zip(tallies.iter_mut()) {
-        let copyables = combine::copyable(&target.text);
-        let is_static =
-            |mutant: &Mutant| combine::function_of(&copyables, mutant.start, mutant.end).is_none();
-        tally.alone_static = target.mutants.iter().filter(|&m| is_static(m)).count();
-        if skips_static {
-            target.mutants.retain(|mutant| !is_static(mutant));
-            tally.skipped_static = tally.alone_static;
-        }
-    }
+    let owned = narrowed(build_root, given, tallies)?;
     let targets = owned.as_slice();
     // Counted once the files that only tests use, and what can't compile, are left out.
     progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
-    let depends = match &chosen.units {
-        Ok(units) => {
-            if let Some(other) = units.others.first() {
-                eprintln!(
-                    "guardian: the test command also runs `{other}`, so survivors are checked \
-                     with the whole command"
-                );
-            }
-            Depends::on(units, targets)
-        }
-        Err(reason) => {
-            eprintln!("guardian: each mutant runs the whole test command: {reason}");
-            Depends::Everything(hash_everything(build_root))
-        }
-    };
     let saved = Saved::open(
         build_root,
-        &saved::identity(&compiler_version(), &chosen.command),
-        depends,
+        &saved::identity(&compiler_version(), &chosen.command)?,
+        depends(build_root, &chosen, targets),
     );
     let recorder = Recorder::new(build_root, &saved);
-    let mut results: Results = targets
-        .iter()
-        .map(|target| {
-            let known = |mutant| saved.get(&target.path, mutant);
-            target.mutants.iter().map(known).collect()
-        })
-        .collect();
-    for (target, verdicts) in targets.iter().zip(&results) {
-        for (mutant, verdict) in target.mutants.iter().zip(verdicts) {
-            if let Some(verdict) = verdict {
-                recorder.reused(target, mutant, verdict);
-            }
-        }
-    }
+    let mut results = reused(&saved, &recorder, targets);
     let ran = combined::run(
         build_root,
         targets,
@@ -141,17 +94,7 @@ pub fn run(request: &Request<'_>, tallies: &mut [Tally]) -> Result<Tested, Strin
         &recorder,
         &mut results,
     );
-    let jobs: Vec<(usize, usize)> = results
-        .iter()
-        .enumerate()
-        .flat_map(|(file, verdicts)| {
-            verdicts
-                .iter()
-                .enumerate()
-                .filter(|(_, verdict)| verdict.is_none())
-                .map(move |(mutant, _)| (file, mutant))
-        })
-        .collect();
+    let jobs = unanswered(&results);
     if !jobs.is_empty() {
         let alone = Alone {
             build_root,
@@ -168,6 +111,95 @@ pub fn run(request: &Request<'_>, tallies: &mut [Tally]) -> Result<Tested, Strin
         targets: owned,
         results,
     })
+}
+
+/// Without its history, a pass in the cache would hide a test binary.
+fn clear_useless_cache(build_root: &Path) {
+    let cache = build_root.join(CACHE);
+    if is_larger(&cache, CACHE_BYTES_MAX) || !build_root.join(HISTORY).is_file() {
+        remove_directory(&cache);
+    }
+}
+
+/// The targets without the mutants that can't compile, or that `skip_static` leaves out. The
+/// `tallies` get how many those are.
+fn narrowed(
+    build_root: &Path,
+    mut owned: Vec<Target>,
+    tallies: &mut [Tally],
+) -> Result<Vec<Target>, String> {
+    assert_eq!(owned.len(), tallies.len(), "a tally for each file");
+    progress::phase("leaving out mutants that can't compile", 0.0);
+    let left_out = first_pass::drop_failing(build_root, &mut owned);
+    for (tally, count) in tallies.iter_mut().zip(left_out) {
+        tally.left_out = count;
+    }
+    let skips_static = skips_static(build_root)?;
+    for (target, tally) in owned.iter_mut().zip(tallies.iter_mut()) {
+        let copyables = combine::copyable(&target.text);
+        let is_static =
+            |mutant: &Mutant| combine::function_of(&copyables, mutant.start, mutant.end).is_none();
+        tally.alone_static = target.mutants.iter().filter(|&m| is_static(m)).count();
+        if skips_static {
+            target.mutants.retain(|mutant| !is_static(mutant));
+            tally.skipped_static = tally.alone_static;
+        }
+    }
+    Ok(owned)
+}
+
+/// What a kept result depends on: the files its tests are built from, where the build says.
+fn depends(build_root: &Path, chosen: &Chosen, targets: &[Target]) -> Depends {
+    match &chosen.units {
+        Ok(units) => {
+            if let Some(other) = units.others.first() {
+                eprintln!(
+                    "guardian: the test command also runs `{other}`, so survivors are checked \
+                     with the whole command"
+                );
+            }
+            Depends::on(units, targets)
+        }
+        Err(reason) => {
+            eprintln!("guardian: each mutant runs the whole test command: {reason}");
+            Depends::Everything(hash_everything(build_root))
+        }
+    }
+}
+
+/// What is known from earlier runs, which the `recorder` keeps for the next.
+fn reused(saved: &Saved, recorder: &Recorder<'_>, targets: &[Target]) -> Results {
+    let results: Results = targets
+        .iter()
+        .map(|target| {
+            let known = |mutant| saved.get(&target.path, mutant);
+            target.mutants.iter().map(known).collect()
+        })
+        .collect();
+    for (target, verdicts) in targets.iter().zip(&results) {
+        for (mutant, verdict) in target.mutants.iter().zip(verdicts) {
+            if let Some(verdict) = verdict {
+                recorder.reused(target, mutant, verdict);
+            }
+        }
+    }
+    assert_eq!(results.len(), targets.len(), "verdicts for each file");
+    results
+}
+
+/// The file and mutant of each that has no verdict yet.
+fn unanswered(results: &Results) -> Vec<(usize, usize)> {
+    results
+        .iter()
+        .enumerate()
+        .flat_map(|(file, verdicts)| {
+            verdicts
+                .iter()
+                .enumerate()
+                .filter(|(_, verdict)| verdict.is_none())
+                .map(move |(mutant, _)| (file, mutant))
+        })
+        .collect()
 }
 
 /// The targets with no mutants left in the files that only tests use: a change there tests the
@@ -450,7 +482,7 @@ impl Alone<'_> {
 /// would run it.
 fn in_copy(build_root: &Path, copy: &Path, command: &units::Invocation) -> units::Invocation {
     let cache = languages::copy_cache(LANGUAGE, copy);
-    let shown = cache.strip_prefix(copy).unwrap_or(&cache);
+    let shown = crate::read::inside(&cache, copy);
     command
         .moved(&build_root.join(CACHE), &cache)
         .moved(Path::new(CACHE), shown)
@@ -507,7 +539,7 @@ fn choose_command(
             .current_dir(build_root);
         let ended = crate::process::run_logged(&mut process, &log, crate::process::idle_limit());
         let elapsed = started.elapsed();
-        let written = std::fs::read_to_string(&log).unwrap_or_default();
+        let written = crate::read::log(&log);
         let ran = Log::read(&written);
         history.add(&ran);
         write_history(build_root, &history);
@@ -543,7 +575,9 @@ fn choose_command(
 }
 
 fn new_seed() -> u32 {
-    let since = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    // A clock set before 1970 gives as good a seed.
+    let since = std::time::UNIX_EPOCH.elapsed();
+    let since = since.unwrap_or_else(|error| error.duration());
     since.subsec_nanos()
 }
 
@@ -560,7 +594,7 @@ fn unchanged_tests(what: &str, command: &[String], output: &str) -> String {
 /// that one that is killed leaves none, and the cache is made anew.
 fn read_history(build_root: &Path) -> History {
     let path = build_root.join(HISTORY);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let text = crate::read::kept(&path);
     if let Err(error) = std::fs::remove_file(&path)
         && error.kind() != std::io::ErrorKind::NotFound
     {

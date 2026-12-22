@@ -19,7 +19,7 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 | R4 | Functions are 60 lines or fewer | `lint` |
 | R5 | Every function checks its inputs or result; no filler assertions | `lint`: density per file, assertions that can't fail |
 | R6 | Smallest possible scope; no mutable globals | `lint`: `static mut`, interior-mutable statics; Clippy: shadowing |
-| R7 | Handle every error; validate every parameter | Clippy: `unwrap`, ignored results; `lint`: `Err(..) => {}`, proofs |
+| R7 | Handle every error; validate every parameter | Clippy: `unwrap`, `unwrap_or` on a `Result`, ignored results; `lint`: `Err(..) => {}`, proofs |
 | R8 | No metaprogramming beyond the simple | `lint`: `macro_rules!`, proc macros, `Any`, `#[cfg(feature)]` |
 | R9 | One level of pointers; no function pointers; casts justified | rustc: `unsafe_code`; `lint`: `dyn`, `fn` types, `&&T`, `Rc<RefCell>` |
 | R10 | Tests pass in debug and safe builds; every check is clean | `lint`: files no target reaches, tests that expect nothing, `#[ignore]` with no reason, `#[expect]` with no rule in its reason; `guardian check`: tests, Clippy |
@@ -194,6 +194,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 - Check parameters: assertions for programmer errors, returned errors for bad input.
 
 - No `.unwrap()` outside tests: use `?`, handle the case, or `.expect("<proof>")`.
+- No `.unwrap_or(value)` or `.unwrap_or_default()` on a `Result`, in tests too: each replaces the error with a value and says nothing (Clippy: `disallowed_methods`). Use `?`, or `.unwrap_or_else(|error| ...)` that uses the error. On an `Option` they are fine, since there is no error to lose.
 - No discarded `Result` (`let _ = f();`, `.ok();`) without a comment saying why it doesn't matter. `drop(f())`, `let _unused = f();` and `if let Ok(()) = f() {}` are the same by another name.
 - No `Err(_) => {}`. `Err(error) => return Err(error.into())` is fine; naming each variant is better (S16).
 - **Public functions return a concrete error enum,** not `Box<dyn Error>` or `anyhow::Error`. `anyhow` MAY be used in `main` and tools.

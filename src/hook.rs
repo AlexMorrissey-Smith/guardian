@@ -17,6 +17,7 @@ use crate::check;
 use crate::languages;
 use crate::lint;
 use crate::project::Project;
+use crate::registry::Language;
 use crate::registry::Registry;
 use crate::report::{self, Show, append};
 use serde::Deserialize;
@@ -297,26 +298,44 @@ fn stop(cwd: &Path) -> ExitCode {
         (Err(error), _) | (_, Err(error)) => return block(&format!("guardian: {error}\n")),
     };
     crate::mutate::remove_leftovers(&project.build_root(cwd, &wanted));
-    let report = check::read_report(&project.root);
-    if report.as_ref().is_some_and(|report| {
-        report.passed && report.fingerprint == check::fingerprint(&project.root, &wanted)
-    }) {
-        return ExitCode::SUCCESS;
-    }
-    let failed = report.as_ref().is_some_and(|report| !report.passed);
-    let since = report.map_or_else(
-        || check::default_base(&project.root).commit,
-        |report| report.commit,
-    );
-    let mut changed = check::changed_sources(&project.root, &since, &wanted);
-    changed.retain(|path| !crate::config::is_in(&ignored, path));
-    if changed.is_empty() && !failed {
-        return ExitCode::SUCCESS;
-    }
-    let output =
-        serde_json::json!({ "decision": "block", "reason": stop_reason(&changed, failed) });
+    let reason = match unchecked(&project, &wanted, &ignored) {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(reason)) => reason,
+        Err(error) => return block(&format!("guardian: {error}\n")),
+    };
+    let output = serde_json::json!({ "decision": "block", "reason": reason });
     println!("{output}");
     ExitCode::SUCCESS
+}
+
+/// Why the work isn't done yet, or None when the last check passed on the source as it is.
+fn unchecked(
+    project: &Project,
+    wanted: &[Language],
+    ignored: &[String],
+) -> Result<Option<String>, String> {
+    assert!(project.git, "only git says what changed");
+    let root = &project.root;
+    let report = check::read_report(root);
+    let failed = report.as_ref().is_some_and(|report| !report.passed);
+    if let Some(report) = &report
+        && report.passed
+        && report.fingerprint == check::fingerprint(root, wanted)?
+    {
+        return Ok(None);
+    }
+    // A check from before the first commit names none, and a commit can be gone since.
+    let since = report
+        .map(|report| report.commit)
+        .filter(|commit| crate::git::resolve_base(root, commit).is_ok())
+        .unwrap_or_else(|| check::default_base(root).commit);
+    assert!(
+        !since.is_empty(),
+        "there is always something to compare with"
+    );
+    let mut changed = check::changed_sources(root, &since, wanted)?;
+    changed.retain(|path| !crate::config::is_in(ignored, path));
+    Ok((failed || !changed.is_empty()).then(|| stop_reason(&changed, failed)))
 }
 
 fn stop_reason(changed: &[String], failed: bool) -> String {

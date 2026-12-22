@@ -31,7 +31,7 @@ pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
             let build = cargo::prepare(&project.root, &root)?;
             let label = project.relative(&root).filter(|path| path != ".");
             let label = label.unwrap_or_default();
-            passed &= rust::format(&project, &build, &changed, &label, &mut steps);
+            passed &= rust::format(&project, &build, &changed, &label, &mut steps)?;
         }
     }
     assert!(passed || !steps.is_empty(), "a step says how it failed");
