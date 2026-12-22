@@ -356,6 +356,7 @@ fn bash_hook_reports_each_change_once() {
 #[test]
 fn stop_hook_wants_a_passing_check() {
     let repo = Repo::opted_in("stop-hook");
+    repo.write("guardian.toml", "no_build = true\n");
     repo.commit();
     let stop = serde_json::json!({ "hook_event_name": "Stop", "cwd": repo.path });
     assert_eq!(stdout(&repo.hook(&stop)), "", "nothing changed yet");
@@ -453,10 +454,168 @@ fn scope_shows_what_is_checked_and_what_looks_wrong() {
     assert!(!stderr(&repo.guardian(&["check"])).contains("the first check here"));
 }
 
+/// A project with nothing to build fails `check`, which ran no test, unless it says so.
+#[test]
+fn check_fails_with_nothing_to_build() {
+    let repo = Repo::new("no-build");
+    repo.write("src/a.zig", "const a = 1;\n");
+    repo.commit();
+    assert_eq!(repo.guardian(&["check"]).status.code(), Some(1));
+    let failed = check_report(&repo);
+    assert!(
+        failed.contains("scope: fail: there is no build here"),
+        "{failed}"
+    );
+    repo.write("guardian.toml", "no_build = true\n");
+    let passed = repo.guardian(&["check"]);
+    assert!(passed.status.success(), "{}", check_report(&repo));
+}
+
+/// Two packages, `far` on its own and `near` with a dependency on `base`, with a lock file.
+fn workspace_repo(name: &str) -> Repo {
+    let repo = Repo::new(name);
+    repo.write("guardian.toml", "[check.rust]\nnextest = false\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    repo.write("rustfmt.toml", "hard_tabs = false\n");
+    let members = "[workspace]\nmembers = [\"base\", \"far\", \"near\"]\nresolver = \"3\"\n";
+    repo.write("Cargo.toml", members);
+    for (package, needs) in [
+        ("base", ""),
+        ("far", ""),
+        ("near", "\n[dependencies]\nbase = { path = \"../base\" }\n"),
+    ] {
+        let manifest = format!(
+            "[package]\nname = \"{package}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{needs}"
+        );
+        repo.write(&format!("{package}/Cargo.toml"), &manifest);
+        write_sum(&repo, package, "a + b");
+    }
+    let mut lock = Command::new("cargo");
+    lock.args(["generate-lockfile", "--offline"]);
+    let locked = lock.current_dir(&repo.path).output().expect("cargo runs");
+    assert!(locked.status.success(), "{}", stderr(&locked));
+    repo.commit();
+    repo
+}
+
+fn write_sum(repo: &Repo, package: &str, sum: &str) {
+    let library = format!(
+        "pub fn sum(a: u32, b: u32) -> u32 {{\n    {sum}\n}}\n\n\
+         #[cfg(test)]\nmod tests {{\n    #[test]\n    fn sum_of_{package}() {{\n        \
+         assert_eq!(super::sum(2, 3), 5);\n    }}\n}}\n"
+    );
+    repo.write(&format!("{package}/src/lib.rs"), &library);
+}
+
+/// `check` tests the packages whose files, or those of what they need, changed since they
+/// passed. A change that is undone needs no test, and `--all` runs them all.
+#[test]
+fn check_tests_only_packages_that_changed() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = workspace_repo("affected");
+    let checked = |arguments: &[&str]| {
+        let ran = repo.guardian(arguments);
+        let report = check_report(&repo);
+        assert!(ran.status.success(), "{report}\n{}", stderr(&ran));
+        let log = std::fs::read_to_string(repo.file(".guardian/steps/rust-test-dev.log"));
+        (report, log.expect("the step is logged"))
+    };
+    let kept = "rust-test-dev: pass (kept: nothing it runs changed since it passed)";
+    let (first, first_log) = checked(&["check"]);
+    assert!(!first.contains("packages; the others"), "{first}");
+    assert!(
+        ["base", "far", "near"]
+            .iter()
+            .all(|one| first_log.contains(&format!("sum_of_{one}")))
+    );
+    assert!(checked(&["check"]).0.contains(kept));
+
+    write_sum(&repo, "base", "b + a");
+    let (edited, edited_log) = checked(&["check"]);
+    assert!(edited.contains("for 2 of 3 packages"), "{edited}");
+    assert!(edited_log.contains("sum_of_near"), "{edited_log}");
+    assert!(!edited_log.contains("sum_of_far"), "{edited_log}");
+    write_sum(&repo, "base", "a + b");
+    write_sum(&repo, "far", "a - b");
+    let failed = repo.guardian(&["check"]);
+    assert_eq!(failed.status.code(), Some(1), "{}", check_report(&repo));
+    write_sum(&repo, "far", "a + b");
+    // The pass kept for `base` is of its later text.
+    assert!(checked(&["check"]).0.contains("for 2 of 3 packages"));
+    let (all, all_log) = checked(&["check", "--all"]);
+    assert!(!all.contains(kept), "{all}");
+    assert!(all_log.contains("sum_of_far"), "{all_log}");
+}
+
+/// The same with nextest, which every project has where it is installed.
+#[test]
+fn check_uses_nextest_where_it_is_installed() {
+    let mut version = Command::new("cargo");
+    let version = version.args(["nextest", "--version"]).output();
+    if !version.is_ok_and(|output| output.status.success()) {
+        eprintln!("cargo-nextest isn't installed; skipping");
+        return;
+    }
+    let repo = workspace_repo("affected-nextest");
+    repo.write("guardian.toml", "");
+    let log = || {
+        let ran = repo.guardian(&["check"]);
+        assert!(ran.status.success(), "{}", check_report(&repo));
+        std::fs::read_to_string(repo.file(".guardian/steps/rust-test-dev.log"))
+            .expect("the step is logged")
+    };
+    let first = log();
+    assert!(first.contains("3 tests run: 3 passed"), "{first}");
+    write_sum(&repo, "far", "b + a");
+    let second = log();
+    assert!(second.contains("1 test run: 1 passed"), "{second}");
+    assert!(check_report(&repo).contains("for 1 of 3 packages"));
+}
+
+/// Two machines each run their share, and once merged, the whole run has nothing left to do.
+#[test]
+fn mutate_is_shared_out_and_merged() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = workspace_repo("shards");
+    let results = repo.file(".guardian/mutants.txt");
+    let run = |arguments: &[&str]| {
+        let ran = repo.guardian(arguments);
+        assert!(ran.status.success(), "{}", stderr(&ran));
+        stdout(&ran)
+    };
+    let one = run(&["mutate", ".", "--shard", "1/2"]);
+    std::fs::rename(&results, repo.file(".guardian/one.txt")).expect("the results are there");
+    let two = run(&["mutate", ".", "--shard", "2/2"]);
+    for package in ["base", "far", "near"] {
+        let line = format!("{package}/src/lib.rs: 1 of 1 caught");
+        assert!(one.contains(&line) != two.contains(&line), "{one}\n{two}");
+    }
+    let merged = run(&["mutate", "--merge", ".guardian/one.txt"]);
+    assert!(merged.contains("result(s) merged"), "{merged}");
+    let whole = run(&["mutate", "."]);
+    assert_eq!(whole.matches("1 of 1 caught").count(), 3, "{whole}");
+    let log = std::fs::read_to_string(repo.file(".guardian/steps/mutate.log"));
+    let log = log.expect("each result is logged");
+    assert!(log.lines().all(|line| line.ends_with("(kept)")), "{log}");
+
+    // An edit costs the results of its package and those that need it.
+    write_sum(&repo, "near", "b + a");
+    run(&["mutate", "."]);
+    let after = std::fs::read_to_string(repo.file(".guardian/steps/mutate.log"));
+    let after = after.expect("each result is logged");
+    let kept = after.lines().filter(|line| line.ends_with("(kept)"));
+    assert_eq!(kept.count(), 2, "{after}");
+}
+
 /// Committing what failed the first check doesn't take it out of the next one.
 #[test]
 fn a_failed_first_check_keeps_its_base() {
     let repo = Repo::new("failed-base");
+    repo.write("guardian.toml", "no_build = true\n");
     repo.write("src/a.zig", "const a = 1;\n");
     repo.commit();
     repo.write("src/a.zig", "// TODO: unfinished\n");
@@ -1370,6 +1529,7 @@ fn check_uses_nextest_where_it_is_set_up() {
     let failed = check_report(&repo);
     assert!(failed.contains("rust-test-dev: fail"), "{failed}");
     assert!(failed.contains("demo tests::first"), "{failed}");
+    assert!(failed.contains("failed tests (2):"), "{failed}");
     let log = std::fs::read_to_string(repo.file(".guardian/steps/rust-test-dev.log"));
     assert!(log.is_ok_and(|log| log.contains("2 tests run: 0 passed, 2 failed")));
 }
@@ -1424,7 +1584,7 @@ fn check_keeps_going_past_a_failing_package() {
         return;
     }
     let repo = Repo::new("rust-workspace");
-    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write("guardian.toml", "[check.rust]\nnextest = false\n");
     repo.write(".gitignore", "target/\n.guardian/\n");
     // The machine's own rustfmt settings would apply otherwise.
     repo.write("rustfmt.toml", "hard_tabs = false\n");
@@ -1822,6 +1982,7 @@ fn rust_tests_keep_to_cargos_own_targets() {
         )
     };
     let repo = cargo_repo("rust-test-false", &library(4));
+    repo.write("guardian.toml", "[check.rust]\nnextest = false\n");
     repo.write(
         "Cargo.toml",
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\

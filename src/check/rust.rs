@@ -4,7 +4,9 @@
 //!
 //! R3 exception: a short-lived tool, which allocates what each step needs.
 
+use super::kept::Kept;
 use super::{run_command, step_name};
+use crate::languages::FuzzLeft;
 use crate::languages::rust::cargo::{Build, RELEASE_SAFE, TargetKind};
 use crate::languages::rust::{clippy, nextest};
 use crate::process::{Ended, idle_limit, run_logged};
@@ -13,77 +15,282 @@ use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
 use std::path::Path;
 
+/// What a pass of the seeded fuzz tests is kept under.
+const FUZZ_STEP: &str = "fuzz tests";
+
 /// The tests, in `dev` and in `release-safe` if the project defines it: `cargo test` with no
 /// target named, which runs the doctests too, and keeps out targets marked `test = false`.
 /// `--all-targets` would run those, as it did cargo-fuzz's targets, each a fuzzer that never
 /// ends. `--no-fail-fast` runs every package's tests, so one failing package hides no other's
-/// results. A project set up for cargo-nextest has it run the tests, and `cargo test` only the
-/// doctests, which nextest doesn't. `label` names a build other than the main one.
-pub fn tests(project: &Project, build: &Build, label: &str, steps: &mut String) -> bool {
-    run_tests(project, build, label, false, steps)
+/// results. Where cargo-nextest is installed it runs the tests, and `cargo test` only the
+/// doctests, which nextest doesn't. Packages that are as they were when their tests passed are
+/// left out. `label` names a build other than the main one.
+pub fn tests(
+    project: &Project,
+    build: &Build,
+    kept: &Kept,
+    label: &str,
+    steps: &mut String,
+) -> bool {
+    let is_again = false;
+    Tests::of(project, build, kept, label, is_again).run(steps)
 }
 
 /// The main build's tests, when some failed beside the other steps: with nextest, only those.
-pub fn tests_again(project: &Project, build: &Build, steps: &mut String) -> bool {
-    run_tests(project, build, "", true, steps)
+pub fn tests_again(project: &Project, build: &Build, kept: &Kept, steps: &mut String) -> bool {
+    let is_again = true;
+    Tests::of(project, build, kept, "", is_again).run(steps)
 }
 
-fn run_tests(
-    project: &Project,
-    build: &Build,
-    label: &str,
+/// How a build's tests are run.
+struct Tests<'a> {
+    project: &'a Project,
+    build: &'a Build,
+    kept: &'a Kept,
+    label: &'a str,
     is_again: bool,
-    steps: &mut String,
-) -> bool {
-    let workspace = &build.workspace;
-    let has_nextest = nextest::is_wanted(workspace);
-    let mut shared = vec!["--no-fail-fast"];
-    shared.extend(workspace.scope());
-    shared.extend(workspace.locking());
-    let mut run = |name: &str, profile: Option<&str>| {
-        let mut arguments = if has_nextest {
-            vec!["nextest", "run", "--no-tests", "pass"]
-        } else {
-            vec!["test"]
+}
+
+impl<'a> Tests<'a> {
+    fn of(
+        project: &'a Project,
+        build: &'a Build,
+        kept: &'a Kept,
+        label: &'a str,
+        is_again: bool,
+    ) -> Tests<'a> {
+        Tests {
+            project,
+            build,
+            kept,
+            label,
+            is_again,
+        }
+    }
+
+    fn run(&self, steps: &mut String) -> bool {
+        let workspace = &self.build.workspace;
+        let has_nextest = match nextest::is_wanted(workspace, &workspace.root) {
+            Ok(is_wanted) => is_wanted,
+            Err(reason) => {
+                append(steps, format_args!("rust-test-dev: fail: {reason}\n"));
+                eprintln!("guardian: {reason}");
+                return false;
+            }
         };
-        arguments.extend(&shared);
-        let option = if has_nextest {
-            "--cargo-profile"
-        } else {
-            "--profile"
-        };
-        arguments.extend(profile.into_iter().flat_map(|profile| [option, profile]));
-        let failed = if is_again && has_nextest {
-            let log = super::step_log(&project.root, &step_name(name, label));
+        let safe = workspace.has_release_safe.then_some(RELEASE_SAFE);
+        let safe = safe.map(|profile| ("rust-test-release-safe", Some(profile)));
+        let mut passed = true;
+        for (name, profile) in [Some(("rust-test-dev", None)), safe].into_iter().flatten() {
+            passed &= if has_nextest {
+                self.nextest(name, profile, steps)
+            } else {
+                self.cargo_test(name, profile, steps)
+            };
+        }
+        if has_nextest {
+            passed &= self.doctests(steps);
+        }
+        if !workspace.has_release_safe {
+            let name = step_name("rust-test-release-safe", self.label);
+            append(
+                steps,
+                format_args!("{name}: skipped: Cargo.toml defines no {RELEASE_SAFE} profile\n"),
+            );
+        }
+        assert!(!steps.is_empty(), "every step says how it went");
+        passed
+    }
+
+    fn nextest(&self, name: &str, profile: Option<&str>, steps: &mut String) -> bool {
+        // What passed under one runner is run again under the other.
+        let step = format!("{} nextest", step_name(name, self.label));
+        let left = self.kept.left(&step);
+        if self.is_kept(name, left.as_deref(), steps) {
+            return true;
+        }
+        let workspace = &self.build.workspace;
+        let mut arguments = vec!["nextest", "run", "--no-tests", "pass", "--no-fail-fast"];
+        arguments.extend(workspace.scope());
+        arguments.extend(workspace.locking());
+        arguments.extend(
+            profile
+                .iter()
+                .flat_map(|profile| ["--cargo-profile", profile]),
+        );
+        let failed = self.is_again.then(|| {
+            let log = super::step_log(&self.project.root, &step_name(name, self.label));
             nextest::failures(&std::fs::read_to_string(log).unwrap_or_default())
-        } else {
-            None
-        };
-        arguments.extend(failed.iter().flat_map(|failed| ["-E", failed]));
-        let passed = cargo_step(project, build, label, name, &arguments, steps);
+        });
+        let failed = failed.flatten();
+        let chosen = failed
+            .clone()
+            .or_else(|| left.as_deref().map(nextest::packages));
+        arguments.extend(chosen.iter().flat_map(|chosen| ["-E", chosen]));
+        assert!(arguments.contains(&"--no-fail-fast"));
+        let passed = self.step(name, &arguments, steps);
         if passed && failed.is_some() {
             steps.push_str("  some failed beside the other steps, and passed by themselves\n");
         }
+        self.finish(&step, passed, left.as_deref(), steps)
+    }
+
+    fn cargo_test(&self, name: &str, profile: Option<&str>, steps: &mut String) -> bool {
+        let step = step_name(name, self.label);
+        let left = self.kept.left(&step);
+        if self.is_kept(name, left.as_deref(), steps) {
+            return true;
+        }
+        let mut arguments = vec!["test", "--no-fail-fast"];
+        // Fewer packages can turn on fewer features, so a failure is tried in the whole build.
+        let chosen = left.as_deref().filter(|_| !self.is_again);
+        arguments.extend(self.scope(chosen));
+        arguments.extend(self.build.workspace.locking());
+        arguments.extend(profile.iter().flat_map(|profile| ["--profile", profile]));
+        assert!(arguments.contains(&"--no-fail-fast"));
+        let passed = self.step(name, &arguments, steps);
+        self.finish(&step, passed, left.as_deref(), steps)
+    }
+
+    /// The doctests of the packages with a library: the others have none.
+    fn doctests(&self, steps: &mut String) -> bool {
+        const NAME: &str = "rust-doctest";
+        let workspace = &self.build.workspace;
+        let packages = workspace.packages.iter();
+        let libraries: Vec<&str> = packages
+            .filter(|package| {
+                let mut targets = package.targets.iter();
+                targets.any(|target| target.kind == TargetKind::Library)
+            })
+            .map(|package| package.name.as_str())
+            .collect();
+        if libraries.is_empty() {
+            return true;
+        }
+        let step = step_name(NAME, self.label);
+        let left = self.kept.left(&step).map(|mut left| {
+            left.retain(|name| libraries.contains(&name.as_str()));
+            left
+        });
+        if self.is_kept(NAME, left.as_deref(), steps) {
+            return true;
+        }
+        let mut arguments = vec!["test", "--doc", "--no-fail-fast"];
+        arguments.extend(self.scope(left.as_deref()));
+        arguments.extend(workspace.locking());
+        assert!(libraries.len() <= workspace.packages.len());
+        let passed = self.step(NAME, &arguments, steps);
+        self.finish(&step, passed, left.as_deref(), steps)
+    }
+
+    /// What selects these packages for cargo, or the whole workspace.
+    fn scope<'b>(&self, chosen: Option<&'b [String]>) -> Vec<&'b str> {
+        let workspace = &self.build.workspace;
+        match chosen {
+            Some(packages) if workspace.is_workspace => {
+                assert!(!packages.is_empty(), "with none, cargo tests the default");
+                let each = packages.iter();
+                let words: Vec<&str> = each.flat_map(|name| ["-p", name.as_str()]).collect();
+                assert_eq!(words.len(), packages.len() * 2);
+                words
+            }
+            Some(_) | None => workspace.scope().to_vec(),
+        }
+    }
+
+    /// Says so when no package is left to run for.
+    fn is_kept(&self, name: &str, left: Option<&[String]>, steps: &mut String) -> bool {
+        assert!(!name.is_empty(), "every step has a name");
+        if left.is_none_or(|left| !left.is_empty()) {
+            return false;
+        }
+        let name = step_name(name, self.label);
+        let line = format!("{name}: pass (kept: nothing it runs changed since it passed)\n");
+        steps.push_str(&line);
+        assert!(steps.ends_with('\n'));
+        true
+    }
+
+    /// Keeps a pass, and says how much of the workspace it was for.
+    fn finish(
+        &self,
+        step: &str,
+        passed: bool,
+        left: Option<&[String]>,
+        steps: &mut String,
+    ) -> bool {
+        assert!(!step.is_empty(), "every step has a name");
+        if passed {
+            self.kept.passed(self.build, step, left);
+        }
+        if let Some(left) = left {
+            let all = self.build.workspace.packages.len();
+            assert!(left.len() < all, "or it would have run for all");
+            append(
+                steps,
+                format_args!(
+                    "  for {} of {all} packages; the others are as they were when they passed\n",
+                    left.len()
+                ),
+            );
+        }
         passed
-    };
-    let mut passed = run("rust-test-dev", None);
-    if workspace.has_release_safe {
-        passed &= run("rust-test-release-safe", Some(RELEASE_SAFE));
     }
-    let mut targets = workspace.packages.iter().flat_map(|one| &one.targets);
-    if has_nextest && targets.any(|target| target.kind == TargetKind::Library) {
-        let mut doctests = vec!["test", "--doc"];
-        doctests.extend(&shared);
-        passed &= cargo_step(project, build, label, "rust-doctest", &doctests, steps);
-    }
-    if !workspace.has_release_safe {
-        let safe_name = step_name("rust-test-release-safe", label);
-        append(
+
+    /// A cargo command that runs tests, as a step that passes when it exits with 0. It builds
+    /// where the build's place says.
+    fn step(&self, name: &str, arguments: &[&str], steps: &mut String) -> bool {
+        assert!(matches!(arguments.first(), Some(&("test" | "nextest"))));
+        let place = &self.build.place;
+        let mut command = self.build.command(place.test_target.as_deref(), arguments);
+        assert!(!name.is_empty(), "every step has a name");
+        run_command(
+            Language::Rust,
+            &self.project.root,
+            &step_name(name, self.label),
+            &format!("cargo {}", arguments.join(" ")),
+            &mut command,
+            |status| status == Some(0),
             steps,
-            format_args!("{safe_name}: skipped: Cargo.toml defines no {RELEASE_SAFE} profile\n"),
-        );
+        )
     }
-    passed
+}
+
+/// What is known of a build's fuzz tests and targets.
+pub struct Known<'a> {
+    build: &'a Build,
+    kept: &'a Kept,
+}
+
+impl<'a> Known<'a> {
+    pub fn of(build: &'a Build, kept: &'a Kept) -> Known<'a> {
+        Known { build, kept }
+    }
+
+    /// What there is to fuzz that changed since it passed.
+    pub fn left(&self) -> FuzzLeft {
+        FuzzLeft {
+            packages: self.kept.left(FUZZ_STEP),
+            has_targets: self.kept.has_targets_left(),
+        }
+    }
+
+    /// Keeps a pass of what was `left`, unless some of it couldn't be run.
+    pub fn passed(&self, left: &FuzzLeft, report: &str) {
+        assert!(!report.is_empty(), "every step says how it went");
+        assert!(
+            !FUZZ_STEP.is_empty(),
+            "a pass is kept under its step's name"
+        );
+        if report.contains("skipped") {
+            return;
+        }
+        self.kept
+            .passed(self.build, FUZZ_STEP, left.packages.as_deref());
+        if left.has_targets {
+            self.kept.targets_passed(self.build);
+        }
+    }
 }
 
 /// `cargo fmt --check` as a step. It covers whole packages, so what it says of files in the
@@ -217,30 +424,6 @@ pub fn lints(
     steps.push_str(&rendered.text);
     eprint!("{}", rendered.text);
     formatted && clean
-}
-
-/// A cargo command that runs tests, as a step that passes when it exits with 0. It builds where
-/// the build's place says.
-fn cargo_step(
-    project: &Project,
-    build: &Build,
-    label: &str,
-    name: &str,
-    arguments: &[&str],
-    steps: &mut String,
-) -> bool {
-    assert!(matches!(arguments.first(), Some(&("test" | "nextest"))));
-    let mut command = build.command(build.place.test_target.as_deref(), arguments);
-    let shown = format!("cargo {}", arguments.join(" "));
-    run_command(
-        Language::Rust,
-        &project.root,
-        &step_name(name, label),
-        &shown,
-        &mut command,
-        |status| status == Some(0),
-        steps,
-    )
 }
 
 #[cfg(test)]

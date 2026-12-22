@@ -12,6 +12,7 @@ pub mod digest;
 mod errors;
 mod expressions;
 pub mod fuzz;
+pub mod inputs;
 mod lexer;
 mod loops;
 pub mod mutants;

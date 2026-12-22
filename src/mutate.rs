@@ -23,6 +23,7 @@
 mod accepted;
 mod rust;
 mod saved;
+mod shard;
 mod zig;
 
 pub use saved::replace;
@@ -56,10 +57,13 @@ const CACHE_BYTES_MAX: u64 = 1024 * 1024 * 1024;
 const RESULTS_LOG: &str = ".guardian/steps/mutate.log";
 /// How often a running test is checked for having finished.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// Workers default to two-thirds of the cores, at most this many. Each test run compiles,
-/// and the compiler uses threads of its own: on 12 cores, 8 workers ran 7.7 times faster
-/// than 1, and 12 only a little faster again.
-const WORKERS_DEFAULT_MAX: usize = 8;
+/// Workers default to two-thirds of the cores. Each test run compiles, and the compiler uses
+/// threads of its own: on 12 cores, 8 workers ran 7.7 times faster than 1, and 12 only a little
+/// faster again. More than this many only run where there is memory for each to compile.
+const WORKERS_ANYWHERE_MAX: usize = 8;
+const WORKER_BYTES: u64 = 4 << 30;
+/// More workers than this mostly wait for the disk.
+const WORKERS_DEFAULT_MAX: usize = 32;
 /// How often removing a folder is tried.
 const REMOVES_MAX: usize = 20;
 /// More files than this in one project copy means the copy started in the wrong place.
@@ -237,8 +241,16 @@ struct Options {
     workers: Option<usize>,
     /// The tests' first seed, to replay a run; the second is derived from it.
     seed: Option<u32>,
+    /// One machine's share of the files.
+    shard: Option<shard::Shard>,
+    /// Results of other machines to add to this one's, in place of a run.
+    merges: bool,
     paths: Vec<String>,
 }
+
+const USAGE: &str = "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] \
+                     [--shard <n>/<count>] [<file or folder>...], or guardian mutate --merge \
+                     <results>...";
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
     let options = parse(arguments)?;
@@ -246,48 +258,91 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
     let build_root = project.build_root(&cwd, &project.languages()?);
+    if options.merges {
+        let others: Vec<PathBuf> = options.paths.iter().map(|path| cwd.join(path)).collect();
+        let count = saved::merge(&build_root, &others)?;
+        println!("guardian: {count} result(s) merged; the next run uses those that still hold");
+        return Ok(ExitCode::SUCCESS);
+    }
     let _watch = progress::Watch::begin(&project.root)?;
     let _step = progress::Step::start("mutate");
     let changed = match &options.changed {
         Some(base) => Some(git::changed(&project.root, base, &[".".to_owned()])?),
         None => None,
     };
-    let mut paths: Vec<String> = Vec::new();
-    for path in &options.paths {
-        let absolute = cwd
-            .join(path)
-            .canonicalize()
-            .map_err(|error| format!("{path}: {error}"))?;
-        paths.push(
-            project
-                .relative(&absolute)
-                .ok_or_else(|| format!("{path}: outside the project"))?,
-        );
-    }
-    if paths.is_empty() {
-        let Some(changed) = &changed else {
-            return Err(
-                "usage: guardian mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] \
-                 [<file>...]"
-                    .to_owned(),
-            );
-        };
+    let (mut paths, names_a_file) = named_paths(&project, &cwd, &options.paths)?;
+    if options.paths.is_empty() {
+        let changed = changed.as_ref().ok_or(USAGE)?;
         paths = changed_paths(&project, changed)?;
     }
     let language = languages::language_for(&project, &build_root, languages::Step::Mutation)?;
-    let targets = targets(&project, &build_root, language, &paths, changed.as_ref())?;
+    let mut targets = targets(&project, &build_root, language, &paths, changed.as_ref())?;
+    if let Some(shard) = options.shard {
+        let units = units(language, &build_root, &targets)?;
+        targets = shard::take(targets, &units, shard);
+    }
     let tallies = run(
         language,
         &build_root,
         &targets,
         options.workers.unwrap_or_else(default_workers),
-        !options.paths.is_empty(),
+        names_a_file,
         options.seed,
     )?;
     let (summary, files) = summarize(&project, &build_root, &targets, &tallies)?;
     let rendered = crate::report::render(registry, &files, Show::Suggestions, None);
     print!("{summary}{}", rendered.text);
     Ok(ExitCode::SUCCESS)
+}
+
+/// The files that these arguments name, by path from the project's root, and whether any names a
+/// file itself. A folder stands for the source in it, without the folders in `ignore`, as
+/// `check` would take it.
+fn named_paths(
+    project: &Project,
+    cwd: &Path,
+    named: &[String],
+) -> Result<(Vec<String>, bool), String> {
+    assert!(cwd.is_absolute(), "each is found from there");
+    let mut paths = Vec::new();
+    let mut names_a_file = false;
+    for path in named {
+        let absolute = cwd
+            .join(path)
+            .canonicalize()
+            .map_err(|error| format!("{path}: {error}"))?;
+        let relative = project
+            .relative(&absolute)
+            .ok_or_else(|| format!("{path}: outside the project"))?;
+        if absolute.is_dir() {
+            paths.extend(project.sources(&[relative])?);
+        } else {
+            names_a_file = true;
+            paths.push(relative);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    assert!(!names_a_file || !paths.is_empty());
+    Ok((paths, names_a_file))
+}
+
+/// What each target is built with, for sharing them out: its package, or for Zig, where every
+/// mutant is in one build anyway, its file.
+fn units(language: Language, build_root: &Path, targets: &[Target]) -> Result<Vec<String>, String> {
+    assert!(build_root.is_absolute(), "cargo runs in other folders");
+    let workspace = match language {
+        Language::Zig => None,
+        Language::Rust => Some(languages::rust::cargo::workspace(build_root)?),
+    };
+    let units = targets.iter().map(|target| {
+        let path = build_root.join(&target.path);
+        let package = workspace.as_ref().and_then(|found| found.owner(&path));
+        package.map_or_else(|| target.path.clone(), |package| package.name.clone())
+    });
+    let units: Vec<String> = units.collect();
+    assert_eq!(units.len(), targets.len());
+    Ok(units)
 }
 
 fn parse(arguments: &[String]) -> Result<Options, String> {
@@ -313,11 +368,19 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                 let seed = rest.next().and_then(|seed| parse_seed(seed));
                 options.seed = Some(seed.ok_or("--seed needs a number, decimal or 0x hex")?);
             }
+            "--shard" => {
+                let shard = rest.next().and_then(|text| shard::parse(text));
+                options.shard = Some(shard.ok_or("--shard needs a share, such as 2/8")?);
+            }
+            "--merge" => options.merges = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("mutate: unknown option `{flag}`"));
             }
             path => options.paths.push(path.to_owned()),
         }
+    }
+    if options.merges && options.paths.is_empty() {
+        return Err(USAGE.to_owned());
     }
     Ok(options)
 }
@@ -338,7 +401,37 @@ fn seeds_from(seed: u32) -> [u32; 2] {
 
 pub fn default_workers() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    (cores * 2 / 3).clamp(1, WORKERS_DEFAULT_MAX)
+    let wanted = cores * 2 / 3;
+    if wanted <= WORKERS_ANYWHERE_MAX {
+        return wanted.max(1);
+    }
+    workers_for(wanted, memory_bytes().unwrap_or(0))
+}
+
+/// As many of the `wanted` workers as this much memory is enough for.
+fn workers_for(wanted: usize, memory: u64) -> usize {
+    assert!(wanted > 0, "something runs the tests");
+    let fitting = usize::try_from(memory / WORKER_BYTES).unwrap_or(usize::MAX);
+    let workers = fitting.clamp(WORKERS_ANYWHERE_MAX, WORKERS_DEFAULT_MAX);
+    assert!(workers >= WORKERS_ANYWHERE_MAX);
+    workers.min(wanted)
+}
+
+/// The machine's memory, from Linux's `/proc/meminfo` or macOS's `sysctl`. None elsewhere.
+fn memory_bytes() -> Option<u64> {
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        let total = text
+            .lines()
+            .find_map(|line| line.strip_prefix("MemTotal:"))?;
+        let kilobytes: u64 = total.split_whitespace().next()?.parse().ok()?;
+        assert!(kilobytes > 0, "the system runs in some");
+        return kilobytes.checked_mul(1024);
+    }
+    let mut command = Command::new("sysctl");
+    let output = crate::process::output(command.args(["-n", "hw.memsize"])).ok()?;
+    let bytes = String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+    assert!(bytes != Some(0), "the system runs in some");
+    bytes
 }
 
 /// The changed files to mutate when none is named: those outside the folders in `ignore`.
@@ -1234,6 +1327,50 @@ mod tests {
         let [tally] = tallies;
         assert_eq!((tally.caught, tally.timed_out), (2, 1));
         assert_eq!((tally.no_compile, tally.survivors.len()), (1, 1));
+    }
+
+    #[test]
+    fn more_workers_need_more_memory() {
+        assert_eq!(workers_for(10, 0), 8, "a machine that doesn't say");
+        assert_eq!(workers_for(40, 48 << 30), 12);
+        assert_eq!(workers_for(40, 512 << 30), WORKERS_DEFAULT_MAX);
+        assert_eq!(workers_for(10, 512 << 30), 10);
+        assert!(memory_bytes().is_none_or(|bytes| bytes > 1 << 20));
+    }
+
+    #[test]
+    fn shares_and_merges_are_options() {
+        let read = |arguments: &[&str]| {
+            let arguments: Vec<String> = arguments.iter().map(|&one| one.to_owned()).collect();
+            parse(&arguments)
+        };
+        let shared = read(&["src", "--shard", "2/3"]).expect("it is a share");
+        assert_eq!(shared.shard, shard::parse("2/3"));
+        assert!(!shared.merges);
+        assert!(read(&["--merge", "a.txt"]).is_ok_and(|options| options.merges));
+        assert!(read(&["--merge"]).is_err());
+        assert!(read(&["--shard", "4/3"]).is_err());
+    }
+
+    /// A folder stands for its source files, but not for those in `ignore`.
+    #[test]
+    fn a_folder_names_its_files() {
+        let dir = crate::testing::TempDir::new("mutate-named");
+        dir.write("guardian.toml", "ignore = [\"src/made\"]\n");
+        for path in ["src/a.zig", "src/made/b.zig", "c.zig"] {
+            dir.write(path, "");
+        }
+        let root = dir.path().canonicalize().expect("it was just made");
+        let project = Project::containing(&root);
+        let named = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|&one| one.to_owned()).collect();
+            named_paths(&project, &root, &names)
+        };
+        let folder = (vec!["src/a.zig".to_owned()], false);
+        assert_eq!(named(&["src"]), Ok(folder));
+        let file = (vec!["src/made/b.zig".to_owned()], true);
+        assert_eq!(named(&["src/made/b.zig"]), Ok(file));
+        assert!(named(&["none"]).is_err());
     }
 
     /// cargo builds what is newer than its last build, so a copy has its source's time.

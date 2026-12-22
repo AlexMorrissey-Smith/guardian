@@ -27,10 +27,11 @@ usage: guardian <command> [options]
            lines changed since <ref> (default HEAD) and untracked files, with no baseline.
   baseline [<path>...]
            Record today's rule violations in guardian-baseline.txt.
-  check [--base=<ref>]
+  check [--base=<ref>] [--all]
            Everything before calling work done: the tests in debug and safe builds, and
-           every rule on lines changed since the last passing check. Writes
-           .guardian/check-report.txt.
+           every rule on lines changed since the last passing check. Rust packages whose
+           files are as they were when their tests passed are left out; --all runs them
+           too. Writes .guardian/check-report.txt.
   report [--refresh] [--json]
            Everything guardian knows, ranked as a plan of work: the rules over the whole
            project, fresh, and the last check's steps, findings grouped by cause, and what
@@ -39,10 +40,14 @@ usage: guardian <command> [options]
   callgraph
            Recursion across files, stack arrays and the deepest call chain, from the
            compiler's LLVM IR.
-  mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] [<file>...]
+  mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] [--shard <n>/<count>]
+         [<file or folder>...]
+  mutate --merge <results>...
            Mutation testing: one-token changes the tests should notice. --changed keeps
            only functions changed since <ref>, in files changed since it. --seed gives
-           the tests the seed a report named, to replay it.
+           the tests the seed a report named, to replay it. --shard 2/8 takes the second
+           of eight shares, one for each machine; --merge then adds the results they left
+           in .guardian/mutants.txt to this project's.
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.

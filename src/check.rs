@@ -19,7 +19,9 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
+mod kept;
 mod rust;
+mod space;
 
 use crate::base::Base;
 use crate::fuzz::{Fuzzed, RUNS_DEFAULT};
@@ -32,6 +34,8 @@ use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
 use crate::scope::BuildKeys;
+use kept::Kept;
+use rust::Known;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -54,18 +58,14 @@ pub struct Report {
 }
 
 pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
-    let base_option = match arguments {
-        [] => None,
-        [flag] if flag.starts_with("--base=") => Some(flag["--base=".len()..].to_owned()),
-        _ => return Err("usage: guardian check [--base=<ref>]".to_owned()),
-    };
+    let options = parse(arguments)?;
     let cwd = std::env::current_dir().and_then(|cwd| cwd.canonicalize());
     let cwd = cwd.map_err(|error| format!("working directory: {error}"))?;
     let project = Project::containing(&cwd);
     if !project.git {
         return Err("check needs a git repository, to know what changed".to_owned());
     }
-    let base = match base_option {
+    let base = match options.base {
         Some(base) => base,
         None => default_base(&project.root).commit,
     };
@@ -82,20 +82,20 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         last_pass,
     };
     progress::report_to(&project.root.join(REPORT), report.header(&base));
-    let language = crate::languages::language_of_build(&build_root, &wanted);
     let checked = Checked {
         registry,
         project: &project,
         build_root: &build_root,
         base: &base,
-        language,
-        rust: (language == Some(Language::Rust))
-            .then(|| cargo::prepare(&project.root, &build_root)),
+        language: languages::language_of_build(&build_root, &wanted),
+        rust: None,
+        reruns_all: options.reruns_all,
     };
-    let (main_passed, mut steps) = checked.run()?;
-    let others = other_builds(registry, &project, &wanted, &build_root, &base, &mut steps)?;
+    let (main_passed, mut steps) = checked.with_rust().run()?;
+    let others = other_builds(&checked, &wanted, &mut steps)?;
 
-    let passed = main_passed && others && has_right_language(&build_root, &wanted, &mut steps);
+    let passed = main_passed && others && is_built(&project, &build_root, &wanted, &mut steps)?;
+    space::keep_to_limit(&project.root, &build_root)?;
     report.passed = passed;
     // The commit and fingerprint stay those of the start: an edit made since isn't checked.
     if passed {
@@ -126,16 +126,43 @@ fn last_pass_or_scope(project: &Project, cwd: &Path) -> Result<Option<String>, S
     Ok(None)
 }
 
-/// False when the build is in a language that wasn't chosen: then every step says it was
-/// skipped, which must not look like a pass.
-fn has_right_language(build_root: &Path, wanted: &[Language], steps: &mut String) -> bool {
+/// False when there is something that no build tests: then steps say they were skipped, which
+/// must not look like a pass.
+fn is_built(
+    project: &Project,
+    build_root: &Path,
+    wanted: &[Language],
+    steps: &mut String,
+) -> Result<bool, String> {
     assert!(!steps.is_empty(), "every step said how it went");
-    let Some(reason) = crate::scope::mismatch(build_root, wanted) else {
-        return true;
+    let Some(reason) = crate::scope::untested(project, build_root, wanted)? else {
+        return Ok(true);
     };
     append(steps, format_args!("scope: fail: {reason}\n"));
     eprintln!("guardian: {reason}");
-    false
+    Ok(false)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Options {
+    base: Option<String>,
+    /// Runs the tests of packages that are as they were when they passed, too.
+    reruns_all: bool,
+}
+
+fn parse(arguments: &[String]) -> Result<Options, String> {
+    let mut options = Options::default();
+    for argument in arguments {
+        if argument == "--all" {
+            options.reruns_all = true;
+        } else if let Some(base) = argument.strip_prefix("--base=") {
+            options.base = Some(base.to_owned());
+        } else {
+            return Err("usage: guardian check [--base=<ref>] [--all]".to_owned());
+        }
+    }
+    assert!(options.base.is_none() || !arguments.is_empty());
+    Ok(options)
 }
 
 /// What the steps of the main build are run on.
@@ -145,8 +172,9 @@ struct Checked<'a> {
     build_root: &'a Path,
     base: &'a str,
     language: Option<Language>,
-    /// The Cargo build, or why there is none. None in another language.
-    rust: Option<Result<cargo::Build, String>>,
+    /// The Cargo build and what passed in it, or why there is none. None in another language.
+    rust: Option<Result<(cargo::Build, Kept), String>>,
+    reruns_all: bool,
 }
 
 /// The tests and the fuzzing, with their lines of the report.
@@ -158,6 +186,21 @@ struct Tested {
 }
 
 impl Checked<'_> {
+    /// The same, with the Cargo build read, if that is what it is.
+    fn with_rust(&self) -> Checked<'_> {
+        let is_rust = self.language == Some(Language::Rust);
+        let rust = is_rust.then(|| self.read_rust(self.build_root));
+        assert_eq!(rust.is_some(), is_rust);
+        Checked { rust, ..*self }
+    }
+
+    fn read_rust(&self, build_root: &Path) -> Result<(cargo::Build, Kept), String> {
+        assert!(build_root.is_absolute(), "cargo runs in other folders");
+        let build = cargo::prepare(&self.project.root, build_root)?;
+        let kept = Kept::open(self.project, (&build, build_root), self.reruns_all);
+        Ok((build, kept))
+    }
+
     /// Runs every step, and gives whether all passed, and their lines of the report. Four lines
     /// of steps go on beside each other: each is mostly one wait after another. Clippy has one
     /// to itself, since it can build in the same folder as the tests, and then waits for cargo's
@@ -211,17 +254,33 @@ impl Checked<'_> {
         let mut fuzzing = String::new();
         let fuzzed = {
             let _step = Step::start("fuzz");
-            crate::fuzz::run(self.project, self.build_root, RUNS_DEFAULT, &mut fuzzing)
+            self.run_fuzz(&mut fuzzing)
         };
         progress::finished(3, &fuzzing);
         (fuzzed, fuzzing)
+    }
+
+    fn run_fuzz(&self, report: &mut String) -> Result<Fuzzed, String> {
+        let known = match &self.rust {
+            Some(Ok((build, kept))) => Some((build, kept)),
+            Some(Err(_)) | None => None,
+        };
+        let known = known.map(|(build, kept)| Known::of(build, kept));
+        let (project, root) = (self.project, self.build_root);
+        let left = known.as_ref().map(Known::left);
+        let fuzzed = crate::fuzz::run(project, root, RUNS_DEFAULT, left.as_ref(), report)?;
+        assert!(!report.is_empty(), "every step says how it went");
+        if let (Fuzzed::Passed, Some(known), Some(left)) = (fuzzed, &known, &left) {
+            known.passed(left, report);
+        }
+        Ok(fuzzed)
     }
 
     /// The language's own formatter and linter, where they are steps.
     fn lint_build(&self) -> (bool, String) {
         let mut lints = String::new();
         let passed = match &self.rust {
-            Some(Ok(build)) => rust::lints(self.registry, self.project, build, "", &mut lints),
+            Some(Ok((build, _))) => rust::lints(self.registry, self.project, build, "", &mut lints),
             // The tests said why there is no build.
             Some(Err(_)) | None => true,
         };
@@ -266,7 +325,7 @@ impl Checked<'_> {
             tested.tests.clear();
             let tests = &mut tested.tests;
             tested.passed = match &self.rust {
-                Some(Ok(build)) => rust::tests_again(self.project, build, tests),
+                Some(Ok((build, kept))) => rust::tests_again(self.project, build, kept, tests),
                 rust => {
                     let (project, root) = (self.project, self.build_root);
                     run_tests(self.language, project, root, rust.as_ref(), tests)
@@ -277,8 +336,7 @@ impl Checked<'_> {
             eprintln!("guardian: fuzzing again by itself");
             tested.fuzzing.clear();
             let _step = Step::start("fuzz");
-            let (project, root) = (self.project, self.build_root);
-            tested.fuzzed = crate::fuzz::run(project, root, RUNS_DEFAULT, &mut tested.fuzzing);
+            tested.fuzzed = self.run_fuzz(&mut tested.fuzzing);
         }
         tested.fuzzed.clone().map(|_| ())
     }
@@ -290,7 +348,7 @@ fn run_tests(
     language: Option<Language>,
     project: &Project,
     root: &Path,
-    rust: Option<&Result<cargo::Build, String>>,
+    rust: Option<&Result<(cargo::Build, Kept), String>>,
     steps: &mut String,
 ) -> bool {
     match (language, rust) {
@@ -299,7 +357,9 @@ fn run_tests(
             true
         }
         (Some(Language::Zig), _) => run_zig_tests(root, "", steps),
-        (Some(Language::Rust), Some(Ok(build))) => rust::tests(project, build, "", steps),
+        (Some(Language::Rust), Some(Ok((build, kept)))) => {
+            rust::tests(project, build, kept, "", steps)
+        }
         (Some(Language::Rust), Some(Err(reason))) => {
             append(steps, format_args!("rust-test-dev: fail: {reason}\n"));
             eprintln!("guardian: {reason}");
@@ -365,17 +425,16 @@ fn log_name(name: &str) -> String {
 /// project's languages, one after another. Each gets its tests, and Rust's its lints too; the
 /// call graph, mutation testing and fuzzing are for the main build only. Passes when all do.
 fn other_builds(
-    registry: &Registry,
-    project: &Project,
+    checked: &Checked<'_>,
     wanted: &[Language],
-    main_root: &Path,
-    base: &str,
     steps: &mut String,
 ) -> Result<bool, String> {
-    let changed = git::changed(&project.root, base, &[".".to_owned()])?;
-    let main_language = languages::language_of_build(main_root, wanted);
+    let project = checked.project;
+    let changed = git::changed(&project.root, checked.base, &[".".to_owned()])?;
     let mut keys = BuildKeys::default();
-    let main = main_language.map(|language| keys.of(main_root, language));
+    let main = checked
+        .language
+        .map(|language| keys.of(checked.build_root, language));
     let mut builds: Vec<(std::path::PathBuf, Language)> = Vec::new();
     for path in changed.keys() {
         let Some(language) = languages::detect(path).filter(|found| wanted.contains(found)) else {
@@ -404,10 +463,10 @@ fn other_builds(
             .unwrap_or_else(|| root.display().to_string());
         passed &= match language {
             Language::Zig => run_zig_tests(&root, &label, steps),
-            Language::Rust => match cargo::prepare(&project.root, &root) {
-                Ok(build) => {
-                    let tested = rust::tests(project, &build, &label, steps);
-                    rust::lints(registry, project, &build, &label, steps) && tested
+            Language::Rust => match checked.read_rust(&root) {
+                Ok((build, kept)) => {
+                    let tested = rust::tests(project, &build, &kept, &label, steps);
+                    rust::lints(checked.registry, project, &build, &label, steps) && tested
                 }
                 Err(reason) => {
                     append(
@@ -684,10 +743,7 @@ pub fn failure_detail(
 /// The tests a run's output names as failed or hung, then the end of the output.
 pub fn failure_text(language: Language, output: &str) -> String {
     let mut text = String::new();
-    let failed: Vec<&str> = output
-        .lines()
-        .filter(|line| crate::languages::is_failure_line(language, line))
-        .collect();
+    let failed = languages::failed_tests(language, output);
     if !failed.is_empty() {
         append(
             &mut text,
@@ -785,11 +841,11 @@ pub fn fingerprint(root: &Path, wanted: &[Language]) -> String {
     let mut paths = listed_sources(root, wanted, &listing);
     paths.sort();
     paths.dedup(); // One with a conflict is listed for each side.
-    for path in paths {
+    for (path, hash) in paths.iter().zip(git::hash_files(root, &paths)) {
         // A file that is deleted is still listed until that is committed.
-        if let Ok(text) = std::fs::read(root.join(&path)) {
+        if let Some(hash) = hash {
             fingerprint.update(path.as_bytes());
-            fingerprint.update(&text);
+            fingerprint.update(hash.as_bytes());
         }
     }
     fingerprint.hex()
@@ -858,6 +914,19 @@ mod tests {
         let stopped = parse_report(stopped).expect("parses");
         assert!(!stopped.passed);
         assert_eq!(stopped.last_pass.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn options_are_read() {
+        let read = |arguments: &[&str]| {
+            let arguments: Vec<String> = arguments.iter().map(|&one| one.to_owned()).collect();
+            parse(&arguments)
+        };
+        assert_eq!(read(&[]), Ok(Options::default()));
+        let both = read(&["--all", "--base=main"]).expect("both are options");
+        assert!(both.reruns_all);
+        assert_eq!(both.base.as_deref(), Some("main"));
+        assert!(read(&["main"]).is_err());
     }
 
     /// The fingerprint changes when a source file changes, tracked or not, and not when

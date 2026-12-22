@@ -1,4 +1,4 @@
-//! cargo-nextest, for a project that is set up for it. It runs each test in a process of its own,
+//! cargo-nextest, wherever it is installed. It runs each test in a process of its own,
 //! which `cargo test` doesn't: tests that count what their process does, or change its
 //! environment, fail there beside each other. It also runs every package's tests side by side.
 //!
@@ -6,8 +6,11 @@
 
 use super::cargo::Workspace;
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::process::Command;
 
+/// The first version whose `run` takes `--no-tests pass` and the filters guardian writes.
+const VERSION_MIN: (u64, u64, u64) = (0, 9, 85);
 /// Where a project sets nextest up.
 const CONFIG: &str = ".config/nextest.toml";
 /// How its output starts the line of a test that failed, before the time it took. A test that
@@ -16,23 +19,55 @@ const FAILURES: [&str; 3] = ["FAIL", "TIMEOUT", "SIG"];
 /// More failures than this and all of the tests run again: the command would be too long.
 const RERUN_MAX: usize = 500;
 
-/// Whether the project's tests are to run with it: it has a configuration, and it is installed.
-pub fn is_wanted(workspace: &Workspace) -> bool {
+/// Whether the project's tests are to run with it: it is installed, and the project doesn't say
+/// otherwise. A test program with a harness of its own may not list its tests as nextest asks, so
+/// a workspace with one has nextest only where it is set up for it.
+pub fn is_wanted(workspace: &Workspace, build_root: &Path) -> Result<bool, String> {
     assert!(workspace.root.is_absolute(), "cargo gives whole paths");
     assert!(!CONFIG.starts_with('/'), "it is inside the workspace");
-    if !workspace.root.join(CONFIG).is_file() {
-        return false;
+    let setting = crate::config::wants_nextest(build_root)?;
+    let is_set_up = workspace.root.join(CONFIG).is_file();
+    let has_own_harness = workspace.packages.iter().any(|one| one.has_own_harness);
+    if !setting.unwrap_or(is_set_up || !has_own_harness) {
+        return Ok(false);
     }
     let mut command = Command::new("cargo");
     command.args(["nextest", "--version"]);
-    let is_installed =
-        crate::process::output(&mut command).is_ok_and(|output| output.status.success());
-    if !is_installed {
+    let output = crate::process::output(&mut command);
+    let output = output.ok().filter(|output| output.status.success());
+    let found = output.and_then(|output| version(&String::from_utf8_lossy(&output.stdout)));
+    let is_usable = found.is_some_and(|found| found >= VERSION_MIN);
+    if !is_usable && setting.unwrap_or(is_set_up) {
+        let (major, minor, patch) = VERSION_MIN;
         eprintln!(
-            "guardian: {CONFIG} is there, but cargo-nextest isn't installed: using cargo test"
+            "guardian: this project asks for cargo-nextest, but {major}.{minor}.{patch} or later \
+             isn't installed: using cargo test"
         );
     }
-    is_installed
+    Ok(is_usable)
+}
+
+/// The version in `cargo-nextest 0.9.152 (26ebeda79 2026-11-13)`.
+fn version(output: &str) -> Option<(u64, u64, u64)> {
+    let word = output.split_whitespace().nth(1)?;
+    assert!(!word.contains(' '), "it is one word");
+    let mut numbers = word.split(['.', '-']).map(|part| part.parse().ok());
+    let found = (numbers.next()??, numbers.next()??, numbers.next()??);
+    assert!(word.contains('.'), "three numbers have dots between them");
+    Some(found)
+}
+
+/// What selects the tests of these packages. The whole workspace is still built, so that no
+/// dependency's features change with the choice.
+pub fn packages(names: &[String]) -> String {
+    assert!(!names.is_empty(), "with none there is nothing to run");
+    let each: Vec<String> = names
+        .iter()
+        .map(|name| format!("package(={name})"))
+        .collect();
+    let filter = each.join(" | ");
+    assert_eq!(filter.matches("package(=").count(), names.len());
+    filter
 }
 
 /// The binary and the test that this line of its output says failed.
@@ -72,6 +107,16 @@ pub fn failures(output: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_and_packages_are_written_as_nextest_does() {
+        let output = "cargo-nextest 0.9.152 (26ebeda79 2026-11-13)\nrelease: 0.9.152\n";
+        assert_eq!(version(output), Some((0, 9, 152)));
+        assert_eq!(version("cargo-nextest 0.9.99-rc.1"), Some((0, 9, 99)));
+        assert_eq!(version("error: no such command"), None);
+        let names = ["a".to_owned(), "b-c".to_owned()];
+        assert_eq!(packages(&names), "package(=a) | package(=b-c)");
+    }
 
     #[test]
     fn failed_tests_are_read() {

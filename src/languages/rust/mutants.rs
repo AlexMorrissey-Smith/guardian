@@ -396,7 +396,12 @@ impl<'ast> Visit<'ast> for SiteFinder<'_> {
 
     fn visit_expr_const(&mut self, _: &'ast syn::ExprConst) {}
 
-    fn visit_pat(&mut self, _: &'ast syn::Pat) {}
+    // A match arm's guard is part of its pattern to syn, but it runs like any other code.
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        if let syn::Pat::Guard(guarded) = node {
+            self.visit_expr(&guarded.guard);
+        }
+    }
 
     fn visit_type(&mut self, _: &'ast Type) {}
 

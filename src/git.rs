@@ -172,7 +172,7 @@ pub fn keep_changed(findings: Vec<Finding>, lines: &ChangedLines) -> Vec<Finding
 }
 
 /// A stable 64-bit FNV-1a hash, for fingerprints that must match across guardian builds.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Fingerprint(u64);
 
 impl Default for Fingerprint {
@@ -209,6 +209,44 @@ impl Fingerprint {
     pub fn hex(&self) -> String {
         format!("{:016x}", self.0)
     }
+}
+
+/// A hash of each file's contents, read on every core. None for one that isn't there. A folder,
+/// which is how git lists a submodule, counts by all that is in it.
+pub fn hash_files(root: &Path, paths: &[String]) -> Vec<Option<String>> {
+    assert!(root.is_absolute(), "threads don't choose the folder");
+    let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let share = paths.len().div_ceil(threads).max(1);
+    let hashes: Vec<Option<String>> = std::thread::scope(|scope| {
+        let hash = |chunk: &[String]| -> Vec<Option<String>> {
+            chunk
+                .iter()
+                .map(|path| hash_file(&root.join(path)))
+                .collect()
+        };
+        let handles: Vec<_> = paths
+            .chunks(share)
+            .map(|chunk| scope.spawn(move || hash(chunk)))
+            .collect();
+        let handles = handles.into_iter();
+        handles
+            .flat_map(|handle| handle.join().expect("reading files doesn't panic"))
+            .collect()
+    });
+    assert_eq!(hashes.len(), paths.len());
+    hashes
+}
+
+fn hash_file(path: &Path) -> Option<String> {
+    let mut fingerprint = Fingerprint::new();
+    match std::fs::read(path) {
+        Ok(contents) => fingerprint.update(&contents),
+        Err(_) if path.is_dir() => fingerprint.folder(path),
+        Err(_) => return None,
+    }
+    let hash = fingerprint.hex();
+    assert_eq!(hash.len(), 16, "64 bits in hex");
+    Some(hash)
 }
 
 /// Adds the files under `folder`, but for build outputs and caches: relative to `root` where
@@ -255,6 +293,24 @@ mod tests {
         assert_eq!(hash(), first);
         dir.write("a/b.zig", "2");
         assert_ne!(hash(), first);
+    }
+
+    /// Each hash goes with its own file, however many threads read them.
+    #[test]
+    fn files_are_hashed_in_their_order() {
+        let dir = crate::testing::TempDir::new("hash-files");
+        let paths: Vec<String> = (0..50).map(|number| format!("{number}.zig")).collect();
+        for path in &paths[1..] {
+            dir.write(path, path);
+        }
+        let hashes = hash_files(dir.path(), &paths);
+        assert_eq!(hashes[0], None, "it was never written");
+        for (path, hash) in paths.iter().zip(&hashes).skip(1) {
+            assert_eq!(*hash, hash_file(&dir.path().join(path)), "{path}");
+        }
+        let distinct: BTreeSet<&Option<String>> = hashes.iter().collect();
+        assert_eq!(distinct.len(), paths.len());
+        assert_eq!(hash_files(dir.path(), &[]), Vec::<Option<String>>::new());
     }
 
     /// Seeded random edits of a real diff: nothing panics, and every range is 1-based and in

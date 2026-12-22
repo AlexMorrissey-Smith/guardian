@@ -35,10 +35,11 @@ cargo install --path .
 | `guardian scope [--files]`                                             | What would be checked: languages, builds and folders, what is left out and why, and what looks wrong, which fails it. The first `check` prints it too |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`                 | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                                                                                                                             |
 | `guardian baseline [path...]`                                          | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                                                                                                                                        |
-| `guardian check [--base=ref]`                                          | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
+| `guardian check [--base=ref] [--all]`                                  | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Rust packages that are as they were when their tests passed are left out, unless `--all` is given. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
 | `guardian report [--refresh] [--json]`                                 | Everything guardian found, ranked as a plan of work: findings grouped by cause and ordered by what they break and what fixing them takes, plus hotspots, surviving mutants by function, weak and stale exceptions, baseline progress, and what changed since the last report. Writes `.guardian/report.md` and a snapshot in `.guardian/history/`. It never fails; `--refresh` runs `check` first |
 | `guardian callgraph`                                                   | Recursion across files, stack arrays, and the most stack that `main`, each thread and each exported function can use, from the compiler's LLVM IR and assembly. Says how many functions it covers                                                                                                                                                                                                 |
-| `guardian mutate [--changed[=ref]] [--workers n] [--seed n] [file...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported                                                                                                                                                        |
+| `guardian mutate [--changed[=ref]] [--workers n] [--seed n] [--shard n/count] [file or folder...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported                                                                                                                                                        |
+| `guardian mutate --merge results...`                                   | Adds the results that other machines' shares left in `.guardian/mutants.txt` to this project's |
 | `guardian fuzz [--runs n]`                                             | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                                                                                                                                                           |
 | `guardian hook`                                                        | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                                                                                                                                                       |
 | `guardian agents zig`                                                  | Prints the Zig AGENTS.md                                                                                                                                                                                                                                                                                                                                                                          |
@@ -118,16 +119,18 @@ Findings read `path:line:column: ID message`, followed by one line per ID with i
 
 ### Mutation testing on Rust
 
-The report, the score, accepted mutants and kept results are the same as Zig's. The engine is simpler, and slower:
+The report, the score, accepted mutants and kept results are the same as Zig's. The engine differs:
 
-- **One build for each mutant.** Each is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included. The time is about that of one such build and test run for each mutant, over up to 8 workers.
+- **One build for most mutants,** each behind a switch that an environment variable picks. Each test runs alone, and a mutant only in the tests that reach it, up to the first that fails.
+- **The rest, one build each.** A mutant that can't sit behind a switch, or didn't compile there, is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included.
+- **Workers** are two-thirds of the cores, up to 8, or up to 32 where there are 4 GB of memory for each.
 - **Only its own package's tests** run, not those of packages that use it.
 - **The copies have no `.git`.** The unchanged tests run in one first, so a test that needs the project's own folder stops the run with a message, instead of seeming to catch every mutant.
 - **Nothing of the project's changes.** The copies start as clones of `.guardian/rust/mutate-target`, which holds one build of the tests; `GUARDIAN_BUILD_DIR` moves both. A path in a manifest that leaves the workspace is written out in full in the copy.
-- **Hangs.** In the shared build, a test that takes 10 times as long as unchanged, and at least 3 seconds, runs once more with 30 times as long, and at least 10 seconds; if that runs out too, it hung. For a mutant built by itself, the limit is 10 times the whole test run, and at least 10 seconds. The build isn't counted.
+- **Hangs.** In the shared build, a test hangs when it reaches the mutant's switch 200 times more often than unchanged, and at least 10 million times, which finds most endless loops in well under a second. One that never reaches the switch has a time limit: 10 times as long as unchanged, and at least 3 seconds, then once more with 30 times as long, and at least 10 seconds. For a mutant built by itself, the limit is 10 times the whole test run, and at least 10 seconds. The build isn't counted.
 - **Kinds.** `<` and `<=`, `>` and `>=`, `==` and `!=`, `&&` and `||`, `+` and `-`, `0` and `1`, and the whole body of a function that returns `bool` or nothing. Zig has more.
 - **Left out:** test code, `const` and `static` items, the arguments of macros, build scripts, examples, benchmarks, and modules that only a `#[cfg(test)] mod` declares.
-- **Kept results** hold until any file of the workspace changes.
+- **Kept results** hold until a file of their package changes, or of a member it needs, or one that every package shares (see [`guardian check` on Rust](#guardian-check-on-rust)). With a test command of the project's own, any file of the workspace counts.
 - **The test command** can be the project's own. It must build in `CARGO_TARGET_DIR`:
 
     ```toml
@@ -136,6 +139,22 @@ The report, the score, accepted mutants and kept results are the same as Zig's. 
     ```
 
 `--seed`, `[mutate] static`, `recheck` and `skip_calls` are Zig's only.
+
+### A whole codebase, on several machines
+
+`guardian mutate .` mutates everything outside the folders in `ignore`. To share that out, give each machine the same sources, guardian and compiler, and its own share:
+
+```bash
+guardian mutate . --shard 1/8
+```
+
+Each works out the same shares: whole packages for Rust, files for Zig, and a package too large for one machine by file. Then copy each machine's `.guardian/mutants.txt` to one of them, under names of their own, and merge them there:
+
+```bash
+guardian mutate --merge results/1.txt results/2.txt
+```
+
+`guardian mutate .` then reports everything, and runs only what is missing.
 
 ### Progress
 
@@ -172,11 +191,15 @@ This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy l
 
 ### `guardian check` on Rust
 
-The tests run with `cargo test --no-fail-fast`, doctests included, in `dev` and in `release-safe` if `Cargo.toml` defines it, and beside them `cargo fmt --check` and Clippy, all across the workspace. A project with a `.config/nextest.toml` has cargo-nextest run its tests, if that is installed, each in a process of its own; the doctests are then a step called `rust-doctest`, and only the tests that failed run again. No target is named, so one marked `test = false`, as each cargo-fuzz target is, stays out. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
+The tests run with `cargo test --no-fail-fast`, doctests included, in `dev` and in `release-safe` if `Cargo.toml` defines it, and beside them `cargo fmt --check` and Clippy, all across the workspace. Where cargo-nextest 0.9.85 or later is installed, it runs the tests, each in a process of its own and those of every package side by side; the doctests are then a step called `rust-doctest`, and only the tests that failed run again. `nextest = false` under `[check.rust]` in `guardian.toml` keeps `cargo test`, as does a test target with `harness = false`, unless the project has a `.config/nextest.toml` or says `nextest = true`. No target is named, so one marked `test = false`, as each cargo-fuzz target is, stays out. A package with its own `[lints]` (or `lints.workspace = true`) keeps its levels; any other gets guardian's from the registry, as flags. Any Clippy warning fails the check, with the rule the registry maps its lint to, or R10.
+
+**Only what changed is tested.** When a package's tests pass, guardian keeps a hash of what they are made from in `.guardian/rust/passed.txt`: its files, those of the workspace members it needs, however far down, and the files that every package shares. Those are `Cargo.lock`, every manifest, the toolchain, cargo and nextest settings, and any file in no package's folder. The compiler and `RUSTFLAGS` count too. While the hash is the same, its tests, doctests and fuzz tests aren't run again, and the report says so. It goes by contents, so a change that is undone needs no new run. A test that reads another package's files without depending on it isn't seen, nor is what is in a folder that git ignores, so run `guardian check --all` in CI and before a release. Without a `Cargo.lock`, everything runs every time.
 
 Nothing of the project's changes. With a `Cargo.lock`, every command passes `--locked`, and the tests use the project's own target. So does Clippy at the project's own levels, since that is the project's own `cargo clippy`; with guardian's flags, which would rebuild that output, it builds in `.guardian/rust/target`. The call graph builds every library, binary and test target with one cargo command, in `.guardian/rust/ir-target`, which starts as a copy-on-write clone of the dependencies in the project's debug build. Clippy's findings in a path dependency that isn't a workspace member, such as a vendored crate, don't count. When a lint denied in a folder in `ignore` stops cargo before the packages that depend on it, Clippy runs again with every lint at most a warning. With no `Cargo.lock`, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
 
-guardian's own builds are gigabytes, so on a slow disk, such as a USB drive, `check` mostly waits for it. `GUARDIAN_BUILD_DIR=/a/folder/elsewhere` puts them there, in a folder for each project, with mutation testing's copies: on guardian's own code that step took 189 s on a USB drive and 32 s like this. `CARGO_TARGET_DIR` does the same for the project's own builds.
+guardian's own builds are gigabytes, so on a slow disk, such as a USB drive, `check` mostly waits for it. `GUARDIAN_BUILD_DIR=/a/folder/elsewhere` puts them there, in a folder for each project, with mutation testing's copies: on guardian's own code that step took 189 s on a USB drive and 32 s like this. `CARGO_TARGET_DIR` does the same for the project's own builds. To limit them, set `gigabytes_max` under `[builds]` in `guardian.toml`: when `check` ends over it, whole builds go, largest first. Set it above what one check needs, or each will build everything again.
+
+In a huge repository, git itself can be the slow part of the hooks. `git config core.fsmonitor true` and `git config core.untrackedCache true` make it keep track of changes instead of looking for them.
 
 In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
 
@@ -184,7 +207,7 @@ In a repository with both languages, `check` runs the build at the working direc
 
 Run `guardian scope` before anything else in a project. It shows the languages and where they were chosen, each build, how many files are checked in each folder, what is left out and why, files that no build reaches, and what `check` will compare with. What git ignores isn't listed.
 
-It fails when something looks wrong: a build in a language that isn't chosen, a chosen language with no files, an `ignore` folder with no source, or no build at all. `check` fails on the first of these, since it would test nothing.
+It fails when something looks wrong: a build in a language that isn't chosen, a chosen language with no files, an `ignore` folder with no source, or no build at all. `check` fails too when something would go untested: a build in a language that isn't chosen, a chosen language with sources and no build, or no build at all. A project that has nothing to build says so with `no_build = true` in `guardian.toml`.
 
 `check` covers what changed since the last one that passed. Before any has, it compares with where the branch left the main one; on the main branch, with the commit that added `guardian.toml` or guardian's AGENTS.md; else with `HEAD`. A check that fails keeps its base for the next. So the first check of an old project doesn't lint and mutate all of its history: `guardian lint` and `guardian mutate` do that, and `--base=<ref>` chooses another commit.
 

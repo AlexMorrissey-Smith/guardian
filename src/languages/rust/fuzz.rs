@@ -14,7 +14,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
-use super::super::{FuzzCommand, Fuzzing};
+use super::super::{FuzzCommand, FuzzLeft, Fuzzing};
 use super::cargo::{self, Package, RELEASE_SAFE, TargetKind};
 use super::visitor::is_test_code;
 use std::collections::BTreeSet;
@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The names of the folders that the tests and cargo-fuzz's targets build in.
-const TARGET: &str = "fuzz-target";
-const GUIDED_TARGET: &str = "guided-target";
+pub const TARGET: &str = "fuzz-target";
+pub const GUIDED_TARGET: &str = "guided-target";
 /// What each cargo-fuzz target found: inputs that reach new code, and ones that fail.
 const FOUND: &str = ".guardian/rust/fuzz";
 /// Where cargo-fuzz keeps a project's targets.
@@ -37,46 +37,36 @@ const GUIDED_SECONDS_MAX: u64 = 30;
 const ITEMS_MAX: usize = 100_000;
 
 /// The fuzz runs of the build in `root`, whose sources are `files`. `configured` is the
-/// project's own command for its seeded tests, if it has one.
+/// project's own command for its seeded tests, if it has one. With `left`, only those that
+/// changed since they passed.
 pub fn runs(
-    project_root: &Path,
-    root: &Path,
+    (project_root, root): (&Path, &Path),
     configured: Option<Vec<String>>,
     files: &[(PathBuf, String)],
     runs: u64,
+    left: Option<&FuzzLeft>,
 ) -> Result<Fuzzing, String> {
     assert!(project_root.is_absolute());
     assert!(root.starts_with(project_root));
     let mut fuzzing = Fuzzing::default();
-    let target = cargo::own_target(project_root, TARGET)?;
     let tests = files.iter().filter(|(_, text)| has_fuzz_test(text));
     let tests: Vec<&Path> = tests.map(|(path, _)| path.as_path()).collect();
     if configured.is_some() || !tests.is_empty() {
-        let build = cargo::prepare(project_root, root)?;
-        let owners = tests.iter().filter_map(|path| build.workspace.owner(path));
-        let packages: BTreeSet<&str> = owners.map(|package: &Package| &*package.name).collect();
-        let argv = match configured {
-            Some(argv) => Some((argv, variables(&target))),
-            None if packages.is_empty() => None, // They are another build's.
-            None => {
-                let mut argv = seeded(&build.workspace, &packages, &target);
-                argv.extend(holders(&build.workspace, &tests));
-                Some((argv, Vec::new()))
-            }
-        };
-        fuzzing
-            .commands
-            .extend(argv.map(|(argv, environment)| FuzzCommand {
-                name: "tests".to_owned(),
-                seconds_max: None,
-                argv,
-                environment,
-                directory: build.place.directory.clone(),
-                is_build: false,
-            }));
+        let packages = left.and_then(|left| left.packages.as_deref());
+        add_tests(
+            (project_root, root),
+            configured,
+            &tests,
+            packages,
+            &mut fuzzing,
+        )?;
     }
     let names = cargo_fuzz_targets(root)?;
     if names.is_empty() {
+        return Ok(fuzzing);
+    }
+    if left.is_some_and(|left| !left.has_targets) {
+        fuzzing.kept.push("targets".to_owned());
         return Ok(fuzzing);
     }
     match why_not(root) {
@@ -91,6 +81,56 @@ pub fn runs(
     let mut commands = fuzzing.commands.iter();
     assert!(commands.all(|command| !command.argv.is_empty()));
     Ok(fuzzing)
+}
+
+/// Adds the run of the seeded tests in these files: those in the packages that are `left`, if
+/// only some are.
+fn add_tests(
+    (project_root, root): (&Path, &Path),
+    configured: Option<Vec<String>>,
+    tests: &[&Path],
+    left: Option<&[String]>,
+    fuzzing: &mut Fuzzing,
+) -> Result<(), String> {
+    assert!(configured.is_some() || !tests.is_empty());
+    assert!(root.starts_with(project_root));
+    let target = cargo::own_target(project_root, TARGET)?;
+    let build = cargo::prepare(project_root, root)?;
+    let is_left = |path: &Path| {
+        let owner = build.workspace.owner(path);
+        owner.is_some_and(|package| left.is_none_or(|left| left.contains(&package.name)))
+    };
+    let has_tests = tests
+        .iter()
+        .any(|path| build.workspace.owner(path).is_some());
+    let tests: Vec<&Path> = tests.iter().copied().filter(|path| is_left(path)).collect();
+    let owners = tests.iter().filter_map(|path| build.workspace.owner(path));
+    let packages: BTreeSet<&str> = owners.map(|package: &Package| &*package.name).collect();
+    let (argv, environment) = match configured {
+        // The project's own command can run any package's.
+        Some(argv) if left.is_none_or(|left| !left.is_empty()) => (argv, variables(&target)),
+        None if !packages.is_empty() => {
+            let mut argv = seeded(&build.workspace, &packages, &target);
+            argv.extend(holders(&build.workspace, &tests));
+            (argv, Vec::new())
+        }
+        Some(_) | None => {
+            // Or they are another build's.
+            if has_tests || left.is_some() {
+                fuzzing.kept.push("tests".to_owned());
+            }
+            return Ok(());
+        }
+    };
+    fuzzing.commands.push(FuzzCommand {
+        name: "tests".to_owned(),
+        seconds_max: None,
+        argv,
+        environment,
+        directory: build.place.directory.clone(),
+        is_build: false,
+    });
+    Ok(())
 }
 
 /// `cargo test` for the fuzz tests of these packages.
@@ -369,6 +409,8 @@ mod tests {
                 name: "a".to_owned(),
                 manifest: PathBuf::from("Cargo.toml"),
                 has_own_lints: false,
+                has_own_harness: false,
+                needs: Vec::new(),
                 targets: vec![
                     target(TargetKind::Library, "a", "src/lib.rs"),
                     target(TargetKind::Test, "it", "tests/it/main.rs"),

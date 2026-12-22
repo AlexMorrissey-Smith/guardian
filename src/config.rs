@@ -100,6 +100,46 @@ pub fn wants_stack_bounds(build_root: &Path) -> Result<bool, String> {
     }
 }
 
+/// Whether the project says it has nothing to build, as `no_build = true`: then `check` passes
+/// without running a test.
+pub fn expects_no_build(directory: &Path) -> Result<bool, String> {
+    let found = read(directory)?.remove("no_build");
+    boolean(found.as_ref(), "no_build").map(|wanted| wanted.unwrap_or(false))
+}
+
+/// Whether cargo-nextest runs Rust's tests, as `nextest = false` under `[check.rust]`. None when
+/// the project doesn't say.
+pub fn wants_nextest(build_root: &Path) -> Result<Option<bool>, String> {
+    let rust = nearest(build_root, "check", "rust")?;
+    let found = rust.as_ref().and_then(|rust| rust.get("nextest"));
+    boolean(found, "[check.rust] nextest")
+}
+
+/// The most that guardian's own Rust builds may take on disk, in bytes, as
+/// `gigabytes_max = 20` under `[builds]`. None for no limit.
+pub fn build_bytes_max(directory: &Path) -> Result<Option<u64>, String> {
+    let Some(value) = nearest(directory, "builds", "gigabytes_max")? else {
+        return Ok(None);
+    };
+    let gigabytes = value.as_integer().and_then(|size| u64::try_from(size).ok());
+    let bytes = gigabytes.and_then(|size| size.checked_mul(1 << 30));
+    match bytes.filter(|&bytes| bytes > 0) {
+        Some(bytes) => Ok(Some(bytes)),
+        None => Err(format!(
+            "{FILE}: `[builds] gigabytes_max` must be a whole number above 0"
+        )),
+    }
+}
+
+fn boolean(found: Option<&toml::Value>, name: &str) -> Result<Option<bool>, String> {
+    assert!(!name.is_empty(), "the message names the setting");
+    match found {
+        None => Ok(None),
+        Some(toml::Value::Boolean(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{FILE}: `{name}` must be true or false")),
+    }
+}
+
 /// The build command under `[section]`, such as `test = ["zig", "build", "unit"]`. Rust's is
 /// under `[section.rust]`, since one project can have both languages.
 pub fn test_command(
@@ -153,5 +193,24 @@ mod tests {
         assert_eq!(read("[callgraph.rust]\nstack = false\n"), Ok(false));
         assert!(read("[callgraph.rust]\nstack = \"yes\"\n").is_err());
         std::fs::remove_dir_all(&folder).expect("it was made above");
+    }
+
+    #[test]
+    fn builds_and_nextest_are_read() {
+        let dir = crate::testing::TempDir::new("config-builds");
+        let place = dir.path();
+        assert_eq!(expects_no_build(place), Ok(false));
+        assert_eq!(wants_nextest(place), Ok(None));
+        assert_eq!(build_bytes_max(place), Ok(None));
+        dir.write(
+            FILE,
+            "no_build = true\n[check.rust]\nnextest = false\n[builds]\ngigabytes_max = 2\n",
+        );
+        assert_eq!(expects_no_build(place), Ok(true));
+        assert_eq!(wants_nextest(place), Ok(Some(false)));
+        assert_eq!(build_bytes_max(place), Ok(Some(2 << 30)));
+        dir.write(FILE, "no_build = 1\n[builds]\ngigabytes_max = 0\n");
+        assert!(expects_no_build(place).is_err());
+        assert!(build_bytes_max(place).is_err());
     }
 }

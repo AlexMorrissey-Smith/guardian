@@ -401,6 +401,29 @@ pub fn copy_environment(
     cache_environment(language, &copy_cache(language, copy))
 }
 
+/// The lines of a test run's output that name a failed test, each once. nextest names one when
+/// it fails and again at the end, and shows the test's own line between them.
+pub fn failed_tests(language: Language, output: &str) -> Vec<&str> {
+    let is_nextests = |line: &str| match language {
+        Language::Zig => false,
+        Language::Rust => rust::nextest::failed(line).is_some(),
+    };
+    let has_nextest = output.lines().any(is_nextests);
+    let mut found: Vec<&str> = Vec::new();
+    for line in output.lines().map(str::trim) {
+        let names_one = is_failure_line(language, line) && (!has_nextest || is_nextests(line));
+        if names_one && !found.contains(&line) {
+            found.push(line);
+        }
+    }
+    assert!(found.len() <= output.lines().count());
+    assert!(
+        !has_nextest || !found.is_empty(),
+        "nextest's lines name one"
+    );
+    found
+}
+
 /// Whether a line of test output names a failed test. For Zig's test runner that is
 /// `1/3 a.test.b...FAIL (...)`, and the build's `error: 'a.test.b' failed`. For Rust's it is
 /// `test a::b ... FAILED`, or a test that has run for long and may hang.
@@ -459,17 +482,30 @@ pub struct Fuzzing {
     pub commands: Vec<FuzzCommand>,
     /// What can't be run here, with the reason.
     pub skipped: Vec<String>,
+    /// What is as it was when it passed, so it isn't run.
+    pub kept: Vec<String>,
+}
+
+/// What of a build's fuzzing has changed since it passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuzzLeft {
+    /// The packages whose fuzz tests are to run. None for all of them.
+    pub packages: Option<Vec<String>>,
+    /// Whether cargo-fuzz's targets are to run.
+    pub has_targets: bool,
 }
 
 /// The fuzz runs for the build in `build_root`, whose sources are `files`, each trying `runs`
 /// inputs; none when it has no fuzz tests. `configured` is the project's own command for them,
-/// if it has one.
+/// if it has one. With `left`, only what changed since it passed, which is known for Rust alone:
+/// Zig's build doesn't run again what it has run.
 pub fn fuzzing(
     language: Language,
     (project_root, build_root): (&std::path::Path, &std::path::Path),
     configured: Option<Vec<String>>,
     files: &[(std::path::PathBuf, String)],
     runs: u64,
+    left: Option<&FuzzLeft>,
 ) -> Result<Fuzzing, String> {
     match language {
         Language::Zig => {
@@ -485,10 +521,12 @@ pub fn fuzzing(
             });
             Ok(Fuzzing {
                 commands: command.into_iter().collect(),
-                skipped: Vec::new(),
+                ..Fuzzing::default()
             })
         }
-        Language::Rust => rust::fuzz::runs(project_root, build_root, configured, files, runs),
+        Language::Rust => {
+            rust::fuzz::runs((project_root, build_root), configured, files, runs, left)
+        }
     }
 }
 
@@ -1005,6 +1043,17 @@ mod tests {
 
     /// Seeded random edits of every fixture, through the whole lint and mutant selection:
     /// nothing panics, findings point inside the file, and mutants hold their tokens.
+    /// One failure is one line, whichever runner says so.
+    #[test]
+    fn a_failed_test_is_named_once() {
+        let own = "test tests::wrong ... FAILED";
+        let nextests = "FAIL [   0.010s] (1/1) bad tests::wrong";
+        let output = format!("   {nextests}\n  {own}\n   {nextests}\n");
+        assert_eq!(failed_tests(Language::Rust, &output), [nextests]);
+        assert_eq!(failed_tests(Language::Rust, own), [own]);
+        assert_eq!(failed_tests(Language::Rust, "ok\n"), Vec::<&str>::new());
+    }
+
     #[test]
     fn fuzz_lint_and_mutants() {
         use crate::testing::{check, ensure};

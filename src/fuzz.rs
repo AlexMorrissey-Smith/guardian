@@ -51,6 +51,7 @@ pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
         &project,
         &project.build_root(&cwd, &project.languages()?),
         runs,
+        None,
         &mut report,
     )?;
     print!("{report}");
@@ -61,11 +62,13 @@ pub fn command(arguments: &[String]) -> Result<ExitCode, String> {
     })
 }
 
-/// Runs the fuzz tests under `build_root`, if there are any, and records the outcome.
+/// Runs the fuzz tests under `build_root`, if there are any, and records the outcome. With
+/// `left`, only those that changed since they passed.
 pub fn run(
     project: &Project,
     build_root: &Path,
     runs: u64,
+    left: Option<&languages::FuzzLeft>,
     report: &mut String,
 ) -> Result<Fuzzed, String> {
     let language = match languages::language_for(project, build_root, languages::Step::Fuzzing) {
@@ -87,13 +90,19 @@ pub fn run(
         .collect();
     let configured = crate::config::test_command(language, build_root, "fuzz")?;
     let roots = (project.root.as_path(), build_root);
-    let fuzzing = languages::fuzzing(language, roots, configured, &files, runs)?;
+    let fuzzing = languages::fuzzing(language, roots, configured, &files, runs, left)?;
+    for name in &fuzzing.kept {
+        append(
+            report,
+            format_args!("fuzz {name}: pass (kept: nothing it runs changed since it passed)\n"),
+        );
+    }
     for reason in &fuzzing.skipped {
         append(report, format_args!("fuzz: skipped: {reason}\n"));
         eprintln!("guardian: fuzz skipped: {reason}");
     }
     if fuzzing.commands.is_empty() {
-        if fuzzing.skipped.is_empty() {
+        if fuzzing.skipped.is_empty() && fuzzing.kept.is_empty() {
             report.push_str("fuzz: none (no fuzz tests)\n");
         }
         return Ok(Fuzzed::Passed);

@@ -20,10 +20,9 @@ use super::{
     CopySource, Mutant, Outcome, Recorder, Request, Results, Target, Tested, Verdict, clone_cache,
     configured_command, copies_from, keep_time, remove_directory, replace, run_command, run_timed,
 };
-use crate::git::Fingerprint;
 use crate::languages;
 use crate::languages::rust::cargo::{self, Package, Workspace};
-use crate::languages::rust::{BUILD_FILE, mutants, programs};
+use crate::languages::rust::{BUILD_FILE, inputs, mutants, programs};
 use crate::process::Ended;
 use crate::progress;
 use crate::project::Project;
@@ -36,7 +35,7 @@ use std::time::{Duration, Instant};
 
 const LANGUAGE: Language = Language::Rust;
 /// The build that each copy's starts as a clone of: the unchanged tests, and nothing else.
-const CACHE: &str = ".guardian/rust/mutate-target";
+const CACHE: &str = cargo::MUTATION_CACHE;
 /// The compiler that `CACHE` was built by. Another leaves its output behind in it, so the
 /// cache starts again.
 const CACHE_COMPILER: &str = ".guardian/rust/mutate-compiler.txt";
@@ -67,13 +66,13 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
     assert_eq!(packages.len(), request.targets.len());
     progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
     let configured = configured_command(LANGUAGE, build_root)?;
-    let compiler = compiler_version(build_root);
+    let compiler = cargo::compiler_version(build_root);
     let default = ["cargo".to_owned(), "test".to_owned()];
     let command = configured.as_deref().unwrap_or(&default);
     let saved = Saved::open(
         build_root,
         &saved::identity(&compiler, command),
-        Depends::Everything(hash_everything(&workspace)),
+        depends(&workspace, &targets, &packages, configured.is_some()),
     );
     let recorder = Recorder::new(build_root, &saved);
     let mut results = reused(&saved, &recorder, &targets);
@@ -218,32 +217,33 @@ fn module_files(path: &Path, name: &str) -> Vec<PathBuf> {
     vec![folder.join(format!("{name}.rs")), folder.join(name)]
 }
 
-/// A hash of every file that could change a result: the workspace's, and those of the
-/// packages outside it that it names by path. What those name in turn isn't followed.
-fn hash_everything(workspace: &Workspace) -> String {
-    let mut fingerprint = Fingerprint::new();
-    assert!(workspace.root.is_absolute());
-    fingerprint.folder(&workspace.root);
-    for path in &workspace.outside {
-        assert!(!path.starts_with(&workspace.root), "it is hashed once");
-        fingerprint.update(path.to_string_lossy().as_bytes());
-        fingerprint.folder(path);
-    }
-    fingerprint.hex()
-}
-
-/// The compiler that this folder gets, which a `rust-toolchain.toml` can choose.
-fn compiler_version(build_root: &Path) -> String {
-    assert!(build_root.is_dir());
-    let mut command = Command::new("rustc");
-    command.arg("-vV").current_dir(build_root);
-    match crate::process::output(&mut command) {
-        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
-        Err(error) => {
-            eprintln!("guardian: rustc -vV: {error}");
-            String::new()
+/// What each kept result goes by: its package's hash, since only that package's tests run, or
+/// the whole workspace's when the project's own command can run any.
+fn depends(
+    workspace: &Workspace,
+    targets: &[Target],
+    packages: &[String],
+    is_configured: bool,
+) -> Depends {
+    assert_eq!(targets.len(), packages.len());
+    let inputs = match inputs::read(workspace) {
+        Ok(inputs) => inputs,
+        Err(reason) => {
+            eprintln!("guardian: {reason}, so no result is kept");
+            return Depends::Files(BTreeMap::new());
         }
+    };
+    if is_configured {
+        return Depends::Everything(inputs.whole);
     }
+    let pairs = targets.iter().zip(packages);
+    let by_file = pairs.filter_map(|(target, package)| {
+        let hash = inputs.packages.get(package)?;
+        Some((target.path.clone(), hash.clone()))
+    });
+    let by_file: BTreeMap<String, String> = by_file.collect();
+    assert!(by_file.len() <= targets.len());
+    Depends::Files(by_file)
 }
 
 /// Removes the cache that another compiler built.
@@ -640,6 +640,8 @@ mod tests {
                 name: "app".to_owned(),
                 manifest: PathBuf::from("app/Cargo.toml"),
                 has_own_lints: false,
+                has_own_harness: false,
+                needs: Vec::new(),
                 targets: Vec::new(),
             }],
             is_workspace: true,
@@ -662,6 +664,38 @@ mod tests {
         assert_eq!(of("app/examples/a.rs"), Err("an example or a benchmark"));
         assert_eq!(of("app/benches/a.rs"), Err("an example or a benchmark"));
         assert!(of("other/src/lib.rs").is_err());
+    }
+
+    /// A result in a package goes by that package's files, and one under the project's own command
+    /// by everything.
+    #[test]
+    fn results_depend_on_their_own_package() {
+        let dir = crate::testing::TempDir::new("mutate-depends");
+        dir.git(&["init", "-q"]);
+        let mut workspace = workspace(&dir);
+        let mut other = workspace.packages[0].clone();
+        other.name = "other".to_owned();
+        other.manifest = PathBuf::from("other/Cargo.toml");
+        workspace.packages.push(other);
+        let target = |path: &str| Target {
+            path: path.to_owned(),
+            text: String::new(),
+            mutants: Vec::new(),
+        };
+        let targets = [target("app/src/lib.rs"), target("other/src/lib.rs")];
+        let packages = ["app".to_owned(), "other".to_owned()];
+        let hashes = |is_configured| match depends(&workspace, &targets, &packages, is_configured) {
+            Depends::Files(by_file) => by_file.into_values().collect::<Vec<String>>(),
+            Depends::Everything(hash) => vec![hash],
+            Depends::On { .. } => Vec::new(),
+        };
+        let (each, whole) = (hashes(false), hashes(true));
+        assert_eq!((each.len(), whole.len()), (2, 1));
+        dir.write("other/src/lib.rs", "// new");
+        let after = hashes(false);
+        assert_eq!(after[0], each[0]);
+        assert_ne!(after[1], each[1]);
+        assert_ne!(hashes(true), whole);
     }
 
     /// A cache another compiler built goes; one of this compiler's stays.

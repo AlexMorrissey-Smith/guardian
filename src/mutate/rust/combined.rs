@@ -14,8 +14,9 @@
 //!   reached, a run is the same as the unchanged one, so a test that never reached it can't
 //!   notice it, and only those that did run it, quickest first, up to the first that fails.
 //! - A failure is run again, and counts only if it fails again; a test that fails at random
-//!   leaves the mutant to be built by itself. A run that ran out of time is given longer before
-//!   the mutant counts as hanging.
+//!   leaves the mutant to be built by itself. A run hangs when it reaches the mutant's switch far
+//!   more often than the unchanged one did, or runs out of time twice, the second time with
+//!   longer.
 //! - A mutant that nothing notices here survived, as its own build would say, unless
 //!   `[mutate] recheck = "all"` asks for that build anyway.
 //!
@@ -43,6 +44,10 @@ const LIMIT_MIN: Duration = Duration::from_secs(3);
 /// How much longer a test that ran out of time is given, to be sure it hangs.
 const SURE_FACTOR: u32 = 30;
 const SURE_MIN: Duration = Duration::from_secs(10);
+/// A test that reaches the mutant's switch this many times more often than unchanged hangs,
+const TURNS_FACTOR: u64 = 200;
+/// if that is at least this often: a tenth of a second or so of doing nothing else.
+const TURNS_MIN: u64 = 10_000_000;
 /// The limit on a test's unchanged run.
 const BASELINE_LIMIT: Duration = Duration::from_mins(10);
 
@@ -60,8 +65,8 @@ struct Test {
     binary: usize,
     name: String,
     elapsed: Duration,
-    /// The switches it reached.
-    reached: BTreeSet<u32>,
+    /// The switches it reached, and how often.
+    reached: BTreeMap<u32, u64>,
 }
 
 /// A test binary of the combined build.
@@ -476,15 +481,18 @@ impl Build<'_> {
         worker: usize,
     ) -> Option<Verdict> {
         assert!(entry.number > 0, "zero chooses no mutant");
-        let reaching = tests.iter().filter(|test| {
-            test.reached.contains(&entry.number) && binaries[test.binary].package == package
-        });
-        for test in reaching {
+        let reaching = tests
+            .iter()
+            .filter(|test| binaries[test.binary].package == package)
+            .filter_map(|test| Some((test, *test.reached.get(&entry.number)?)));
+        for (test, count) in reaching {
+            let turns_max = count.saturating_mul(TURNS_FACTOR).max(TURNS_MIN);
             let binary = &binaries[test.binary];
             let limit = (test.elapsed * FACTOR).max(LIMIT_MIN);
             let run = |allowed: Duration| {
                 let mut command = self.test_command(binary);
                 command.args(["--exact", &test.name]);
+                command.env(combine::TURNS, turns_max.to_string());
                 self.run_test(command, entry.number, allowed, worker).0
             };
             let mut outcome = run(limit);
@@ -539,7 +547,7 @@ impl Build<'_> {
         let errors = self.copy.with_extension(format!("test{worker}.stderr"));
         command.env(combine::VARIABLE, number.to_string());
         let started = Instant::now();
-        let (outcome, _) = run_timed(LANGUAGE, &mut command, limit, &errors);
+        let (outcome, output) = run_timed(LANGUAGE, &mut command, limit, &errors);
         let elapsed = started.elapsed();
         let outcome = match outcome {
             Outcome::Survived | Outcome::TimedOut => outcome,
@@ -548,6 +556,9 @@ impl Build<'_> {
         };
         if outcome == Outcome::TimedOut {
             assert!(elapsed >= limit / 2, "it ran out of time, not out of luck");
+        }
+        if outcome == Outcome::Caught && output.contains(combine::ENDLESS) {
+            return (Outcome::TimedOut, elapsed);
         }
         (outcome, elapsed)
     }

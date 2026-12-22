@@ -19,6 +19,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 const FILE: &str = ".guardian/mutants.txt";
+/// How the first line starts; the identity follows.
+const HEADER: &str = "guardian mutants ";
 /// More results than this, and the file starts again: most are of code long gone.
 const RESULTS_MAX: usize = 500_000;
 
@@ -32,6 +34,9 @@ pub enum Depends {
         /// The test command also runs something that isn't a test binary.
         runs_others: bool,
     },
+    /// By the mutant's file: the hash of all that its tests are made from. A result in a file
+    /// that isn't here is never kept.
+    Files(BTreeMap<String, String>),
     /// The tests can only be run whole, so any file counts: a hash of them all.
     Everything(String),
 }
@@ -41,6 +46,7 @@ impl Depends {
     /// binary that caught it is gone.
     fn hash(&self, path: &str, verdict: &Verdict) -> Option<String> {
         match self {
+            Depends::Files(by_file) => by_file.get(path).cloned(),
             Depends::Everything(hash) => Some(hash.clone()),
             Depends::On {
                 by_binary,
@@ -68,7 +74,7 @@ impl Saved {
     /// Reads what earlier runs left, if it was made by the same `identity`.
     pub fn open(build_root: &Path, identity: &str, depends: Depends) -> Saved {
         let path = build_root.join(FILE);
-        let header = format!("guardian mutants {identity}\n");
+        let header = format!("{HEADER}{identity}\n");
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let known = match text.strip_prefix(&header) {
             Some(lines) => parse(lines),
@@ -114,6 +120,54 @@ impl Saved {
             eprintln!("guardian: {FILE}: {error}");
         }
     }
+}
+
+/// Adds the results that other machines' runs left in these files, each a `FILE` of theirs, to
+/// this project's, and returns how many they hold. They must be of the same guardian, compiler
+/// and test command. One whose sources differ is never used, as with this project's own.
+pub fn merge(build_root: &Path, others: &[std::path::PathBuf]) -> Result<usize, String> {
+    assert!(!others.is_empty(), "there is something to add");
+    let path = build_root.join(FILE);
+    let mut texts = Vec::new();
+    for other in others {
+        let text = std::fs::read_to_string(other);
+        texts.push(text.map_err(|error| format!("{}: {error}", other.display()))?);
+    }
+    let own = std::fs::read_to_string(&path).unwrap_or_default();
+    let header = |text: &str| text.lines().next().unwrap_or_default().to_owned();
+    let wanted = header(if own.is_empty() { &texts[0] } else { &own });
+    if !wanted.starts_with(HEADER) {
+        return Err(format!(
+            "{} holds no results of guardian's",
+            others[0].display()
+        ));
+    }
+    let mut whole = if own.is_empty() {
+        format!("{wanted}\n")
+    } else {
+        own
+    };
+    let mut count = 0;
+    for (other, text) in others.iter().zip(&texts) {
+        if header(text) != wanted {
+            return Err(format!(
+                "{} is of another guardian, compiler or test command, so nothing was merged",
+                other.display()
+            ));
+        }
+        let lines = text.split_once('\n').map_or("", |(_, lines)| lines);
+        for (key, (hash, verdict)) in parse(lines) {
+            // A last line that was cut short would run into the next.
+            if !whole.ends_with('\n') {
+                whole.push('\n');
+            }
+            whole.push_str(&line(&key, &hash, &verdict));
+            count += 1;
+        }
+    }
+    replace(&path, &whole).map_err(|error| format!("{}: {error}", path.display()))?;
+    assert!(whole.lines().count() > count, "the header is one more");
+    Ok(count)
 }
 
 /// Writes the file in one step, so a reader sees the old text or the new.
@@ -223,6 +277,37 @@ mod tests {
 
     fn open(dir: &Path, identity: &str, sources: &str) -> Saved {
         Saved::open(dir, identity, Depends::Everything(sources.to_owned()))
+    }
+
+    /// Results of two machines are there once merged, and none of another guardian's.
+    #[test]
+    fn results_of_other_machines_are_merged() {
+        let dirs = ["one", "two", "all"].map(|name| {
+            let dir = crate::testing::TempDir::new(&format!("merge-{name}"));
+            dir.write(".guardian/none", "");
+            dir
+        });
+        let [one, two, all] = &dirs;
+        for (dir, start) in [(one, 1), (two, 2)] {
+            let saved = open(dir.path(), "a", "1");
+            saved.put("a.zig", &mutant(start), &verdict(Outcome::Caught));
+        }
+        let others = [one, two].map(|dir| dir.path().join(FILE));
+        assert_eq!(merge(all.path(), &others), Ok(2));
+        let merged = open(all.path(), "a", "1");
+        for start in [1, 2] {
+            let found = merged.get("a.zig", &mutant(start));
+            assert_eq!(found, Some(verdict(Outcome::Caught)));
+        }
+        drop(merged);
+        let fresh = crate::testing::TempDir::new("merge-fresh");
+        fresh.write(".guardian/none", "");
+        assert_eq!(merge(fresh.path(), &others[..1]), Ok(1));
+        drop(open(two.path(), "b", "1"));
+        assert!(merge(all.path(), &others[1..]).is_err());
+        all.write("notes", "text\n");
+        assert!(merge(one.path(), &[all.path().join("notes")]).is_err());
+        assert_eq!(open(all.path(), "a", "2").get("a.zig", &mutant(1)), None);
     }
 
     /// A result is there for the next run, until the sources, guardian or Zig change. A line

@@ -13,7 +13,7 @@ use crate::project::Project;
 use crate::reach;
 use crate::registry::Language;
 use crate::report::{FileFindings, append};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -98,6 +98,58 @@ pub fn mismatch(build_root: &Path, wanted: &[Language]) -> Option<String> {
         missed.name(),
         config::FILE
     ))
+}
+
+/// Why a check would leave something untested for want of a build: this build is in a language
+/// that wasn't chosen, there is none here, or a chosen language has sources and no build
+/// anywhere. None when all is well, or the project says it has nothing to build.
+pub fn untested(
+    project: &Project,
+    build_root: &Path,
+    wanted: &[Language],
+) -> Result<Option<String>, String> {
+    assert!(build_root.starts_with(&project.root));
+    if let Some(reason) = mismatch(build_root, wanted) {
+        return Ok(Some(reason));
+    }
+    if config::expects_no_build(&project.root)? {
+        return Ok(None);
+    }
+    let advice = format!(
+        "if that is meant, put `no_build = true` in {}",
+        config::FILE
+    );
+    if languages::language_of_build(build_root, wanted).is_none() {
+        let reason = format!("there is no build here, so `check` runs no tests; {advice}");
+        return Ok(Some(reason));
+    }
+    let sources = project.sources(&[".".to_owned()])?;
+    for &language in wanted {
+        let own = sources.iter();
+        let mut own = own.filter(|path| languages::detect(path) == Some(language));
+        if own.next().is_some() && !has_build(project, language)? {
+            let name = language.name();
+            let reason = format!("there are {name} files but no {name} build to test them");
+            return Ok(Some(format!("{reason}; {advice}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether any folder of the project is the root of a build in this language.
+fn has_build(project: &Project, language: Language) -> Result<bool, String> {
+    let files = project.files()?;
+    assert!(files.is_sorted(), "they are listed in order");
+    assert!(files.iter().all(|path| !path.starts_with('/')));
+    // Every folder that holds a file, up to the project's own, which is empty.
+    let above = |path| Path::new(path).ancestors().skip(1);
+    let folders: BTreeSet<&Path> = files.iter().flat_map(above).collect();
+    assert!(folders.len() >= usize::from(!files.is_empty()));
+    let mut folders = folders.into_iter();
+    Ok(folders.any(|folder| {
+        let folder = project.root.join(folder);
+        languages::language_of_build(&folder, &[language]).is_some()
+    }))
 }
 
 fn find(project: &Project, cwd: &Path) -> Result<Scope, String> {
@@ -290,7 +342,7 @@ fn problems(project: &Project, main: &Path, scope: &Scope) -> Result<Vec<String>
         "the main build is the project's"
     );
     let mut problems = Vec::new();
-    problems.extend(mismatch(main, &scope.languages));
+    problems.extend(untested(project, main, &scope.languages)?);
     for &language in &scope.languages {
         let mut own = scope.checked.iter();
         if !own.any(|path| languages::detect(path) == Some(language)) {
@@ -303,10 +355,6 @@ fn problems(project: &Project, main: &Path, scope: &Scope) -> Result<Vec<String>
         if !inside.any(|path| languages::detect(path).is_some()) {
             problems.push(format!("`ignore` names {folder}, which holds no source"));
         }
-    }
-    let is_built = languages::language_of_build(main, &scope.languages).is_some();
-    if !is_built && mismatch(main, &scope.languages).is_none() {
-        problems.push("there is no build here, so `check` runs no tests".to_owned());
     }
     Ok(problems)
 }
@@ -474,10 +522,10 @@ mod tests {
         dir.write("a.zig", "const a = 1;\n");
         let guessed = scope_of(&dir);
         assert_eq!(guessed.unbuilt, ["a.zig"]);
-        assert_eq!(
-            guessed.problems,
-            ["there is no build here, so `check` runs no tests"]
-        );
+        assert_eq!(guessed.problems.len(), 1);
+        assert!(guessed.problems[0].starts_with("there is no build here"));
+        dir.write("guardian.toml", "no_build = true\n");
+        assert_eq!(scope_of(&dir).problems, Vec::<String>::new(), "it is meant");
         dir.write("Cargo.toml", "[package]\nname = \"a\"\n");
         dir.write("guardian.toml", "languages = [\"zig\"]\n");
         let wrong = mismatch(dir.path(), &[Language::Zig]).expect("Rust was missed");
@@ -487,6 +535,21 @@ mod tests {
         // A Zig project's own Rust files, with a Zig build beside them, are left alone.
         dir.write("build.zig", "");
         assert_eq!(mismatch(dir.path(), &[Language::Zig]), None);
+    }
+
+    /// A chosen language with sources and no build is untested beside another's build.
+    #[test]
+    fn each_language_needs_a_build() {
+        let dir = TempDir::new("scope-each");
+        dir.write("guardian.toml", "languages = [\"zig\", \"rust\"]\n");
+        dir.write("build.zig", "");
+        dir.write("tool/src/lib.rs", "pub mod a;\n");
+        let project = Project::containing(dir.path());
+        let both = [Language::Zig, Language::Rust];
+        let reason = untested(&project, dir.path(), &both).expect("it reads");
+        assert!(reason.is_some_and(|text| text.contains("no rust build")));
+        dir.write("tool/Cargo.toml", "[package]\nname = \"tool\"\n");
+        assert_eq!(untested(&project, dir.path(), &both), Ok(None));
     }
 
     #[test]

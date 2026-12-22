@@ -17,8 +17,11 @@
 //! time: what the compiler works out (`const fn`, constants, statics, array lengths, enum
 //! values, const generics), patterns, and an `&&` or `||` with a `let` in it.
 //!
-//! With `REACH` set to a file, each switch reached for the first time writes its number there,
-//! so the tests that reach each mutant can be told from those that don't.
+//! With `REACH` set to a file, each switch writes its number there when it is first reached, and
+//! again with the count each time that doubles, so the tests that reach each mutant can be told
+//! from those that don't. With `TURNS` set, the chosen mutant's switch ends the process once it
+//! is reached more often than that: a loop that goes on for ever is found in a moment, however
+//! busy the machine is, and only one that passes no switch is left to a time limit.
 //!
 //! Where each mutant can sit is `mutants::sites`, found on syn's tree. The expansion is a list
 //! of edits, each an insertion or a replacement at one place in the file, applied in one pass:
@@ -35,6 +38,10 @@ use std::collections::BTreeMap;
 pub const VARIABLE: &str = "GUARDIAN_RUST_MUTANT";
 /// The variable that names the file where the switches reached are written.
 pub const REACH: &str = "GUARDIAN_RUST_REACH";
+/// The variable that says how often the chosen mutant's switch may be reached.
+pub const TURNS: &str = "GUARDIAN_RUST_TURNS";
+/// What a process that went past `TURNS` prints as it ends.
+pub const ENDLESS: &str = "guardian: this mutant's switch was reached too often";
 /// The module that holds the switch, at each crate's root.
 const MODULE: &str = "guardian_mutant";
 
@@ -248,13 +255,15 @@ pub fn module(highest: u32) -> String {
 #[doc(hidden)]
 pub mod {MODULE} {{
     use std::io::Write as _;
-    use std::sync::atomic::{{AtomicBool, Ordering}};
+    use std::sync::atomic::{{AtomicUsize, Ordering}};
 
-    static SEEN: [AtomicBool; {slots}] = [const {{ AtomicBool::new(false) }}; {slots}];
+    static SEEN: [AtomicUsize; {slots}] = [const {{ AtomicUsize::new(0) }}; {slots}];
+    static TURNS: AtomicUsize = AtomicUsize::new(0);
 
     struct Chosen {{
         number: u32,
         reach: Option<std::path::PathBuf>,
+        turns_max: usize,
     }}
 
     fn chosen() -> &'static Chosen {{
@@ -265,6 +274,10 @@ pub mod {MODULE} {{
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(0),
             reach: std::env::var_os(\"{REACH}\").map(std::path::PathBuf::from),
+            turns_max: std::env::var(\"{TURNS}\")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(usize::MAX),
         }})
     }}
 
@@ -272,25 +285,43 @@ pub mod {MODULE} {{
         let chosen = chosen();
         if let Some(path) = &chosen.reach {{
             let seen = usize::try_from(number).ok().and_then(|index| SEEN.get(index));
-            if seen.is_some_and(|seen| !seen.swap(true, Ordering::Relaxed)) {{
+            let count = seen.map_or(0, |seen| seen.fetch_add(1, Ordering::Relaxed) + 1);
+            if count.is_power_of_two() {{
                 let file = std::fs::OpenOptions::new().append(true).create(true).open(path);
                 if let Ok(mut file) = file {{
-                    let _ = writeln!(file, \"{{number}}\");
+                    let _ = writeln!(file, \"{{number}} {{count}}\");
                 }}
             }}
         }}
-        chosen.number == number
+        if chosen.number != number {{
+            return false;
+        }}
+        if TURNS.fetch_add(1, Ordering::Relaxed) >= chosen.turns_max {{
+            let _ = writeln!(std::io::stderr(), \"{ENDLESS}\");
+            std::process::exit(1);
+        }}
+        true
     }}
 }}
 "
     )
 }
 
-/// The numbers a run wrote to its `REACH` file.
-pub fn reached(text: &str) -> std::collections::BTreeSet<u32> {
-    let numbers = text.lines().filter_map(|line| line.trim().parse().ok());
-    let reached: std::collections::BTreeSet<u32> = numbers.collect();
-    assert!(!reached.contains(&0), "no mutant is numbered 0");
+/// The switches a run wrote to its `REACH` file, each with how often it was reached, to within
+/// half.
+pub fn reached(text: &str) -> BTreeMap<u32, u64> {
+    let mut reached = BTreeMap::new();
+    for line in text.lines() {
+        let Some((number, count)) = line.split_once(' ') else {
+            continue;
+        };
+        if let (Ok(number), Ok(count)) = (number.parse::<u32>(), count.parse::<u64>()) {
+            let most = reached.entry(number).or_default();
+            *most = count.max(*most);
+        }
+    }
+    assert!(!reached.contains_key(&0), "no mutant is numbered 0");
+    assert!(reached.len() <= text.lines().count());
     reached
 }
 
@@ -458,5 +489,82 @@ fn main() {
             .iter()
             .find(|choice| choice.mutant.replacement == "{}");
         assert!(empty.is_some(), "`check`'s body can be emptied");
+    }
+
+    /// A match arm's guard holds a switch, though what the arm matches can't.
+    #[test]
+    fn a_guard_sits_behind_a_switch() {
+        let text = "\
+fn f(name: Option<&str>, n: u8) -> i32 {
+    match name {
+        Some(it) if it == \"a\" && n < 5 => 3,
+        Some(_) => 4,
+        None if n == 1 => 5,
+        None => 6,
+    }
+}
+fn main() { std::process::exit(f(Some(\"a\"), 5) * 10 + f(None, 1)); }
+";
+        let found = mutants::mutants("src/main.rs", text);
+        let chosen = chosen(text, &found);
+        let mut source = expand(text, &chosen).text;
+        source.push_str(&module(u32::try_from(chosen.len()).expect("few mutants")));
+        let dir = crate::testing::TempDir::new("combine-guard");
+        let run = compiled(&dir, &source);
+        let code = |original: &str| {
+            let choice = chosen.iter().find(|one| one.mutant.original == original);
+            run(choice.expect("each operator has a site").number)
+        };
+        assert_eq!(run(0), Some(45), "5 isn't below 5");
+        assert_eq!(code("<"), Some(35), "but it is at most 5");
+        assert_eq!(code("&&"), Some(35), "either is enough");
+        assert_eq!(code("=="), Some(45), "neither holds");
+    }
+
+    /// The unchanged run says how often it reached a switch, and the chosen mutant's ends the
+    /// process once it is reached too often.
+    #[test]
+    fn a_switch_reached_too_often_ends_the_process() {
+        let text = "\
+fn main() {
+    let mut at: i64 = 1;
+    while at < 100 { at = at + 2; }
+}
+";
+        let found = mutants::mutants("src/main.rs", text);
+        let chosen = chosen(text, &found);
+        let number = |original: &str| {
+            let choice = chosen.iter().find(|one| one.mutant.original == original);
+            choice.expect("it has a mutant").number
+        };
+        let mut source = expand(text, &chosen).text;
+        source.push_str(&module(u32::try_from(chosen.len()).expect("few mutants")));
+        let dir = crate::testing::TempDir::new("combine-turns");
+        dir.write("a.rs", &source);
+        let program = dir.path().join("a");
+        let mut compiler = std::process::Command::new("rustc");
+        compiler.args(["--edition", "2024", "-Adead_code", "-o"]);
+        let built = compiler.arg(&program).arg(dir.path().join("a.rs")).status();
+        assert!(built.is_ok_and(|status| status.success()));
+        let run = |variables: &[(&str, &str)]| {
+            let mut command = std::process::Command::new(&program);
+            let output = command.envs(variables.iter().copied()).output();
+            let output = output.expect("it was just built");
+            let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+            (output.status.success(), errors.contains(ENDLESS))
+        };
+        let reach = dir.path().join("reach");
+        assert_eq!(run(&[(REACH, &reach.to_string_lossy())]), (true, false));
+        let counts = reached(&std::fs::read_to_string(&reach).unwrap_or_default());
+        assert_eq!(
+            counts.get(&number("+")),
+            Some(&32),
+            "50 turns, as they double"
+        );
+        let backwards = number("+").to_string();
+        let once_more = number("<").to_string();
+        let with = |mutant| run(&[(VARIABLE, mutant), (TURNS, "1000")]);
+        assert_eq!(with(&backwards), (false, true), "it never gets to 100");
+        assert_eq!(with(&once_more), (true, false), "it ends as before");
     }
 }

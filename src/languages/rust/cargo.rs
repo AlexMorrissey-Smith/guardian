@@ -9,7 +9,7 @@
 //!
 //! R3 exception: a short-lived tool, which allocates what each command needs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -24,6 +24,8 @@ const TARGET: &str = "target";
 const IR_TARGET: &str = "ir-target";
 /// Those for stack bounds: with LTO, every dependency is built differently.
 const STACK_TARGET: &str = "stack-target";
+/// Mutation testing's build of the unchanged tests, which each of its copies starts from.
+pub const MUTATION_CACHE: &str = ".guardian/rust/mutate-target";
 /// Where mutation testing goes, when the builds go elsewhere.
 const MUTATION_HOME: &str = "mutation";
 /// Where a workspace with no `Cargo.lock` is copied to.
@@ -40,10 +42,14 @@ pub struct Package {
     pub name: String,
     /// It has a `[lints]` table, or `lints.workspace = true`: its own Clippy levels.
     pub has_own_lints: bool,
+    /// A target has `harness = false`: a test program of the package's own.
+    pub has_own_harness: bool,
     /// Its `Cargo.toml`, from the workspace's root.
     pub manifest: PathBuf,
     /// What it compiles to that holds its code: its library, binaries and test targets.
     pub targets: Vec<Target>,
+    /// The other members that it depends on by path, for its tests and build script too.
+    pub needs: Vec<String>,
 }
 
 /// One of a package's targets.
@@ -168,6 +174,24 @@ pub fn own_target(project_root: &Path, name: &str) -> Result<PathBuf, String> {
     own_target_in(builds_elsewhere(), project_root, name)
 }
 
+/// Every build that guardian makes for itself, there or not. Each can go: the next command that
+/// needs it makes it again.
+pub fn own_builds(project_root: &Path, build_root: &Path) -> Result<Vec<PathBuf>, String> {
+    assert!(build_root.starts_with(project_root));
+    let names = [
+        TARGET,
+        IR_TARGET,
+        STACK_TARGET,
+        super::fuzz::TARGET,
+        super::fuzz::GUIDED_TARGET,
+    ];
+    let builds = names.iter().map(|name| own_target(project_root, name));
+    let mut builds = builds.collect::<Result<Vec<PathBuf>, String>>()?;
+    builds.push(mutation_home(build_root)?.join(MUTATION_CACHE));
+    assert_eq!(builds.len(), names.len() + 1);
+    Ok(builds)
+}
+
 fn builds_elsewhere() -> Option<PathBuf> {
     let elsewhere = std::env::var_os(BUILDS_VARIABLE).filter(|path| !path.is_empty());
     elsewhere.map(PathBuf::from)
@@ -256,11 +280,13 @@ pub fn workspace(build_root: &Path) -> Result<Workspace, String> {
             .as_str()
             .ok_or("cargo metadata gave no workspace root")?,
     );
-    let packages = metadata["packages"]
+    let listed = metadata["packages"]
         .as_array()
-        .ok_or("cargo metadata gave no packages")?
+        .ok_or("cargo metadata gave no packages")?;
+    let folders = member_folders(listed);
+    let packages = listed
         .iter()
-        .map(|package_value| package(package_value, &root))
+        .map(|package_value| package(package_value, &root, &folders))
         .collect::<Result<Vec<Package>, String>>()?;
     let outside = outside(&metadata, &root);
     let target_directory = metadata["target_directory"]
@@ -292,16 +318,59 @@ fn outside(metadata: &serde_json::Value, root: &Path) -> Vec<PathBuf> {
     found.into_iter().collect()
 }
 
-fn package(value: &serde_json::Value, root: &Path) -> Result<Package, String> {
+/// The name of the package in each member's folder.
+fn member_folders(listed: &[serde_json::Value]) -> BTreeMap<PathBuf, String> {
+    let folders = listed.iter().filter_map(|value| {
+        let manifest = Path::new(value["manifest_path"].as_str()?);
+        let name = value["name"].as_str()?;
+        Some((manifest.parent()?.to_path_buf(), name.to_owned()))
+    });
+    let folders: BTreeMap<PathBuf, String> = folders.collect();
+    assert!(folders.len() <= listed.len());
+    assert!(folders.values().all(|name| !name.is_empty()));
+    folders
+}
+
+/// The members that a package depends on, by the folders its dependencies name.
+fn needs(value: &serde_json::Value, folders: &BTreeMap<PathBuf, String>) -> Vec<String> {
+    let listed = value["dependencies"].as_array();
+    let paths = listed.into_iter().flatten().filter_map(|dependency| {
+        let path = dependency["path"].as_str()?;
+        folders.get(Path::new(path)).cloned()
+    });
+    let found: BTreeSet<String> = paths.collect();
+    assert!(found.len() <= folders.len());
+    assert!(found.len() <= listed.map_or(0, Vec::len));
+    found.into_iter().collect()
+}
+
+/// Whether any target of a manifest that tests run says `harness = false`.
+fn has_own_harness(manifest: &toml::Table) -> bool {
+    let is_own =
+        |target: &toml::Value| target.get("harness").and_then(toml::Value::as_bool) == Some(false);
+    let library = manifest.get("lib").into_iter();
+    let listed = ["bin", "test"].into_iter();
+    let listed = listed.filter_map(|kind| manifest.get(kind)?.as_array());
+    library.chain(listed.flatten()).any(is_own)
+}
+
+fn package(
+    value: &serde_json::Value,
+    root: &Path,
+    folders: &BTreeMap<PathBuf, String>,
+) -> Result<Package, String> {
     let name = value["name"].as_str().ok_or("a package with no name")?;
     let manifest = value["manifest_path"]
         .as_str()
         .ok_or("a package with no manifest")?;
     let path = Path::new(manifest);
     let listed = value["targets"].as_array().map_or(&[][..], Vec::as_slice);
+    let read = read_manifest(path)?;
     Ok(Package {
         name: name.to_owned(),
-        has_own_lints: read_manifest(path)?.contains_key("lints"),
+        has_own_lints: read.contains_key("lints"),
+        has_own_harness: has_own_harness(&read),
+        needs: needs(value, folders),
         manifest: path.strip_prefix(root).unwrap_or(path).to_path_buf(),
         targets: listed.iter().filter_map(target).collect(),
     })
@@ -324,6 +393,20 @@ pub fn target(value: &serde_json::Value) -> Option<Target> {
         name: value["name"].as_str()?.to_owned(),
         root: PathBuf::from(value["src_path"].as_str().unwrap_or_default()),
     })
+}
+
+/// The compiler that this folder gets, which a `rust-toolchain.toml` can choose.
+pub fn compiler_version(build_root: &Path) -> String {
+    assert!(build_root.is_dir());
+    let mut command = Command::new("rustc");
+    command.arg("-vV").current_dir(build_root);
+    match crate::process::output(&mut command) {
+        Ok(output) => String::from_utf8_lossy(&output.stdout).into_owned(),
+        Err(error) => {
+            eprintln!("guardian: rustc -vV: {error}");
+            String::new()
+        }
+    }
 }
 
 pub fn read_manifest(path: &Path) -> Result<toml::Table, String> {
@@ -417,6 +500,34 @@ fn remove_others(destination: &Path, files: &BTreeSet<&str>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dependency by path on another member counts, and one from elsewhere doesn't.
+    #[test]
+    fn members_that_a_package_needs_are_found() {
+        let listed = serde_json::json!([
+            {"name": "a", "manifest_path": "/w/a/Cargo.toml", "dependencies": [
+                {"name": "b", "path": "/w/b"}, {"name": "b", "path": "/w/b", "kind": "dev"},
+                {"name": "far", "path": "/far"}, {"name": "serde"}]},
+            {"name": "b", "manifest_path": "/w/b/Cargo.toml", "dependencies": []},
+        ]);
+        let listed = listed.as_array().expect("it is a list");
+        let folders = member_folders(listed);
+        assert_eq!(needs(&listed[0], &folders), ["b"]);
+        assert_eq!(needs(&listed[1], &folders), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_harness_of_its_own_is_found() {
+        let is_own = |text: &str| has_own_harness(&text.parse().expect("it is TOML"));
+        assert!(is_own(
+            "[[test]]\nname = \"a\"\n[[test]]\nname = \"b\"\nharness = false\n"
+        ));
+        assert!(is_own("[lib]\nharness = false\n"));
+        assert!(!is_own(
+            "[[test]]\nharness = true\n[[bench]]\nharness = false\n"
+        ));
+        assert!(!is_own("[package]\nname = \"a\"\n"));
+    }
 
     #[test]
     fn builds_can_go_to_another_disk() {
