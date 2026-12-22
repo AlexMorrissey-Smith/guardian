@@ -37,11 +37,12 @@ use std::time::{Duration, Instant};
 const ROUNDS_MAX: usize = 8;
 /// A test this many times slower than unchanged may hang; it is given longer to be sure.
 const FACTOR: u32 = 10;
-/// The shortest limit on one test: the workers share the machine.
-const LIMIT_MIN: Duration = Duration::from_secs(10);
+/// The shortest limit on one test, as Zig's is: a mutant that hangs holds a worker for this and
+/// `SURE_MIN`, so on a large project they are most of the wait.
+const LIMIT_MIN: Duration = Duration::from_secs(3);
 /// How much longer a test that ran out of time is given, to be sure it hangs.
 const SURE_FACTOR: u32 = 30;
-const SURE_MIN: Duration = Duration::from_secs(30);
+const SURE_MIN: Duration = Duration::from_secs(10);
 /// The limit on a test's unchanged run.
 const BASELINE_LIMIT: Duration = Duration::from_mins(10);
 

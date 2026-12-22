@@ -410,6 +410,62 @@ fn stop_hook_reads_ignored_folders() {
     assert!(stderr(&blocked).contains(error), "{}", stderr(&blocked));
 }
 
+/// `scope` says what is checked and left out, `--files` names each file, and a language that
+/// the build isn't in fails it, and `check` too, which would otherwise test nothing and pass.
+#[test]
+fn scope_shows_what_is_checked_and_what_looks_wrong() {
+    let repo = Repo::new("scope");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nedition = \"2024\"\n",
+    );
+    repo.write("src/lib.rs", "pub mod a;\n");
+    repo.write("src/a.rs", "pub const A: u8 = 1;\n");
+    repo.write("samples/bad.rs", "pub const B: u8 = 1;\n");
+    repo.write("guardian.toml", "ignore = [\"samples\"]\n");
+    repo.commit();
+    let right = repo.guardian(&["scope"]);
+    let text = stdout(&right);
+    assert!(right.status.success(), "{text}{}", stderr(&right));
+    for expected in [
+        "languages: rust (from the build file at the root)",
+        "checked: 2 file(s)\n  src/ 2\n",
+        "left out: 1 file(s), `ignore` names samples/",
+        "the commit that opted in to guardian",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(!text.contains("looks wrong"), "{text}");
+    assert!(stdout(&repo.guardian(&["scope", "--files"])).contains("  src/a.rs\n"));
+
+    repo.write("guardian.toml", "languages = [\"zig\"]\n");
+    let wrong = repo.guardian(&["scope"]);
+    assert_eq!(wrong.status.code(), Some(1), "{}", stdout(&wrong));
+    assert!(stdout(&wrong).contains("this is a rust build"));
+    let first = repo.guardian(&["check"]);
+    assert_eq!(first.status.code(), Some(1), "{}", stderr(&first));
+    assert!(stderr(&first).contains("the first check here"));
+    let report = check_report(&repo);
+    assert!(
+        report.contains("scope: fail: this is a rust build"),
+        "{report}"
+    );
+    assert!(!stderr(&repo.guardian(&["check"])).contains("the first check here"));
+}
+
+/// Committing what failed the first check doesn't take it out of the next one.
+#[test]
+fn a_failed_first_check_keeps_its_base() {
+    let repo = Repo::new("failed-base");
+    repo.write("src/a.zig", "const a = 1;\n");
+    repo.commit();
+    repo.write("src/a.zig", "// TODO: unfinished\n");
+    assert_eq!(repo.guardian(&["check"]).status.code(), Some(1));
+    repo.commit();
+    let again = repo.guardian(&["check"]);
+    assert_eq!(again.status.code(), Some(1), "{}", check_report(&repo));
+}
+
 /// `check` fails on a rule broken in changed code, and says so in its report.
 #[test]
 fn check_fails_on_changed_lines_that_break_rules() {

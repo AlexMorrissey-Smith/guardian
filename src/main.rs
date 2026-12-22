@@ -7,7 +7,7 @@
 //! needs, and the operating system takes it all back when it exits.
 
 use guardian::registry::{self, Language};
-use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, triage};
+use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, scope, triage};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -19,6 +19,9 @@ usage: guardian <command> [options]
   hooks [--install]
            Shows the Claude Code hooks guardian needs in your user settings; --install adds
            them, keeping everything else, after backing the file up.
+  scope [--files]
+           What would be checked: the languages, builds and folders, what is left out and
+           why, and what looks wrong. Fails when something does. --files lists every file.
   lint [--advice] [--changed[=<ref>]] [<path>...]
            The rules, per file. --advice adds the suggestions. --changed keeps only
            lines changed since <ref> (default HEAD) and untracked files, with no baseline.
@@ -65,6 +68,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
     let registry = registry::load().map_err(|error| error.to_string())?;
     match arguments.split_first() {
         Some((command, rest)) if command == "lint" => lint::command(&registry, rest),
+        Some((command, rest)) if command == "scope" => scope::command(rest),
         Some((command, rest)) if command == "baseline" => lint::baseline_command(&registry, rest),
         Some((command, rest)) if command == "check" => check::command(&registry, rest),
         Some((command, rest)) if command == "report" => triage::command(&registry, rest),

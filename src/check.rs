@@ -11,7 +11,8 @@
 //!
 //! It writes `REPORT`: the commit, a fingerprint of the working tree, and each step's result.
 //! The base is the commit of the last check that passed, which a failed or stopped one passes
-//! on, else the first commit. So each run covers what changed since the last one that passed.
+//! on; [`crate::base`] says what it is before any has. So each run covers what changed since
+//! the last one that passed.
 //! The Stop hook reads the report. A check that is stopped writes what it has, marked
 //! `INCOMPLETE`, which is no pass.
 //!
@@ -20,6 +21,7 @@
 
 mod rust;
 
+use crate::base::Base;
 use crate::fuzz::{Fuzzed, RUNS_DEFAULT};
 use crate::git::{self, Fingerprint};
 use crate::languages;
@@ -29,6 +31,7 @@ use crate::progress::{self, Step};
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
+use crate::scope::BuildKeys;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 
@@ -64,12 +67,12 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     }
     let base = match base_option {
         Some(base) => base,
-        None => default_base(&project.root),
+        None => default_base(&project.root).commit,
     };
     eprintln!("guardian: checking changes since {base}");
     let wanted = project.languages()?;
     let build_root = project.build_root(&cwd, &wanted);
-    let last_pass = read_report(&project.root).and_then(|report| report.last_pass);
+    let last_pass = last_pass_or_scope(&project, &cwd)?;
     let started = std::time::Instant::now();
     let _watch = progress::Watch::begin(&project.root)?;
     let mut report = Report {
@@ -92,7 +95,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let (main_passed, mut steps) = checked.run()?;
     let others = other_builds(registry, &project, &wanted, &build_root, &base, &mut steps)?;
 
-    let passed = main_passed && others;
+    let passed = main_passed && others && has_right_language(&build_root, &wanted, &mut steps);
     report.passed = passed;
     // The commit and fingerprint stay those of the start: an edit made since isn't checked.
     if passed {
@@ -109,6 +112,30 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The commit of the last check that passed. Before the first check, says what it will cover, so
+/// that a wrong setting is seen before the wait.
+fn last_pass_or_scope(project: &Project, cwd: &Path) -> Result<Option<String>, String> {
+    assert!(cwd.starts_with(&project.root), "check runs in the project");
+    if let Some(previous) = read_report(&project.root) {
+        return Ok(previous.last_pass);
+    }
+    let (scope, _) = crate::scope::describe(project, cwd, false)?;
+    eprintln!("guardian: the first check here, so this is what it covers\n\n{scope}");
+    Ok(None)
+}
+
+/// False when the build is in a language that wasn't chosen: then every step says it was
+/// skipped, which must not look like a pass.
+fn has_right_language(build_root: &Path, wanted: &[Language], steps: &mut String) -> bool {
+    assert!(!steps.is_empty(), "every step said how it went");
+    let Some(reason) = crate::scope::mismatch(build_root, wanted) else {
+        return true;
+    };
+    append(steps, format_args!("scope: fail: {reason}\n"));
+    eprintln!("guardian: {reason}");
+    false
 }
 
 /// What the steps of the main build are run on.
@@ -347,7 +374,8 @@ fn other_builds(
 ) -> Result<bool, String> {
     let changed = git::changed(&project.root, base, &[".".to_owned()])?;
     let main_language = languages::language_of_build(main_root, wanted);
-    let main = main_language.map(|language| (build_key(main_root, language), language));
+    let mut keys = BuildKeys::default();
+    let main = main_language.map(|language| keys.of(main_root, language));
     let mut builds: Vec<(std::path::PathBuf, Language)> = Vec::new();
     for path in changed.keys() {
         let Some(language) = languages::detect(path).filter(|found| wanted.contains(found)) else {
@@ -364,7 +392,7 @@ fn other_builds(
         if languages::language_of_build(&root, &[language]) != Some(language) {
             continue;
         }
-        let key = (build_key(&root, language), language);
+        let key = keys.of(&root, language);
         if main.as_ref() != Some(&key) && !builds.contains(&key) {
             builds.push(key);
         }
@@ -392,16 +420,6 @@ fn other_builds(
         };
     }
     Ok(passed)
-}
-
-/// Where a build is: a Cargo workspace by its root, so its members count once.
-fn build_key(root: &Path, language: Language) -> std::path::PathBuf {
-    match language {
-        Language::Zig => root.to_path_buf(),
-        Language::Rust => {
-            cargo::workspace(root).map_or_else(|_| root.to_path_buf(), |found| found.root)
-        }
-    }
 }
 
 /// True when the build takes `-Doptimize`, as `b.standardOptimizeOption` with no preferred
@@ -708,19 +726,12 @@ fn tail(output: &str) -> String {
     text
 }
 
-/// The commit of the last check that passed, else the first commit, else the empty tree.
-pub fn default_base(root: &Path) -> String {
-    if let Some(commit) = read_report(root).and_then(|report| report.last_pass) {
-        let name = format!("{commit}^{{commit}}");
-        if git::run(root, &["cat-file", "-e", &name]).is_ok() {
-            return commit;
-        }
-    }
-    let roots = git::run(root, &["rev-list", "--max-parents=0", "HEAD"]).unwrap_or_default();
-    roots
-        .lines()
-        .next()
-        .map_or_else(|| git::EMPTY_TREE.to_owned(), str::to_owned)
+/// What to compare with when no base is given ([`crate::base::choose`]).
+pub fn default_base(root: &Path) -> Base {
+    let last_pass = read_report(root).and_then(|report| report.last_pass);
+    let text = std::fs::read_to_string(root.join(REPORT)).unwrap_or_default();
+    let compared = text.lines().find_map(|line| line.strip_prefix("base: "));
+    crate::base::choose(root, last_pass, compared.map(str::to_owned))
 }
 
 impl Report {

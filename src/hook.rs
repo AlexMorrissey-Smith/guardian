@@ -305,7 +305,7 @@ fn stop(cwd: &Path) -> ExitCode {
     }
     let failed = report.as_ref().is_some_and(|report| !report.passed);
     let since = report.map_or_else(
-        || check::default_base(&project.root),
+        || check::default_base(&project.root).commit,
         |report| report.commit,
     );
     let mut changed = check::changed_sources(&project.root, &since, &wanted);

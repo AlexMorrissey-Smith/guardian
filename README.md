@@ -32,6 +32,7 @@ cargo install --path .
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `guardian init <zig\|rust> [dir] [--no-check] [--no-git]`              | A new project, or guardian added to one: AGENTS.md, the build files, a starter program, CLAUDE.md and the pre-commit hook. Existing files are kept                                                                                                                                                                                                                                                |
 | `guardian hooks [--install]`                                           | Shows the Claude Code hooks for your user settings; `--install` adds them, keeping everything else                                                                                                                                                                                                                                                                                                |
+| `guardian scope [--files]`                                             | What would be checked: languages, builds and folders, what is left out and why, and what looks wrong, which fails it. The first `check` prints it too |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`                 | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                                                                                                                             |
 | `guardian baseline [path...]`                                          | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                                                                                                                                        |
 | `guardian check [--base=ref]`                                          | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
@@ -123,7 +124,7 @@ The report, the score, accepted mutants and kept results are the same as Zig's. 
 - **Only its own package's tests** run, not those of packages that use it.
 - **The copies have no `.git`.** The unchanged tests run in one first, so a test that needs the project's own folder stops the run with a message, instead of seeming to catch every mutant.
 - **Nothing of the project's changes.** The copies start as clones of `.guardian/rust/mutate-target`, which holds one build of the tests; `GUARDIAN_BUILD_DIR` moves both. A path in a manifest that leaves the workspace is written out in full in the copy.
-- **Hangs.** Tests that take 10 times as long as unchanged, and at least 10 seconds, count as hung. The build isn't counted.
+- **Hangs.** In the shared build, a test that takes 10 times as long as unchanged, and at least 3 seconds, runs once more with 30 times as long, and at least 10 seconds; if that runs out too, it hung. For a mutant built by itself, the limit is 10 times the whole test run, and at least 10 seconds. The build isn't counted.
 - **Kinds.** `<` and `<=`, `>` and `>=`, `==` and `!=`, `&&` and `||`, `+` and `-`, `0` and `1`, and the whole body of a function that returns `bool` or nothing. Zig has more.
 - **Left out:** test code, `const` and `static` items, the arguments of macros, build scripts, examples, benchmarks, and modules that only a `#[cfg(test)] mod` declares.
 - **Kept results** hold until any file of the workspace changes.
@@ -178,6 +179,14 @@ Nothing of the project's changes. With a `Cargo.lock`, every command passes `--l
 guardian's own builds are gigabytes, so on a slow disk, such as a USB drive, `check` mostly waits for it. `GUARDIAN_BUILD_DIR=/a/folder/elsewhere` puts them there, in a folder for each project, with mutation testing's copies: on guardian's own code that step took 189 s on a USB drive and 32 s like this. `CARGO_TARGET_DIR` does the same for the project's own builds.
 
 In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
+
+### What the first check covers
+
+Run `guardian scope` before anything else in a project. It shows the languages and where they were chosen, each build, how many files are checked in each folder, what is left out and why, files that no build reaches, and what `check` will compare with. What git ignores isn't listed.
+
+It fails when something looks wrong: a build in a language that isn't chosen, a chosen language with no files, an `ignore` folder with no source, or no build at all. `check` fails on the first of these, since it would test nothing.
+
+`check` covers what changed since the last one that passed. Before any has, it compares with where the branch left the main one; on the main branch, with the commit that added `guardian.toml` or guardian's AGENTS.md; else with `HEAD`. A check that fails keeps its base for the next. So the first check of an old project doesn't lint and mutate all of its history: `guardian lint` and `guardian mutate` do that, and `--base=<ref>` chooses another commit.
 
 ### Opting a project in
 

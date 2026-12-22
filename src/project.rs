@@ -160,6 +160,20 @@ impl Project {
         Ok(paths)
     }
 
+    /// Every file of the project, whatever it holds: what git tracks or would, else all but
+    /// build outputs. In order, each once.
+    pub fn files(&self) -> Result<Vec<String>, String> {
+        let everywhere = ".".to_owned();
+        let mut files = if self.git {
+            self.listed(&everywhere)?
+        } else {
+            self.walk(std::slice::from_ref(&everywhere))?
+        };
+        files.sort();
+        files.dedup(); // One with a conflict is listed for each side.
+        Ok(files)
+    }
+
     /// Tracked and untracked files under the pathspec, minus ignored ones.
     fn listed(&self, pathspec: &str) -> Result<Vec<String>, String> {
         let arguments = [

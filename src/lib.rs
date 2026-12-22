@@ -5,6 +5,7 @@
 pub mod agents;
 pub mod approved;
 pub mod audit;
+pub mod base;
 pub mod baseline;
 pub mod callgraph;
 pub mod check;
@@ -26,6 +27,7 @@ pub mod project;
 pub mod reach;
 pub mod registry;
 pub mod report;
+pub mod scope;
 #[cfg(test)]
 mod testing;
 pub mod triage;
