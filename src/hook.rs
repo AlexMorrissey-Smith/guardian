@@ -292,9 +292,9 @@ fn stop(cwd: &Path) -> ExitCode {
     let Some(project) = Project::opted_in(cwd).filter(|project| project.git) else {
         return ExitCode::SUCCESS;
     };
-    let wanted = match project.languages() {
-        Ok(wanted) => wanted,
-        Err(error) => return block(&format!("guardian: {error}\n")),
+    let (wanted, ignored) = match (project.languages(), crate::config::ignored(&project.root)) {
+        (Ok(wanted), Ok(ignored)) => (wanted, ignored),
+        (Err(error), _) | (_, Err(error)) => return block(&format!("guardian: {error}\n")),
     };
     crate::mutate::remove_leftovers(&project.build_root(cwd, &wanted));
     let report = check::read_report(&project.root);
@@ -309,7 +309,11 @@ fn stop(cwd: &Path) -> ExitCode {
         |report| report.commit,
     );
     let mut changed = check::changed_sources(&project.root, &since, &wanted);
-    changed.retain(|path| project.is_ignored(path) == Ok(false));
+    changed.retain(|path| {
+        !ignored
+            .iter()
+            .any(|folder| path.starts_with(folder.as_str()))
+    });
     if changed.is_empty() && !failed {
         return ExitCode::SUCCESS;
     }

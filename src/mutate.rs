@@ -272,7 +272,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
                     .to_owned(),
             );
         };
-        paths = changed.keys().cloned().collect();
+        paths = changed_paths(&project, changed)?;
     }
     let language = languages::language_for(&project, &build_root, languages::Step::Mutation)?;
     let targets = targets(&project, &build_root, language, &paths, changed.as_ref())?;
@@ -339,6 +339,21 @@ fn seeds_from(seed: u32) -> [u32; 2] {
 pub fn default_workers() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     (cores * 2 / 3).clamp(1, WORKERS_DEFAULT_MAX)
+}
+
+/// The changed files to mutate when none is named: those outside the folders in `ignore`.
+pub fn changed_paths(
+    project: &Project,
+    changed: &std::collections::BTreeMap<String, ChangedLines>,
+) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for path in changed.keys() {
+        if !project.is_ignored(path)? {
+            paths.push(path.clone());
+        }
+    }
+    assert!(paths.len() <= changed.len(), "paths are only left out");
+    Ok(paths)
 }
 
 /// The files to mutate, and their mutants. With `changed`, only mutants in functions that

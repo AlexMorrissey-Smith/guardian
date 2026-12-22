@@ -84,7 +84,7 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
     recheck = "all"
     ```
 
-- **Only product code.** `check` and `mutate --changed` leave out files that only tests use: files with tests and nothing `pub`, and files that are only imported from test code (a test, or a declaration named `test*`, such as `pub const testing = @import("samples.zig")`). The root of a module the build compiles always counts as product code. A file named on the command line is mutated whatever it is.
+- **Only product code.** `check` and `mutate --changed` leave out the folders in `ignore`, and files that only tests use: files with tests and nothing `pub`, and files that are only imported from test code (a test, or a declaration named `test*`, such as `pub const testing = @import("samples.zig")`). The root of a module the build compiles always counts as product code. A file named on the command line is mutated whatever it is.
 - **Kinds.** Comparisons, `and`/`or`, `+ - * /`, `+=`/`-=`, `@max`/`@min`, `true`/`false`, `0`/`1`, a `!` taken out of a condition, an `if`'s whole condition replaced with `true` or `false`, and statements taken out: assignments, calls and early `if (...) return`. Also:
     - a function's body replaced with a plain value of its return type: `return 0;` and `return 1;`, `true` and `false`, `null`, `&.{}` for a slice, nothing for `void`, and `error.GuardianMutant` for an inferred error set;
     - what `orelse` or `catch` does replaced with `unreachable`, and what an `errdefer` does taken out;
@@ -188,7 +188,7 @@ In a repository with both languages, `check` runs the build at the working direc
 
 Either one says which languages to check: `languages = ["zig", "rust"]` in `guardian.toml`, or else the first line of AGENTS.md. When neither does, guardian checks Rust in a project with a `Cargo.toml` and no `build.zig`, and Zig in any other: `.rs` files in a Zig project that didn't name Rust are left alone. A Rust file that can't be parsed, as while it is half-written, gets a note and only the checks that need no syntax tree (R11, R20 and exceptions); the note doesn't fail `lint` or block the edit hook.
 
-Sources that break the rules on purpose, such as test fixtures, can be left out with `ignore = ["tests/fixtures"]` in `guardian.toml`: root-relative folders that `lint`, `lint --changed`, `check` and the hooks pass over. A file in one is still linted when it is named, and a build in one isn't tested.
+Sources that break the rules on purpose, such as test fixtures, can be left out with `ignore = ["tests/fixtures"]` in `guardian.toml`: root-relative folders that `lint`, `lint --changed`, `mutate --changed`, `check` and the hooks pass over. `check` doesn't mutate what changed in one, and doesn't test a build in one. A file in one is still linted or mutated when it is named.
 
 ### Claude Code hooks
 

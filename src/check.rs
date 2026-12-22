@@ -594,7 +594,7 @@ fn mutate_changed(
             }
         };
     let changed = crate::git::changed(&project.root, base, &[".".to_owned()])?;
-    let paths: Vec<String> = changed.keys().cloned().collect();
+    let paths = crate::mutate::changed_paths(project, &changed)?;
     let targets = crate::mutate::targets(project, build_root, language, &paths, Some(&changed))?;
     if targets.iter().all(|target| target.mutants.is_empty()) {
         steps.push_str("mutate: nothing changed to mutate\n");

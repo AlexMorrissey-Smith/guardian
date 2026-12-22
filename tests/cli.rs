@@ -389,6 +389,27 @@ fn stop_hook_wants_a_passing_check() {
     );
 }
 
+/// The Stop hook passes over changes in the folders in `ignore`, and blocks with the error when
+/// the setting can't be read.
+#[test]
+fn stop_hook_reads_ignored_folders() {
+    let repo = Repo::new("stop-hook-ignore");
+    repo.write("guardian.toml", "ignore = [\"examples\"]\n");
+    repo.commit();
+    let stop = serde_json::json!({ "hook_event_name": "Stop", "cwd": repo.path });
+    repo.write("examples/a.zig", "const a = 1;\n");
+    let passed = repo.hook(&stop);
+    assert!(passed.status.success(), "{}", stderr(&passed));
+    assert_eq!(stdout(&passed), "");
+
+    repo.write("src/a.zig", "const a = 1;\n");
+    repo.write("guardian.toml", "ignore = \"examples\"\n");
+    let blocked = repo.hook(&stop);
+    assert_eq!(blocked.status.code(), Some(2), "{}", stdout(&blocked));
+    let error = "guardian: guardian.toml: `ignore` must be a list of folders";
+    assert!(stderr(&blocked).contains(error), "{}", stderr(&blocked));
+}
+
 /// `check` fails on a rule broken in changed code, and says so in its report.
 #[test]
 fn check_fails_on_changed_lines_that_break_rules() {
@@ -1571,6 +1592,100 @@ fn lint_leaves_ignored_folders_out() {
         "{}",
         stdout(&named)
     );
+}
+
+/// A Zig project whose `ignore` names `examples`, a package of its own that the project's tests
+/// never build.
+fn repo_with_ignored_package(name: &str) -> Repo {
+    let repo = Repo::new(name);
+    repo.write("guardian.toml", "ignore = [\"examples\"]\n");
+    repo.write(".gitignore", ".zig-cache/\nzig-out/\n.guardian/\n");
+    let build = "const std = @import(\"std\");\n\
+         pub fn build(b: *std.Build) void {\n\
+         \x20   const tests = b.addTest(.{ .root_module = b.createModule(.{\n\
+         \x20       .root_source_file = b.path(\"src/root.zig\"),\n\
+         \x20       .target = b.standardTargetOptions(.{}),\n\
+         \x20       .optimize = b.standardOptimizeOption(.{}),\n\
+         \x20   }) });\n\
+         \x20   b.step(\"test\", \"Run the tests\").dependOn(&b.addRunArtifact(tests).step);\n\
+         }\n";
+    repo.write("build.zig", build);
+    repo.write("examples/build.zig", build);
+    write_limits(&repo, "src/root.zig", 10);
+    write_limits(&repo, "examples/src/root.zig", 10);
+    repo.commit();
+    repo
+}
+
+/// Writes a Zig file with a function that keeps a number to `limit`, and a test of it.
+fn write_limits(repo: &Repo, path: &str, limit: u32) {
+    let text = format!(
+        "const std = @import(\"std\");\n\n\
+         pub fn clamp(x: u32) u32 {{\n    if (x > {limit}) return {limit};\n    return x;\n}}\n\n\
+         test \"clamp\" {{\n    try std.testing.expect(clamp({}) == {limit});\n    \
+         try std.testing.expect(clamp(3) == 3);\n}}\n",
+        limit + 1
+    );
+    repo.write(path, &text);
+}
+
+/// `check` mutates what changed outside the folders in `ignore`, and nothing in them.
+#[test]
+fn check_mutates_nothing_in_ignored_folders() {
+    if !has("zig") {
+        return;
+    }
+    let repo = repo_with_ignored_package("check-ignore");
+    write_limits(&repo, "src/root.zig", 20);
+    write_limits(&repo, "examples/src/root.zig", 20);
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    assert!(report.contains("mutate src/root.zig: "), "{report}");
+    assert!(!report.contains("examples/"), "{report}");
+}
+
+/// With changes only in the folders in `ignore`, `check` has nothing to mutate, and passes.
+#[test]
+fn check_passes_when_only_ignored_folders_changed() {
+    if !has("zig") {
+        return;
+    }
+    let repo = repo_with_ignored_package("check-ignore-only");
+    write_limits(&repo, "examples/src/root.zig", 20);
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    assert!(
+        report.contains("mutate: nothing changed to mutate\n"),
+        "{report}"
+    );
+}
+
+/// `mutate --changed` leaves out the folders in `ignore`, but a file in one that is named is
+/// still mutated.
+#[test]
+fn mutate_leaves_ignored_folders_out() {
+    if !has("zig") {
+        return;
+    }
+    let repo = repo_with_ignored_package("mutate-ignore");
+    write_limits(&repo, "src/root.zig", 20);
+    write_limits(&repo, "examples/src/root.zig", 20);
+    let changed = repo.guardian(&["mutate", "--changed", "--workers", "2"]);
+    assert!(changed.status.success(), "{}", stderr(&changed));
+    let report = stdout(&changed);
+    assert!(report.contains("mutate src/root.zig: "), "{report}");
+    assert!(!report.contains("examples/"), "{report}");
+
+    let path = "examples/src/root.zig";
+    for arguments in [&["mutate", path][..], &["mutate", "--changed", path]] {
+        let named = repo.guardian(arguments);
+        assert!(named.status.success(), "{}", stderr(&named));
+        let mutated = stdout(&named);
+        assert!(mutated.contains(&format!("mutate {path}: ")), "{mutated}");
+        assert!(!mutated.contains("0 of 0 caught"), "{mutated}");
+    }
 }
 
 /// The tests leave out a target marked `test = false`, as cargo-fuzz marks each fuzzer, which
