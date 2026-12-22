@@ -14,6 +14,15 @@ struct Repo {
     path: PathBuf,
 }
 
+/// guardian, without the settings of who runs these tests for where things build.
+fn guardian_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_guardian"));
+    for name in ["CARGO_TARGET_DIR", "GUARDIAN_BUILD_DIR"] {
+        command.env_remove(name);
+    }
+    command
+}
+
 impl Repo {
     fn new(name: &str) -> Repo {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -75,7 +84,7 @@ impl Repo {
     }
 
     fn guardian_with_input(&self, arguments: &[&str], input: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_guardian"))
+        let mut child = guardian_command()
             .args(arguments)
             .current_dir(&self.path)
             .stdin(Stdio::piped())
@@ -249,7 +258,8 @@ fn edit_hook_blocks_only_in_opted_in_projects() {
 }
 
 /// A Rust project is linted when it says it is Rust: its `.rs` files, at the line and column of
-/// each finding, but not what Cargo built in `target`, and not `.rs` files in a Zig project.
+/// each finding, but not what Cargo built in `target`, and not `.rs` files in a Zig project,
+/// even one with a `Cargo.toml`.
 #[test]
 fn rust_projects_are_linted_when_they_say_so() {
     let repo = Repo::new("rust-lint");
@@ -258,6 +268,7 @@ fn rust_projects_are_linted_when_they_say_so() {
     // A module may have the name of Cargo's folder; only the folder beside Cargo.toml is output.
     repo.write("src/target/mod.rs", "// TODO: finish\n");
     repo.write("target/debug/build/out.rs", "// TODO: generated\n");
+    repo.write("build.zig", "");
     let zig_only = repo.guardian(&["lint"]);
     assert!(zig_only.status.success(), "{}", stdout(&zig_only));
 
@@ -689,7 +700,7 @@ fn processes_of(folder: &Path) -> Vec<String> {
 fn stopped_by(repo: &Repo, signal: &str) -> std::process::ExitStatus {
     const WAITS_MAX: usize = 6_000;
     const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_guardian"))
+    let mut child = guardian_command()
         .args(["mutate", "--workers", "1", "src/base.zig"])
         .current_dir(&repo.path)
         .stdin(Stdio::null())
@@ -957,7 +968,7 @@ fn mutated_repo(name: &str) -> Repo {
 
 /// Runs `guardian mutate` in `app/`, and returns its report and what it said meanwhile.
 fn mutate_app(repo: &Repo, argument: &str) -> (String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_guardian"));
+    let mut command = guardian_command();
     command.args(["mutate", argument]);
     // The machine's own setting would reach the tests.
     command.env_remove("CARGO_TARGET_DIR");
@@ -1169,6 +1180,121 @@ fn callgraph_reads_rust_builds() {
     let text = String::from_utf8_lossy(&fixed.stdout).into_owned();
     assert!(!text.contains("R1"), "{text}");
     assert!(text.contains("src/lib.rs:7:1: R3 "), "{text}");
+}
+
+/// A workspace is one build: packages whose tests have the same name are told apart, one that
+/// doesn't compile hides no other, and the build can go to another disk.
+#[test]
+fn callgraph_builds_a_workspace_at_once() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("rust-callgraph-workspace");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\nbuilds/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"one\", \"two\", \"bad\"]\n",
+    );
+    for name in ["one", "two", "bad"] {
+        let manifest =
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        repo.write(&format!("{name}/Cargo.toml"), &manifest);
+        repo.write(&format!("{name}/src/lib.rs"), "pub const LIMIT: u32 = 7;\n");
+    }
+    let turns = "fn turn(n: u32) -> u32 {\n    if n == 0 { 0 } else { turn(n - 1) }\n}\n\n\
+                 #[test]\nfn turns() {\n    assert_eq!(turn(3), 0);\n}\n";
+    repo.write("one/tests/it.rs", turns);
+    repo.write("two/tests/it.rs", &format!("\n\n{turns}"));
+    repo.write(
+        "bad/src/lib.rs",
+        "pub fn broken() -> u32 {\n    \"text\"\n}\n",
+    );
+    repo.commit();
+    let builds = repo.file("builds");
+    let mut command = guardian_command();
+    command.arg("callgraph").current_dir(&repo.path);
+    let output = command.env("GUARDIAN_BUILD_DIR", &builds).output();
+    let output = output.expect("guardian runs");
+    let text = stdout(&output);
+    assert!(text.contains("one/tests/it.rs:1:1: R1 "), "{text}");
+    assert!(text.contains("two/tests/it.rs:3:1: R1 "), "{text}");
+    assert!(text.contains("callgraph doesn't cover bad (lib)"), "{text}");
+    assert!(text.contains("mismatched types"), "{text}");
+    assert!(builds.is_dir(), "it builds where it was told to");
+    assert!(!repo.file(".guardian/rust/ir-target").exists());
+}
+
+/// A Cargo project that says nothing to guardian is checked as Rust in every step.
+#[test]
+fn a_cargo_project_needs_no_settings() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "rust-unsaid",
+        "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n",
+    );
+    std::fs::remove_file(repo.file("guardian.toml")).expect("it was just written");
+    repo.commit();
+    repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(report.contains("rust-test-dev: pass"), "{report}");
+    assert!(report.contains("rust-clippy: "), "{report}");
+    assert!(!report.contains("build.zig"), "{report}");
+
+    repo.write("AGENTS.md", "# The project's own rules\n");
+    let init = repo.guardian(&["init", "rust", ".", "--no-check", "--no-git"]);
+    assert!(init.status.success(), "{}", stderr(&init));
+    let config = std::fs::read_to_string(repo.file("guardian.toml")).expect("init writes it");
+    assert!(config.contains("languages = [\"rust\"]"), "{config}");
+}
+
+/// With a nextest configuration, each test has a process of its own, and the doctests still
+/// run. A test that fails is run again by itself.
+#[test]
+fn check_uses_nextest_where_it_is_set_up() {
+    let nextest = Command::new("cargo")
+        .args(["nextest", "--version"])
+        .output();
+    if !nextest.is_ok_and(|output| output.status.success()) {
+        eprintln!("cargo-nextest isn't installed; skipping");
+        return;
+    }
+    let count = |name: &str| {
+        format!(
+            "    #[test]\n    fn {name}() {{\n        \
+             assert_eq!(super::COUNT.fetch_add(1, super::Ordering::SeqCst), 0);\n    }}\n"
+        )
+    };
+    let library = format!(
+        "use std::sync::atomic::{{AtomicU32, Ordering}};\n\n\
+         static COUNT: AtomicU32 = AtomicU32::new(0);\n\n\
+         /// ```\n/// assert_eq!(demo::next(), 0);\n/// ```\n\
+         pub fn next() -> u32 {{\n    COUNT.fetch_add(1, Ordering::SeqCst)\n}}\n\n\
+         #[cfg(test)]\nmod tests {{\n{}\n{}}}\n",
+        count("first"),
+        count("second")
+    );
+    let repo = cargo_repo("rust-nextest", &library);
+    repo.write(".config/nextest.toml", "[profile.default]\nretries = 0\n");
+    repo.commit();
+    repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(report.contains("rust-test-dev: pass"), "{report}");
+    assert!(report.contains("rust-doctest: pass"), "{report}");
+
+    let failing = library.replace(
+        "fetch_add(1, super::Ordering::SeqCst), 0)",
+        "load(super::Ordering::SeqCst), 1)",
+    );
+    repo.write("src/lib.rs", &failing);
+    repo.guardian(&["check"]);
+    let failed = check_report(&repo);
+    assert!(failed.contains("rust-test-dev: fail"), "{failed}");
+    assert!(failed.contains("demo tests::first"), "{failed}");
+    let log = std::fs::read_to_string(repo.file(".guardian/steps/rust-test-dev.log"));
+    assert!(log.is_ok_and(|log| log.contains("2 tests run: 0 passed, 2 failed")));
 }
 
 /// A thread that says how much stack it takes: its bound, down to the project's deepest

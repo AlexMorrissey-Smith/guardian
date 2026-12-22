@@ -15,11 +15,13 @@ pub mod fuzz;
 mod lexer;
 mod loops;
 pub mod mutants;
+pub mod nextest;
 pub mod programs;
 pub mod reach;
 mod sources;
 mod tested;
 mod visitor;
+pub mod wrapper;
 
 pub use lexer::{comments, nesting};
 

@@ -5,8 +5,8 @@
 //! R3 exception: a short-lived tool, which allocates what each step needs.
 
 use super::{run_command, step_name};
-use crate::languages::rust::cargo::{Build, RELEASE_SAFE};
-use crate::languages::rust::clippy;
+use crate::languages::rust::cargo::{Build, RELEASE_SAFE, TargetKind};
+use crate::languages::rust::{clippy, nextest};
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
@@ -15,26 +15,67 @@ use crate::report::{self, Show, append};
 /// target named, which runs the doctests too, and keeps out targets marked `test = false`.
 /// `--all-targets` would run those, as it did cargo-fuzz's targets, each a fuzzer that never
 /// ends. `--no-fail-fast` runs every package's tests, so one failing package hides no other's
-/// results. `label` names a build other than the main one.
+/// results. A project set up for cargo-nextest has it run the tests, and `cargo test` only the
+/// doctests, which nextest doesn't. `label` names a build other than the main one.
 pub fn tests(project: &Project, build: &Build, label: &str, steps: &mut String) -> bool {
+    run_tests(project, build, label, false, steps)
+}
+
+/// The main build's tests, when some failed beside the other steps: with nextest, only those.
+pub fn tests_again(project: &Project, build: &Build, steps: &mut String) -> bool {
+    run_tests(project, build, "", true, steps)
+}
+
+fn run_tests(
+    project: &Project,
+    build: &Build,
+    label: &str,
+    is_again: bool,
+    steps: &mut String,
+) -> bool {
     let workspace = &build.workspace;
-    let mut dev = vec!["test", "--no-fail-fast"];
-    dev.extend(workspace.scope());
-    dev.extend(workspace.locking());
-    let mut passed = cargo_step(project, build, label, "rust-test-dev", &dev, steps);
-    let safe_name = step_name("rust-test-release-safe", label);
+    let has_nextest = nextest::is_wanted(workspace);
+    let mut shared = vec!["--no-fail-fast"];
+    shared.extend(workspace.scope());
+    shared.extend(workspace.locking());
+    let mut run = |name: &str, profile: Option<&str>| {
+        let mut arguments = if has_nextest {
+            vec!["nextest", "run", "--no-tests", "pass"]
+        } else {
+            vec!["test"]
+        };
+        arguments.extend(&shared);
+        let option = if has_nextest {
+            "--cargo-profile"
+        } else {
+            "--profile"
+        };
+        arguments.extend(profile.into_iter().flat_map(|profile| [option, profile]));
+        let failed = if is_again && has_nextest {
+            let log = super::step_log(&project.root, &step_name(name, label));
+            nextest::failures(&std::fs::read_to_string(log).unwrap_or_default())
+        } else {
+            None
+        };
+        arguments.extend(failed.iter().flat_map(|failed| ["-E", failed]));
+        let passed = cargo_step(project, build, label, name, &arguments, steps);
+        if passed && failed.is_some() {
+            steps.push_str("  some failed beside the other steps, and passed by themselves\n");
+        }
+        passed
+    };
+    let mut passed = run("rust-test-dev", None);
     if workspace.has_release_safe {
-        let mut safe = dev.clone();
-        safe.extend(["--profile", RELEASE_SAFE]);
-        passed &= cargo_step(
-            project,
-            build,
-            label,
-            "rust-test-release-safe",
-            &safe,
-            steps,
-        );
-    } else {
+        passed &= run("rust-test-release-safe", Some(RELEASE_SAFE));
+    }
+    let mut targets = workspace.packages.iter().flat_map(|one| &one.targets);
+    if has_nextest && targets.any(|target| target.kind == TargetKind::Library) {
+        let mut doctests = vec!["test", "--doc"];
+        doctests.extend(&shared);
+        passed &= cargo_step(project, build, label, "rust-doctest", &doctests, steps);
+    }
+    if !workspace.has_release_safe {
+        let safe_name = step_name("rust-test-release-safe", label);
         append(
             steps,
             format_args!("{safe_name}: skipped: Cargo.toml defines no {RELEASE_SAFE} profile\n"),
@@ -105,7 +146,7 @@ fn cargo_step(
     steps: &mut String,
 ) -> bool {
     let target = match arguments.first() {
-        Some(&"test") => build.place.test_target.as_deref(),
+        Some(&("test" | "nextest")) => build.place.test_target.as_deref(),
         _ => None,
     };
     let mut command = build.command(target, arguments);

@@ -54,9 +54,9 @@ struct Mutation {
 pub struct Partial {
     pub path: PathBuf,
     pub header: String,
-    /// The steps that have finished, as the whole report would have them, in its order. Two
+    /// The steps that have finished, as the whole report would have them, in its order. Three
     /// lines of steps go on beside each other.
-    pub steps: [String; 2],
+    pub steps: [String; 3],
 }
 
 #[derive(Debug)]
@@ -354,7 +354,7 @@ pub fn report_to(path: &Path, header: String) {
         state.partial = Some(Partial {
             path: path.to_path_buf(),
             header,
-            steps: [String::new(), String::new()],
+            steps: [String::new(), String::new(), String::new()],
         });
     });
 }
@@ -498,7 +498,11 @@ mod tests {
         let text = state.partial_report(&Partial {
             path: PathBuf::new(),
             header: "commit: a\nfingerprint: b\nbase: c\n".to_owned(),
-            steps: ["test-debug: pass\n".to_owned(), String::new()],
+            steps: [
+                "test-debug: pass\n".to_owned(),
+                String::new(),
+                String::new(),
+            ],
         });
         assert!(text.contains("result: INCOMPLETE\n"), "{text}");
         assert!(text.contains("survived so far: a.zig:1"), "{text}");

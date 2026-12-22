@@ -19,7 +19,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const TARGET: &str = ".guardian/rust/fuzz-target";
+/// The name of the folder these build in.
+const TARGET: &str = "fuzz-target";
 /// What each cargo-fuzz target found: inputs that reach new code, and ones that fail.
 const FOUND: &str = ".guardian/rust/fuzz";
 /// Where cargo-fuzz keeps a project's targets.
@@ -44,7 +45,7 @@ pub fn runs(
     assert!(project_root.is_absolute());
     assert!(root.starts_with(project_root));
     let mut fuzzing = Fuzzing::default();
-    let target = project_root.join(TARGET);
+    let target = cargo::own_target(project_root, TARGET)?;
     let tests = files.iter().filter(|(_, text)| has_fuzz_test(text));
     let tests: Vec<&Path> = tests.map(|(path, _)| path.as_path()).collect();
     if configured.is_some() || !tests.is_empty() {
@@ -122,7 +123,7 @@ fn guided(
 ) -> Result<Vec<FuzzCommand>, String> {
     assert_ne!(names.len(), 0, "there is something to run");
     assert!(root.starts_with(project_root));
-    let target = project_root.join(TARGET);
+    let target = cargo::own_target(project_root, TARGET)?;
     let mut build: Vec<String> = ["cargo", "+nightly", "fuzz", "build", "--target-dir"]
         .map(str::to_owned)
         .to_vec();

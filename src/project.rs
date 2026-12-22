@@ -53,12 +53,24 @@ impl Project {
         })
     }
 
-    /// The languages the project wants checked: those `guardian.toml` lists, else those the first
-    /// line of guardian's AGENTS.md names, else Zig. Source in another language is only checked
-    /// when its file is named.
+    /// The languages the project wants checked: those it chose, else the first its root has a
+    /// build file for, else Zig. A Zig project's `.rs` files are left alone unless it names Rust.
+    /// Source in another language is only checked when its file is named.
     pub fn languages(&self) -> Result<Vec<Language>, String> {
+        if let Some(chosen) = self.chosen_languages()? {
+            return Ok(chosen);
+        }
+        let mut all = Language::ALL.into_iter();
+        let built = all.find(|&language| languages::is_build_root(&self.root, language));
+        Ok(vec![built.unwrap_or(Language::Zig)])
+    }
+
+    /// Those `guardian.toml` lists, else those the first line of guardian's AGENTS.md names. None
+    /// when the project says nothing.
+    pub fn chosen_languages(&self) -> Result<Option<Vec<Language>>, String> {
         if let Some(listed) = crate::config::languages(&self.root)? {
-            return Ok(listed);
+            assert!(!listed.is_empty(), "an empty list is an error");
+            return Ok(Some(listed));
         }
         let title = agents_title(&self.root).unwrap_or_default().to_lowercase();
         let named: Vec<Language> = Language::ALL
@@ -69,11 +81,7 @@ impl Project {
                     .any(|word| word == language.name())
             })
             .collect();
-        Ok(if named.is_empty() {
-            vec![Language::Zig]
-        } else {
-            named
-        })
+        Ok((!named.is_empty()).then_some(named))
     }
 
     /// The folder whose build `start` belongs to: the nearest one, from `start` up to the
@@ -296,6 +304,14 @@ mod tests {
         let dir = TempDir::new("languages");
         let project = Project::containing(dir.path());
         assert_eq!(project.languages(), Ok(vec![Language::Zig]));
+        dir.write("Cargo.toml", "[workspace]\n");
+        assert_eq!(project.languages(), Ok(vec![Language::Rust]));
+        assert_eq!(project.chosen_languages(), Ok(None));
+        dir.write("build.zig", "");
+        assert_eq!(project.languages(), Ok(vec![Language::Zig]));
+        for name in ["Cargo.toml", "build.zig"] {
+            std::fs::remove_file(dir.path().join(name)).expect("it was written above");
+        }
         for title in ["Zig", "COBOL"] {
             let line = format!("# AGENTS.md: {title} engineering rules (guardian)\n");
             dir.write("AGENTS.md", &line);

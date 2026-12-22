@@ -457,6 +457,21 @@ These rest on names inside std (`spawn_unchecked`, `catch_unwind`, `__rust_try`)
 
 The rest is Alter's own suite: `cargo test --workspace` took 15 min 29 s to compile and ran past 13 min, one binary for 396 s. Alter's CONTRIBUTING.md tests one crate at a time. `check` has no setting for its test command, for either language.
 
+**On `Alter` again** (22 December 2026), after its next 2,400 commits. The check crashed after 50 minutes, and showed these, now fixed:
+
+- **A codegen unit with only statics in it** failed an assertion in `digest.rs`, which ended the whole run (`a_unit_without_functions_is_an_empty_part`).
+- **No settings meant Zig,** so tests and lints were skipped and reported as a pass, while the call graph, mutation and fuzzing steps ignored the choice of language and ran on the Rust. A `Cargo.toml` with no `build.zig` now means Rust, in every step.
+- **`init rust`** beside a project's own AGENTS.md wrote `languages = ["zig", "rust"]`.
+- **25 tests failed under `cargo test`.** Many count what their process does. Of the 24 that `cargo nextest` ran again, 19 passed. A project with a nextest configuration now has its tests run with it.
+- **Clippy took 21 min, 17.5 of them waiting** for cargo's lock on the folder the tests were building in, and the call graph and mutation waited for Clippy. It now has a line of steps of its own.
+- **The call graph built one target at a time:** about 170 `cargo rustc` commands shared one locked folder. One command now builds them all, with guardian as the compiler's wrapper to add its arguments (`wrapper.rs`).
+- **The disk.** The USB drive wrote 15 MB/s, and compilers sat at 0 to 5% CPU. guardian and its tests build in 8.8 s on the internal disk. `GUARDIAN_BUILD_DIR` puts guardian's builds elsewhere.
+
+- **The IR filled the disk.** The call graph's build came to 49 GB before it was stopped, 24.6 GB of it IR and 16.3 GB copies of that for incremental builds. Each crate's IR is now digested and deleted as soon as the crate is compiled, and that build isn't incremental. On guardian, a first build takes the same 27 s, one after an edit 21.7 s and not 16.7 s, and the folder is 1.0 GB and not 1.8 GB.
+- **`CARGO_INCREMENTAL=0`** gave no call graph at all: rustc then names its IR files another way, and `digest.rs` took each for a build of its own (`units_with_no_run_are_read_together`).
+
+Not done: mutation testing's copies still go in the project, and the steps don't share a limit on compile jobs.
+
 Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) aren't promised: phase 6's timings are above, and phase 7 changes them.
 
 ## Dependencies

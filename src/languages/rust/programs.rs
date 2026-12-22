@@ -3,17 +3,18 @@
 //! LTO. Calls into another crate are only declared in a program, so a cycle that crosses crates
 //! isn't seen; one within a crate is, across all of its files.
 //!
-//! The builds go in `.guardian/rust/ir-target`, never the project's `target`: rustc gets extra
-//! arguments for these crates, so cargo would build them again at the project's next
-//! `cargo test`. That folder starts as a copy-on-write clone of the project's debug build, so
-//! the dependencies come built. The arguments never change, so cargo skips a crate that hasn't
-//! changed, and rustc compiles only the changed part of one that has.
+//! One cargo command builds them all, side by side ([`super::wrapper`]). The builds go in
+//! `.guardian/rust/ir-target`, never the project's `target`: rustc gets extra arguments for
+//! these crates, so cargo would build them again at the project's next `cargo test`. That
+//! folder starts as a copy-on-write clone of the project's debug build, so the dependencies
+//! come built. The arguments never change, so cargo skips a crate that hasn't changed, and
+//! rustc compiles only the changed part of one that has.
 //!
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
 use super::cargo::{self, Build, TargetKind};
-use super::digest;
+use super::{digest, wrapper};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -57,30 +58,48 @@ const WHOLE_ARGUMENTS: [&str; 2] = ["-C", "symbol-mangling-version=v0"];
 pub struct Program {
     pub name: String,
     package: String,
+    /// The package's `Cargo.toml`, from the workspace's root: packages can have targets of the
+    /// same name.
+    manifest: PathBuf,
     target: cargo::Target,
     build: Build,
+    /// Its tests, built for the call graph, or why they weren't.
+    built: Result<PathBuf, String>,
 }
 
 impl Program {
-    /// Builds it, and gives what the call graph reads of its IR.
+    /// What the call graph reads of its IR.
     pub fn ir(&self) -> Result<String, String> {
-        let executable = self.compile()?;
+        let executable = self.built.clone()?;
+        assert!(executable.starts_with(&self.build.place.ir_target));
         if let Some(digest) = digest::current(&executable)? {
             return Ok(digest);
         }
         // Without its output, cargo builds it again.
         std::fs::remove_file(&executable)
             .map_err(|error| format!("{}: {error}", executable.display()))?;
-        let again = self.compile()?;
-        assert_eq!(again, executable, "the same arguments build the same file");
+        let mut again = [self.clone()];
+        build_tests(&self.build, &mut again)?;
+        assert_eq!(again[0].built.as_ref(), Ok(&executable), "it has one name");
+        assert!(executable.is_file(), "it was built again");
         digest::current(&executable)?
             .ok_or_else(|| format!("rustc wrote no IR beside {}", executable.display()))
     }
 
-    /// Compiles it with its tests, and returns the executable.
-    fn compile(&self) -> Result<PathBuf, String> {
-        let target = &self.build.place.ir_target;
-        self.cargo_rustc("test", target, &[], &RUSTC_ARGUMENTS)
+    /// Its own executable among these. Packages can have targets of the same name.
+    fn pick(&self, found: &[Built]) -> Option<PathBuf> {
+        assert!(
+            self.manifest.is_relative(),
+            "it is from the workspace's root"
+        );
+        // Both sides as the system names them, since a temporary folder can have two names.
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let manifest = real(&self.build.place.directory.join(&self.manifest));
+        assert!(manifest.is_absolute());
+        let own = found
+            .iter()
+            .find(|one| one.is_of(&self.target) && real(&one.manifest) == manifest);
+        own.map(|own| own.executable.clone())
     }
 
     /// Builds the whole program as one module, and gives its IR and its assembly: with fat LTO,
@@ -124,6 +143,11 @@ impl Program {
         variables: &[(&str, &str)],
         rustc_arguments: &[&str],
     ) -> Result<PathBuf, String> {
+        assert!(
+            !rustc_arguments.is_empty(),
+            "or it is the project's own build"
+        );
+        assert_ne!(target, self.build.workspace.target_directory);
         let mut arguments = vec!["rustc", "--quiet", "-p", &self.package];
         arguments.push(self.target.kind.flag());
         if self.target.kind != TargetKind::Library {
@@ -134,17 +158,8 @@ impl Program {
         arguments.extend(["--profile", profile]);
         arguments.extend(["--message-format", "json-render-diagnostics", "--"]);
         arguments.extend(rustc_arguments);
-        // In a copy, the source paths name the copy's folder: name the project's instead.
-        let place = &self.build.place;
-        let root = &self.build.workspace.root;
-        let remap = format!(
-            "--remap-path-prefix={}={}",
-            place.directory.display(),
-            root.display()
-        );
-        if place.directory != *root {
-            arguments.push(&remap);
-        }
+        let remap = remap(&self.build);
+        arguments.extend(remap.as_deref());
         let mut command = self.build.command(Some(target), &arguments);
         // Where the project's configuration builds elsewhere, this must not.
         command.env("CARGO_BUILD_BUILD_DIR", target);
@@ -152,14 +167,12 @@ impl Program {
         let output =
             crate::process::output(&mut command).map_err(|error| format!("cargo: {error}"))?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let lines: Vec<&str> = stderr.lines().collect();
-            let shown = &lines[lines.len().saturating_sub(ERROR_LINES_SHOWN_MAX)..];
-            return Err(format!("it didn't compile\n{}", shown.join("\n")));
+            return Err(not_compiled(&output.stderr));
         }
         let messages = String::from_utf8_lossy(&output.stdout);
-        let built = |message| executable(message, &self.target);
-        let executable = messages.lines().find_map(built);
+        let built = messages.lines().filter_map(Built::read);
+        let mut own = built.filter(|one| one.is_of(&self.target));
+        let executable = own.next().map(|one| one.executable);
         let executable = executable.ok_or("cargo named no executable for it")?;
         assert!(
             executable.starts_with(target),
@@ -170,28 +183,125 @@ impl Program {
     }
 }
 
-/// The executable one of cargo's messages says it built, if it is `target`. A test target's
-/// build also names the package's binaries, which the tests can run.
-fn executable(message: &str, target: &cargo::Target) -> Option<PathBuf> {
-    let value: serde_json::Value = serde_json::from_str(message).ok()?;
-    let executable = value["executable"].as_str()?;
-    // By kind and name: in a copy, its root file is the copy's.
-    let built = cargo::target(&value["target"])?;
-    (built.kind == target.kind && built.name == target.name).then(|| PathBuf::from(executable))
+/// An executable that one of cargo's messages says it built.
+#[derive(Debug)]
+struct Built {
+    target: cargo::Target,
+    /// Its package's `Cargo.toml`.
+    manifest: PathBuf,
+    /// With its tests. A test target's build also names the package's binaries, which the tests
+    /// can run.
+    has_tests: bool,
+    executable: PathBuf,
 }
 
-/// Every target of every member that holds its code.
+impl Built {
+    fn read(message: &str) -> Option<Built> {
+        assert!(!message.contains('\n'), "cargo gives one to a line");
+        let value: serde_json::Value = serde_json::from_str(message).ok()?;
+        Some(Built {
+            executable: PathBuf::from(value["executable"].as_str()?),
+            target: cargo::target(&value["target"])?,
+            manifest: PathBuf::from(value["manifest_path"].as_str().unwrap_or_default()),
+            has_tests: value["profile"]["test"] == true,
+        })
+    }
+
+    /// By kind and name: in a copy, its root file is the copy's.
+    fn is_of(&self, target: &cargo::Target) -> bool {
+        assert!(!target.name.is_empty(), "every target has a name");
+        self.target.kind == target.kind && self.target.name == target.name
+    }
+}
+
+/// In a copy, the source paths name the copy's folder: what has rustc name the project's.
+fn remap(build: &Build) -> Option<String> {
+    let (directory, root) = (&build.place.directory, &build.workspace.root);
+    assert!(directory.is_absolute());
+    assert!(root.is_absolute());
+    let prefixes = format!("{}={}", directory.display(), root.display());
+    (directory != root).then(|| format!("--remap-path-prefix={prefixes}"))
+}
+
+fn not_compiled(stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    let shown = &lines[lines.len().saturating_sub(ERROR_LINES_SHOWN_MAX)..];
+    assert!(shown.len() <= ERROR_LINES_SHOWN_MAX);
+    format!("it didn't compile\n{}", shown.join("\n"))
+}
+
+/// Builds every target's tests in one cargo command, and gives each of `programs` its own.
+/// What that leaves is built by itself: a target that doesn't compile, for its own errors, and
+/// one marked `test = false`, which `--tests` leaves out.
+fn build_tests(build: &Build, programs: &mut [Program]) -> Result<(), String> {
+    assert!(!programs.is_empty(), "there is something to build");
+    let mut together = vec!["build", "--profile", "test", "--tests", "--keep-going"];
+    together.extend(build.workspace.scope());
+    let (found, _) = compile_tests(build, &together)?;
+    for program in programs {
+        let mut own = program.pick(&found);
+        let mut errors = String::new();
+        if own.is_none() {
+            let mut alone = vec!["test", "--no-run", "-p", &program.package];
+            alone.push(program.target.kind.flag());
+            if program.target.kind != TargetKind::Library {
+                alone.push(&program.target.name);
+            }
+            let (again, stderr) = compile_tests(build, &alone)?;
+            own = program.pick(&again);
+            errors = not_compiled(&stderr);
+        }
+        assert!(
+            own.is_some() || !errors.is_empty(),
+            "it has one or the other"
+        );
+        program.built = own.ok_or(errors);
+    }
+    Ok(())
+}
+
+/// Runs one cargo command that builds tests, with guardian's arguments for the compiler. Gives
+/// what it built, and its error output.
+fn compile_tests(build: &Build, command: &[&str]) -> Result<(Vec<Built>, Vec<u8>), String> {
+    let target = &build.place.ir_target;
+    assert!(target.is_absolute(), "rustc runs in another folder");
+    let mut arguments = command.to_vec();
+    arguments.extend(build.workspace.locking());
+    arguments.extend(["--message-format", "json-render-diagnostics"]);
+    let mut cargo = build.command(Some(target), &arguments);
+    // Where the project's configuration builds elsewhere, this must not.
+    cargo.env("CARGO_BUILD_BUILD_DIR", target);
+    // An incremental build keeps a second copy of the IR: 16 GB of it for a large workspace.
+    cargo.env("CARGO_INCREMENTAL", "0");
+    let remap = remap(build);
+    let mut added = RUSTC_ARGUMENTS.to_vec();
+    added.extend(remap.as_deref());
+    wrapper::wrap(&mut cargo, &added)?;
+    let output = crate::process::output(&mut cargo).map_err(|error| format!("cargo: {error}"))?;
+    let messages = String::from_utf8_lossy(&output.stdout);
+    let found = messages.lines().filter_map(Built::read);
+    let found: Vec<Built> = found.filter(|one| one.has_tests).collect();
+    let mut places = found.iter().map(|one| &one.executable);
+    assert!(places.all(|path| path.starts_with(target)));
+    Ok((found, output.stderr))
+}
+
+/// Every target of every member that holds its code, built with its tests.
 pub fn programs(project_root: &Path, build_root: &Path) -> Result<Vec<Program>, String> {
     let build = cargo::prepare(project_root, build_root)?;
     let place = &build.place;
     let packages = build.workspace.packages.iter();
     let members: Vec<&str> = packages.map(|package| package.name.as_str()).collect();
     let own_target = &build.workspace.target_directory;
-    seed(
-        place.test_target.as_ref().unwrap_or(own_target),
-        &place.ir_target,
-        &members,
-    )?;
+    // A copy to another disk costs about what building there does.
+    if place.ir_target.starts_with(project_root) {
+        seed(
+            place.test_target.as_ref().unwrap_or(own_target),
+            &place.ir_target,
+            &members,
+        )?;
+    }
     let mut programs = Vec::new();
     for package in &build.workspace.packages {
         assert!(!package.name.is_empty(), "cargo selects a package by name");
@@ -204,8 +314,10 @@ pub fn programs(project_root: &Path, build_root: &Path) -> Result<Vec<Program>, 
             programs.push(Program {
                 name: format!("{} ({kind})", package.name),
                 package: package.name.clone(),
+                manifest: package.manifest.clone(),
                 target: target.clone(),
                 build: build.clone(),
+                built: Err("it isn't built yet".to_owned()),
             });
         }
     }
@@ -214,6 +326,7 @@ pub fn programs(project_root: &Path, build_root: &Path) -> Result<Vec<Program>, 
     if programs.is_empty() {
         return Err("the workspace has no library, binary or test to compile".to_owned());
     }
+    build_tests(&build, &mut programs)?;
     Ok(programs)
 }
 
@@ -286,11 +399,15 @@ mod tests {
         };
         let message = |kind, name| {
             let built = serde_json::json!({ "target": { "kind": [kind], "name": name },
-                "executable": "/t/out" });
-            executable(&built.to_string(), &target)
+                "profile": { "test": true }, "executable": "/t/out" });
+            Built::read(&built.to_string()).expect("it names an executable")
         };
-        assert_eq!(message("test", "cli"), Some(PathBuf::from("/t/out")));
-        assert_eq!(message("bin", "cli"), None);
-        assert_eq!(message("test", "other"), None);
+        let own = message("test", "cli");
+        assert!(own.is_of(&target));
+        assert!(own.has_tests);
+        assert_eq!(own.executable, PathBuf::from("/t/out"));
+        assert!(!message("bin", "cli").is_of(&target));
+        assert!(!message("test", "other").is_of(&target));
+        assert!(Built::read("{\"executable\": null}").is_none());
     }
 }

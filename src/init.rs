@@ -212,11 +212,14 @@ fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String
     Ok(name)
 }
 
-/// Makes sure the project is checked in `language`. Its AGENTS.md may name only another
-/// language guardian has rules for; then `guardian.toml` names both.
+/// Makes sure the project is checked in `language`, and that the hooks act in it. An AGENTS.md
+/// that was there already may be the project's own, which names no language; then
+/// `guardian.toml` does. Or it may name only another language guardian has rules for; then
+/// `guardian.toml` names both.
 fn opt_in(language: Language, directory: &Path) -> Result<(), String> {
-    let wanted = Project::containing(directory).languages()?;
-    if wanted.contains(&language) {
+    let project = Project::containing(directory);
+    let chosen = project.chosen_languages()?.unwrap_or_default();
+    if chosen.contains(&language) {
         return Ok(());
     }
     let name = language.name();
@@ -227,21 +230,25 @@ fn opt_in(language: Language, directory: &Path) -> Result<(), String> {
         );
         return Ok(());
     }
-    let mut names: Vec<String> = wanted
+    let mut names: Vec<String> = chosen
         .iter()
         .map(|found| format!("\"{}\"", found.name()))
         .collect();
     names.push(format!("\"{name}\""));
+    let rules = if chosen.is_empty() {
+        format!("`guardian agents {name}` prints the rules.")
+    } else {
+        "AGENTS.md has the rules for the first only.".to_owned()
+    };
     let text = format!(
-        "# The languages guardian checks here. AGENTS.md has the rules for the first only.\n\
-         languages = [{}]\n",
+        "# The languages guardian checks here. {rules}\nlanguages = [{}]\n",
         names.join(", ")
     );
     write(directory, crate::config::FILE, &text, false)?;
     eprintln!(
-        "guardian: wrote {} so guardian checks {} too",
+        "guardian: wrote {} so guardian checks {name}{}",
         crate::config::FILE,
-        language.name()
+        if chosen.is_empty() { "" } else { " too" }
     );
     Ok(())
 }

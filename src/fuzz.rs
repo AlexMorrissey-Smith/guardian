@@ -68,7 +68,7 @@ pub fn run(
     runs: u64,
     report: &mut String,
 ) -> Result<Fuzzed, String> {
-    let language = match languages::language_for(build_root, languages::Step::Fuzzing) {
+    let language = match languages::language_for(project, build_root, languages::Step::Fuzzing) {
         Ok(language) => language,
         Err(reason) => {
             append(report, format_args!("fuzz: skipped: {reason}\n"));

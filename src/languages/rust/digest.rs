@@ -3,9 +3,10 @@
 //! never looks at, so reading it again for every run would take longer than the build.
 //!
 //! rustc writes one file for each codegen unit and names each run's files apart:
-//! `demo-<hash>.<unit>.<run>.rcgu.ll`. They are deleted once digested, so any that are there
-//! are from a build since. A unit that didn't change comes back with the name, size and time
-//! it had, and its part of the last digest is used again.
+//! `demo-<hash>.<unit>.<run>.rcgu.ll`. With incremental builds off the names have no run:
+//! `demo-<hash>.demo.<hash>-cgu.<number>.rcgu.ll`. They are deleted once digested, so any
+//! that are there are from a build since. A unit that didn't change comes back with the name,
+//! size and time it had, and its part of the last digest is used again.
 //!
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
@@ -34,6 +35,8 @@ struct Unit {
     path: PathBuf,
     /// Its unit's name, size and time.
     key: String,
+    /// When it was written, in nanoseconds since 1970.
+    time: u128,
 }
 
 /// The digest of the last build of `executable`. None when there is neither a digest nor IR to
@@ -78,13 +81,29 @@ pub fn current(executable: &Path) -> Result<Option<String>, String> {
     Ok(Some(digest))
 }
 
+/// Deletes what an earlier build of `executable` left, before rustc builds it again. Only then
+/// are files whose names have no run known to be from one.
+pub fn clear(executable: &Path) -> Result<(), String> {
+    assert!(executable.is_absolute(), "cargo gives whole paths");
+    if !executable.parent().is_some_and(Path::is_dir) {
+        return Ok(());
+    }
+    for units in runs(executable)?.values() {
+        assert!(!units.is_empty(), "a run is known by its files");
+        delete(units)?;
+    }
+    Ok(())
+}
+
 /// The IR files beside `executable`, by the rustc run that wrote them.
 fn runs(executable: &Path) -> Result<BTreeMap<String, Vec<Unit>>, String> {
+    assert!(executable.is_absolute(), "cargo gives whole paths");
     let folder = executable.parent().ok_or("a file in no folder")?;
     let name = executable.file_name().and_then(|name| name.to_str());
     let name = name.ok_or("a program with no readable name")?;
     let fail = |error: std::io::Error| format!("{}: {error}", folder.display());
     let mut runs: BTreeMap<String, Vec<Unit>> = BTreeMap::new();
+    let mut unnamed: Vec<Unit> = Vec::new();
     for entry in std::fs::read_dir(folder).map_err(fail)? {
         let entry = entry.map_err(fail)?;
         let file = entry.file_name();
@@ -95,13 +114,19 @@ fn runs(executable: &Path) -> Result<BTreeMap<String, Vec<Unit>>, String> {
         let modified = metadata.modified().map_err(fail)?;
         let since = modified.duration_since(std::time::UNIX_EPOCH);
         let time = since.map_or(0, |since| since.as_nanos());
-        // A crate of one unit has one file, which every run writes over.
-        let run = run.map_or_else(|| format!("at {time}"), str::to_owned);
-        assert!(!run.is_empty(), "every build can be told apart");
-        runs.entry(run).or_default().push(Unit {
+        let units = match run {
+            Some(run) => runs.entry(run.to_owned()).or_default(),
+            None => &mut unnamed,
+        };
+        units.push(Unit {
             path: entry.path(),
             key: format!("{unit} {} {time}", metadata.len()),
+            time,
         });
+    }
+    // Every run writes over these, so they are one run's, known by when it ended.
+    if let Some(last) = unnamed.iter().map(|unit| unit.time).max() {
+        runs.insert(format!("at {last}"), unnamed);
     }
     for units in runs.values_mut() {
         assert!(!units.is_empty());
@@ -112,6 +137,9 @@ fn runs(executable: &Path) -> Result<BTreeMap<String, Vec<Unit>>, String> {
 
 fn delete(units: &[Unit]) -> Result<(), String> {
     assert!(!units.is_empty(), "a run is known by its files");
+    // The newest last: it names a run whose files don't, if this is stopped partway.
+    let mut units: Vec<&Unit> = units.iter().collect();
+    units.sort_by_key(|unit| unit.time);
     for unit in units {
         assert!(unit.path.extension().is_some_and(|kind| kind == "ll"));
         std::fs::remove_file(&unit.path)
@@ -129,6 +157,9 @@ fn unit_and_run<'a>(file: &'a str, name: &str) -> Option<(&'a str, Option<&'a st
         return Some(("whole", None));
     }
     let unit = rest.strip_suffix(UNIT_SUFFIX)?;
+    if unit.contains("-cgu.") {
+        return Some((unit, None));
+    }
     Some(match unit.split_once('.') {
         Some((unit, run)) => (unit, Some(run)),
         None => (unit, None),
@@ -222,9 +253,10 @@ fn digest_unit(text: &str, digest: &mut String) {
             keep(line);
         }
     }
+    // A crate of constants or re-exports has a unit with no functions, and an empty part.
     assert!(
-        digest.len() > start || text.is_empty(),
-        "a unit defines something"
+        digest.len() > start || !text.lines().any(|line| line.starts_with("define ")),
+        "every function is kept"
     );
 }
 
@@ -257,6 +289,11 @@ mod tests {
         );
         assert_eq!(read("demo-1a.4sje.rcgu.ll"), Some(("4sje", None)));
         assert_eq!(read("demo-1a.ll"), Some(("whole", None)));
+        let unnamed = "demo.7edf-cgu.01";
+        assert_eq!(
+            read("demo-1a.demo.7edf-cgu.01.rcgu.ll"),
+            Some((unnamed, None))
+        );
         assert_eq!(read("demo-1a.d"), None);
         assert_eq!(read("demo-1ab.4sje.1n9r.rcgu.ll"), None);
     }
@@ -288,6 +325,53 @@ mod tests {
         write("demo-1a.a.four.rcgu.ll", "fifth");
         assert_eq!(found(), None, "either could be the last");
         assert_eq!(found(), None, "and nothing is left");
+        fs::remove_dir_all(&folder).expect("it was made above");
+    }
+
+    /// With incremental builds off, all the units are one run's, and an old one's go first.
+    #[test]
+    fn units_with_no_run_are_read_together() {
+        let folder = std::env::temp_dir().join(format!("guardian-unnamed-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("the temp folder is writable");
+        let executable = folder.join("demo-1a");
+        let write = |unit: u32, function: &str| {
+            let name = format!("demo-1a.demo.7edf-cgu.{unit}.rcgu.ll");
+            let text = format!("define void @{function}() {{\n}}\n");
+            fs::write(folder.join(name), text).expect("it is writable");
+        };
+        write(0, "first");
+        write(1, "second");
+        write(2, "third");
+        let digest = current(&executable).expect("the folder is readable");
+        assert_eq!(parts(&digest.expect("one run was there")).len(), 3);
+        write(2, "stale");
+        assert_eq!(clear(&executable), Ok(()));
+        write(0, "fourth");
+        let next = current(&executable).expect("the folder is readable");
+        let next = next.expect("one run was there");
+        assert_eq!(parts(&next).len(), 1);
+        assert!(next.contains("@fourth"));
+        fs::remove_dir_all(&folder).expect("it was made above");
+    }
+
+    /// A unit with no functions has an empty part, which is used again like any other.
+    #[test]
+    fn a_unit_without_functions_is_an_empty_part() {
+        let folder = std::env::temp_dir().join(format!("guardian-empty-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("the temp folder is writable");
+        let executable = folder.join("demo-1a");
+        let write = |name: &str, text: &str| {
+            fs::write(folder.join(name), text).expect("it is writable");
+        };
+        write("demo-1a.a.one.rcgu.ll", "@LIMIT = constant i32 7\n");
+        write("demo-1a.b.one.rcgu.ll", "define void @kept() {\n}\n");
+        let digest = current(&executable).expect("the folder is readable");
+        let digest = digest.expect("one run was there");
+        let found = parts(&digest);
+        assert_eq!(found.len(), 2);
+        assert!(!found[0].contains("LIMIT"));
+        assert!(!found[0].contains("define"));
+        assert!(found[1].contains("@kept"));
         fs::remove_dir_all(&folder).expect("it was made above");
     }
 

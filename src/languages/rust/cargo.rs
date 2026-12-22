@@ -13,12 +13,17 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Where guardian's own builds go, inside the project.
-pub const TARGET: &str = ".guardian/rust/target";
-/// Where the call graph's builds go.
-const IR_TARGET: &str = ".guardian/rust/ir-target";
-/// Where the builds for stack bounds go: with LTO, every dependency is built differently.
-const STACK_TARGET: &str = ".guardian/rust/stack-target";
+/// Where guardian's own builds go, inside the project, unless [`BUILDS_VARIABLE`] is set.
+const BUILDS: &str = ".guardian/rust";
+/// Names a folder for them on another disk. They are gigabytes, so on a slow one, such as a USB
+/// drive, a build is mostly a wait for it.
+const BUILDS_VARIABLE: &str = "GUARDIAN_BUILD_DIR";
+/// Clippy's, with guardian's flags.
+const TARGET: &str = "target";
+/// The call graph's.
+const IR_TARGET: &str = "ir-target";
+/// Those for stack bounds: with LTO, every dependency is built differently.
+const STACK_TARGET: &str = "stack-target";
 /// Where a workspace with no `Cargo.lock` is copied to.
 const COPIES: &str = ".guardian/rust/copy";
 /// More files than this in one workspace is more than guardian copies.
@@ -156,12 +161,39 @@ pub fn building_in(target: &Path) -> [String; 4] {
     ]
 }
 
+/// The folder of guardian's own that the builds called `name` go in.
+pub fn own_target(project_root: &Path, name: &str) -> Result<PathBuf, String> {
+    let elsewhere = std::env::var_os(BUILDS_VARIABLE).filter(|path| !path.is_empty());
+    own_target_in(elsewhere.map(PathBuf::from), project_root, name)
+}
+
+/// Elsewhere, each project has a folder: its name, for people, and a hash of where it is.
+fn own_target_in(
+    elsewhere: Option<PathBuf>,
+    project_root: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    assert!(project_root.is_absolute(), "cargo runs in other folders");
+    assert!(!name.contains('/'), "a name, not a path");
+    let Some(elsewhere) = elsewhere else {
+        return Ok(project_root.join(BUILDS).join(name));
+    };
+    if !elsewhere.is_absolute() {
+        return Err(format!("{BUILDS_VARIABLE} must be a whole path, from /"));
+    }
+    let mut place = crate::git::Fingerprint::new();
+    place.update(project_root.to_string_lossy().as_bytes());
+    let project = project_root.file_name().unwrap_or_default();
+    let folder = format!("{}-{}", project.to_string_lossy(), place.hex());
+    Ok(elsewhere.join(folder).join(name))
+}
+
 /// The workspace around `build_root`, copied if it must be.
 pub fn prepare(project_root: &Path, build_root: &Path) -> Result<Build, String> {
     let workspace = workspace(build_root)?;
-    let lint_target = project_root.join(TARGET);
-    let ir_target = project_root.join(IR_TARGET);
-    let stack_target = project_root.join(STACK_TARGET);
+    let lint_target = own_target(project_root, TARGET)?;
+    let ir_target = own_target(project_root, IR_TARGET)?;
+    let stack_target = own_target(project_root, STACK_TARGET)?;
     let place = if workspace.has_lock {
         Place {
             directory: workspace.root.clone(),
@@ -363,6 +395,22 @@ fn remove_others(destination: &Path, files: &BTreeSet<&str>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_can_go_to_another_disk() {
+        let root = Path::new("/a/demo");
+        let place = |elsewhere: Option<&str>, project| {
+            own_target_in(elsewhere.map(PathBuf::from), project, IR_TARGET)
+        };
+        let inside = place(None, root).expect("it needs nothing");
+        assert_eq!(inside, Path::new("/a/demo/.guardian/rust/ir-target"));
+        let outside = place(Some("/fast"), root).expect("it is a whole path");
+        assert!(outside.starts_with("/fast"), "{}", outside.display());
+        assert!(outside.ends_with(IR_TARGET), "{}", outside.display());
+        // Two projects of one name have two folders.
+        assert_ne!(place(Some("/fast"), Path::new("/b/demo")), Ok(outside));
+        assert!(place(Some("fast"), root).is_err());
+    }
 
     /// What a copy no longer has goes, but not the `Cargo.lock` that cargo wrote there.
     #[test]

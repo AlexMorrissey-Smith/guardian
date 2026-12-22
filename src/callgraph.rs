@@ -85,7 +85,8 @@ pub fn run(
     wanted: StackBounds,
 ) -> Result<Outcome, String> {
     let directory = empty_directory(project)?;
-    let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
+    let language =
+        crate::languages::language_for(project, build_root, crate::languages::Step::CallGraph)?;
     let programs = crate::languages::programs(language, &project.root, build_root)?;
     let numbers: Vec<String> = (0..programs.len())
         .map(|number| number.to_string())

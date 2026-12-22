@@ -274,7 +274,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         };
         paths = changed.keys().cloned().collect();
     }
-    let language = languages::language_for(&build_root, languages::Step::Mutation)?;
+    let language = languages::language_for(&project, &build_root, languages::Step::Mutation)?;
     let targets = targets(&project, &build_root, language, &paths, changed.as_ref())?;
     let tallies = run(
         language,

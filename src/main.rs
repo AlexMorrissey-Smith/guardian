@@ -47,6 +47,10 @@ usage: guardian <command> [options]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.";
 
 fn main() -> ExitCode {
+    // Cargo calls guardian for the compiler in the call graph's builds.
+    if let Some(code) = guardian::languages::rust::wrapper::run() {
+        return code;
+    }
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     match run(&arguments) {
         Ok(code) => code,

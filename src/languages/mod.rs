@@ -116,20 +116,38 @@ pub enum Step {
     Fuzzing,
 }
 
-/// The language a step runs in for this build, or why it can't run there: no build file and
-/// no test root.
-pub fn language_for(build_root: &std::path::Path, step: Step) -> Result<Language, String> {
+/// The language a step runs in for this build, of those the project wants checked, or why it
+/// can't run there: no build file and no test root.
+pub fn language_for(
+    project: &crate::project::Project,
+    build_root: &std::path::Path,
+    step: Step,
+) -> Result<Language, String> {
     let name = match step {
         Step::CallGraph => "the call graph",
         Step::Mutation => "mutation testing",
         Step::Fuzzing => "fuzzing",
     };
-    match language_of_build(build_root, &Language::ALL) {
-        Some(language) => Ok(language),
-        None => Err(format!(
-            "no build.zig, src/root.zig or src/main.zig in {}, so {name} can't run",
+    let wanted = project.languages()?;
+    assert!(!wanted.is_empty(), "every project has a language");
+    language_of_build(build_root, &wanted).ok_or_else(|| {
+        let files: Vec<&str> = wanted
+            .iter()
+            .map(|&language| build_files(language))
+            .collect();
+        format!(
+            "no {} in {}, so {name} can't run",
+            files.join(", "),
             build_root.display()
-        )),
+        )
+    })
+}
+
+/// What a build in this language is known by, for messages.
+pub fn build_files(language: Language) -> &'static str {
+    match language {
+        Language::Zig => "build.zig, src/root.zig or src/main.zig",
+        Language::Rust => rust::BUILD_FILE,
     }
 }
 
@@ -393,8 +411,9 @@ pub fn is_failure_line(language: Language, line: &str) -> bool {
             line.contains("...FAIL") || (line.starts_with("error: '") && line.contains("' failed"))
         }
         Language::Rust => {
-            line.starts_with("test ")
-                && (line.ends_with("... FAILED") || line.contains("has been running for over"))
+            let is_cargos = line.starts_with("test ")
+                && (line.ends_with("... FAILED") || line.contains("has been running for over"));
+            is_cargos || rust::nextest::failed(line).is_some()
         }
     }
 }
