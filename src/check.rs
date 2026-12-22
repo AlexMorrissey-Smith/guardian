@@ -433,7 +433,12 @@ fn callgraph(
     build_root: &Path,
     steps: &mut String,
 ) -> bool {
-    let outcome = match crate::callgraph::run(registry, project, build_root) {
+    let outcome = match crate::callgraph::run(
+        registry,
+        project,
+        build_root,
+        crate::callgraph::StackBounds::AsConfigured,
+    ) {
         Ok(outcome) => outcome,
         Err(reason) => {
             append(steps, format_args!("callgraph: skipped: {reason}\n"));

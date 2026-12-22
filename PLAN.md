@@ -68,7 +68,7 @@ The details are in the git history.
 - **From the ideas list (`docs/project-ideas.md`, now in the git history at `9e488ac`), sections 1 to 4:** seeds recorded and replayable (`mutate --seed`), "caught by chance", "no coverage" and a score, the count of mutants outside the combined build with `[mutate] static = "skip"`, `if` conditions as `true` and `false`, failing fuzz inputs kept and no longer passing, property tests that shrink and exhaustive small-input tests of guardian itself, metamorphic tests of the lint, and checks from zlinter and zwanzig with S28 and S29.
 
 - **Section 5, ownership:** a symbol table (S30), and a bounded walk over each function's paths with a summary per function, across files (S20, S31, S32). Summaries aren't cached: they add 2 to 4 ms to a file in gui.
-- **Section 6, stack bounds:** for `main`, each thread and each exported function, with real frame sizes and calls through pointers.
+- **Section 6, stack bounds:** for `main`, each thread and each exported function, with real frame sizes and calls through pointers. For Rust, from a second build with fat LTO, which `check` makes only with `stack = true` under `[callgraph.rust]` in `guardian.toml`.
 
 ## Next
 
@@ -79,6 +79,6 @@ The details are in the git history.
 ## Known gaps
 
 - **tree-sitter-zig 1.1.2** can't parse Zig 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). guardian drops findings in unparsed regions. The grammar needs fixing, upstream or vendored.
-- **The call graph** covers only functions that the tests' programs compile. It says how many that is, and which programs failed to build. For Rust, a cycle that crosses crates isn't seen, an array inside a struct isn't counted, and there are no stack bounds yet.
+- **The call graph** covers only functions that the tests' programs compile. It says how many that is, and which programs failed to build. For Rust, a cycle that crosses crates isn't seen, and an array inside a struct isn't counted. Rust's stack bounds count a turn of recursion in another crate once and then say "at least", leave out C code, and match a call through a pointer by its type, so one that recurses anywhere can make most entry points unbounded, as in guardian itself.
 - **Mutation testing on Rust** runs only the tests of the mutant's own package, has fewer kinds than Zig's, and drops its kept results when any file changes.
 - **Ownership** has no types, so it can't follow which union field is active, division by zero or `.?`, and it skips functions with a labelled `switch`.

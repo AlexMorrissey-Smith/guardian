@@ -17,6 +17,8 @@ use std::process::Command;
 pub const TARGET: &str = ".guardian/rust/target";
 /// Where the call graph's builds go.
 const IR_TARGET: &str = ".guardian/rust/ir-target";
+/// Where the builds for stack bounds go: with LTO, every dependency is built differently.
+const STACK_TARGET: &str = ".guardian/rust/stack-target";
 /// Where a workspace with no `Cargo.lock` is copied to.
 const COPIES: &str = ".guardian/rust/copy";
 /// More files than this in one workspace is more than guardian copies.
@@ -117,6 +119,8 @@ pub struct Place {
     pub lint_target: PathBuf,
     /// For the call graph, whose arguments for rustc would rebuild the project's own crates.
     pub ir_target: PathBuf,
+    /// For stack bounds.
+    pub stack_target: PathBuf,
 }
 
 /// A workspace, and where its commands run.
@@ -157,12 +161,14 @@ pub fn prepare(project_root: &Path, build_root: &Path) -> Result<Build, String> 
     let workspace = workspace(build_root)?;
     let lint_target = project_root.join(TARGET);
     let ir_target = project_root.join(IR_TARGET);
+    let stack_target = project_root.join(STACK_TARGET);
     let place = if workspace.has_lock {
         Place {
             directory: workspace.root.clone(),
             test_target: None,
             lint_target,
             ir_target,
+            stack_target,
         }
     } else {
         let directory = copy(project_root, &workspace.root)?;
@@ -171,6 +177,7 @@ pub fn prepare(project_root: &Path, build_root: &Path) -> Result<Build, String> 
             test_target: Some(lint_target.clone()),
             lint_target,
             ir_target,
+            stack_target,
         }
     };
     Ok(Build { workspace, place })

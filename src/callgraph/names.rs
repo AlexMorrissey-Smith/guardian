@@ -11,14 +11,20 @@ use crate::registry::Language;
 /// what it needs is told separately: by then the program has already failed.
 const ZIG_PANICS: [&str; 3] = ["debug.FullPanic(", "debug.panic", "debug.defaultPanic"];
 /// Where Rust's standard library starts a panic, and the checks that only ever call one.
-const RUST_PANICS: [&str; 6] = [
+const RUST_PANICS: [&str; 9] = [
     "core::panicking::",
     "std::panicking::",
     "std::rt::begin_panic",
     "core::option::unwrap_failed",
     "core::option::expect_failed",
     "core::result::unwrap_failed",
+    // Out of memory: these print and abort, or panic.
+    "alloc::raw_vec::handle_error",
+    "alloc::raw_vec::capacity_overflow",
+    "alloc::alloc::handle_alloc_error",
 ];
+/// In the same module as Rust's panics, but what a thread's closure and `main` run inside.
+const RUST_CATCHES: [&str; 2] = ["std::panicking::catch_unwind", "std::panicking::try"];
 /// Names that give up on reading a generic name's arguments: deeper than any real type.
 const GENERIC_DEPTH_MAX: usize = 1_000;
 
@@ -99,7 +105,8 @@ pub fn is_panic(language: Language, name: &str) -> bool {
         Language::Zig => ZIG_PANICS.iter().any(|panic| name.starts_with(panic)),
         Language::Rust => {
             let shown = shown(language, name);
-            RUST_PANICS.iter().any(|panic| shown.starts_with(panic))
+            let is_any = |names: &[&str]| names.iter().any(|start| shown.starts_with(start));
+            is_any(&RUST_PANICS) && !is_any(&RUST_CATCHES)
                 || shown.ends_with("::precondition_check")
         }
     }
@@ -113,11 +120,44 @@ pub fn is_start(language: Language, name: &str) -> bool {
     }
 }
 
+/// Whether this is what `catch_unwind` compiles to. It is one function for the whole program,
+/// and calls the function that its caller gives it.
+pub fn is_catch(language: Language, name: &str) -> bool {
+    match language {
+        Language::Zig => false,
+        Language::Rust => name == "__rust_try",
+    }
+}
+
+/// Whether this is what `catch_unwind` has its caller's closure called by, which only what
+/// names it can call.
+pub fn is_caught(language: Language, name: &str) -> bool {
+    match language {
+        Language::Zig => false,
+        Language::Rust => {
+            let shown = shown(language, name);
+            RUST_CATCHES.iter().any(|start| shown.starts_with(start))
+        }
+    }
+}
+
 /// Whether the standard library starts a thread with this function.
 pub fn is_thread_start(language: Language, name: &str) -> bool {
     match language {
         Language::Zig => name.starts_with("Thread.") && name.ends_with(".entryFn"),
-        Language::Rust => false,
+        Language::Rust => is_boxed_thread(language, name),
+    }
+}
+
+/// Whether this is what a closure given to Rust's `spawn` is boxed in, one for each. Only the
+/// function that the system starts a thread with calls it, through a pointer.
+pub fn is_boxed_thread(language: Language, name: &str) -> bool {
+    match language {
+        Language::Zig => false,
+        Language::Rust => {
+            name.contains("spawn_unchecked")
+                && format!("{:#}", rustc_demangle::demangle(name)).contains("{shim:vtable")
+        }
     }
 }
 
@@ -190,6 +230,27 @@ mod tests {
         ));
         assert!(!is_panic(rust, "_ZN4demo4even17h0123456789abcdefE"));
         assert_eq!(shown(Language::Zig, "a.b"), "a.b");
+    }
+
+    /// What a thread runs in is told from the panics it shares a module with.
+    #[test]
+    fn rust_threads_are_not_panics() {
+        let rust = Language::Rust;
+        let caught = "_RNvNtNtCs3_3std9panicking12catch_unwind7do_call";
+        assert!(is_caught(rust, caught));
+        assert!(!is_panic(rust, caught));
+        let hook = "_RNvNtCs3_3std9panicking12default_hook";
+        assert!(!is_caught(rust, hook));
+        assert!(is_panic(rust, hook));
+        assert!(is_panic(rust, "_RNvNtCs3_5alloc7raw_vec12handle_error"));
+        let boxed = "_RNSNvYNCINvNtNtCs3_3std6thread9lifecycle15spawn_uncheckedNCNvCs1_4demo4main\
+                     0uEs_0INtNtNtCs2_4core3ops8function6FnOnceuE9call_once6vtableCs1_4demo";
+        assert!(is_thread_start(rust, boxed));
+        assert!(is_boxed_thread(rust, boxed));
+        let closure = "_RNCINvNtNtCs3_3std6thread9lifecycle15spawn_uncheckedNCNvCs1_4demo4main0uE0\
+                       Cs1_4demo";
+        assert!(!is_boxed_thread(rust, closure));
+        assert!(!is_boxed_thread(Language::Zig, boxed));
     }
 
     #[test]

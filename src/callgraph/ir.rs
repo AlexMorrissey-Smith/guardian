@@ -9,6 +9,8 @@ use std::path::Path;
 
 /// Named types inside named types, before a size is given up on.
 const TYPE_DEPTH_MAX: usize = 32;
+/// How much of a large frame is taken at a time, so that no guard page is passed over.
+const PAGE_BYTES: u64 = 4096;
 
 /// One function defined in the IR.
 #[derive(Debug, Default)]
@@ -729,6 +731,16 @@ fn stack_taken(instruction: &str) -> Option<u64> {
         text[..end.unwrap_or(text.len())].parse::<u64>().ok()
     };
     match name {
+        // rustc's large frames are taken a page at a time, in a loop that ends at this address:
+        // `sub x9, sp, #24, lsl #12`. The loop's own `sub` is read as one of the pages.
+        "sub" if operands.trim_start().starts_with("x9, sp, #") && operands.contains("lsl #12") => {
+            let pages = number(operands.split_once('#')?.1)?;
+            Some(pages.saturating_sub(1) << 12)
+        }
+        "leaq" if operands.trim_end().ends_with("(%rsp), %r11") => {
+            let bytes = number(operands.trim_start().strip_prefix('-')?)?;
+            Some(bytes.saturating_sub(PAGE_BYTES))
+        }
         // `sub sp, sp, #1, lsl #12`
         "sub" => {
             let amount = operands.trim_start().strip_prefix("sp, sp, #")?;
@@ -860,6 +872,12 @@ define void @caller(ptr %0) {
         assert_eq!(found["small"], 16);
         let intel = "f:\n\t.cfi_startproc\n\tpushq\t%rbp\n\tsubq\t$48, %rsp\n";
         assert_eq!(frames(intel)["f"], 64);
+        let probed = "big:\n\tsub\tx9, sp, #24, lsl #12\nLBB0_1:\n\tsub\tsp, sp, #1, lsl #12\n\
+            \tcmp\tsp, x9\n\tb.ne\tLBB0_1\n\tsub\tsp, sp, #1744\n";
+        assert_eq!(frames(probed)["big"], 24 * 4096 + 1744);
+        let intel_probed = "big:\n\t.cfi_startproc\n\tleaq\t-98304(%rsp), %r11\n.LBB0_1:\n\
+            \tsubq\t$4096, %rsp\n\tcmpq\t%r11, %rsp\n\tsubq\t$24, %rsp\n";
+        assert_eq!(frames(intel_probed)["big"], 98304 + 24 + 8);
         let apple = "\"_a.b\":\n\tsub\tsp, sp, #32\n.subsections_via_symbols\n";
         assert_eq!(frames(apple)["a.b"], 32);
     }

@@ -1171,6 +1171,48 @@ fn callgraph_reads_rust_builds() {
     assert!(text.contains("src/lib.rs:7:1: R3 "), "{text}");
 }
 
+/// A thread that says how much stack it takes: its bound, down to the project's deepest
+/// function, is that much or up to a tenth more.
+#[test]
+fn callgraph_bounds_a_rust_thread() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo("rust-stack", "");
+    let main = "use std::hint::black_box;\n\n\
+        #[inline(never)]\nfn deep(top: usize) -> usize {\n    let bytes = [7u8; 65536];\n    \
+        top - black_box(&bytes).as_ptr().addr()\n}\n\n\
+        fn main() {\n    let used = std::thread::spawn(|| {\n        let top = 0u8;\n        \
+        deep((&raw const top).addr())\n    });\n    \
+        println!(\"{}\", used.join().unwrap_or_default());\n}\n";
+    repo.write("src/main.rs", main);
+    repo.commit();
+    let mut run = Command::new("cargo");
+    run.args(["run", "--quiet", "--offline", "--target-dir"]);
+    run.arg(repo.path.join(".guardian/run"));
+    let run = run.current_dir(&repo.path).output().expect("cargo runs");
+    let used = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+    let used: u64 = used.parse().expect("it prints a number");
+    assert!(used > 65536);
+    // The second run reads what the first built.
+    for _ in 0..2 {
+        let found = repo.guardian(&["callgraph"]);
+        let text = String::from_utf8_lossy(&found.stdout).into_owned();
+        assert!(text.contains("stack for main "), "{text}");
+        let thread = text
+            .lines()
+            .find(|line| line.starts_with("stack for thread "));
+        let thread = thread.expect("the thread is an entry point");
+        let own = thread
+            .split(", ")
+            .nth(1)
+            .and_then(|own| own.split(' ').next());
+        let own: u64 = own.expect("it says how much").parse().expect("a number");
+        assert!(own >= used, "{used} used: {thread}");
+        assert!(own < used + used / 10, "{used} used: {thread}");
+    }
+}
+
 /// In a workspace where one package's tests already fail, `check` still runs every package's
 /// tests and names the failing test.
 #[test]

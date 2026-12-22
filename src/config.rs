@@ -81,6 +81,18 @@ pub fn nearest(
     Ok(settings.and_then(|settings| settings.get(name)).cloned())
 }
 
+/// Whether `check` works out stack bounds for Rust, as `stack = true` under `[callgraph.rust]`.
+pub fn wants_stack_bounds(build_root: &Path) -> Result<bool, String> {
+    let rust = nearest(build_root, "callgraph", "rust")?;
+    match rust.as_ref().and_then(|rust| rust.get("stack")) {
+        None => Ok(false),
+        Some(toml::Value::Boolean(wanted)) => Ok(*wanted),
+        Some(_) => Err(format!(
+            "{FILE}: `[callgraph.rust] stack` must be true or false"
+        )),
+    }
+}
+
 /// The build command under `[section]`, such as `test = ["zig", "build", "unit"]`. Rust's is
 /// under `[section.rust]`, since one project can have both languages.
 pub fn test_command(
@@ -114,5 +126,25 @@ pub fn test_command(
         _ => Err(format!(
             "{FILE}: `[{table}] test` must be a list of words, such as {example}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_bounds_are_asked_for() {
+        let folder = std::env::temp_dir().join(format!("guardian-config-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the temp folder is writable");
+        let read = |text: &str| {
+            std::fs::write(folder.join(FILE), text).expect("it is writable");
+            wants_stack_bounds(&folder)
+        };
+        assert_eq!(read(""), Ok(false));
+        assert_eq!(read("[callgraph.rust]\nstack = true\n"), Ok(true));
+        assert_eq!(read("[callgraph.rust]\nstack = false\n"), Ok(false));
+        assert!(read("[callgraph.rust]\nstack = \"yes\"\n").is_err());
+        std::fs::remove_dir_all(&folder).expect("it was made above");
     }
 }

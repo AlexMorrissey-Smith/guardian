@@ -18,20 +18,32 @@ mod stack;
 
 use crate::finding::{Exceptions, Finding};
 use crate::graph;
-use crate::languages::Program;
+use crate::languages::{Compiled, Program};
 use crate::project::Project;
 use crate::registry::{Language, Limits, Registry};
 use crate::report::{FileFindings, append};
 use ir::Module;
 use stack::Bounds;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Names shown for one cycle before "...".
 const CYCLE_NAMES_SHOWN_MAX: usize = 4;
 /// Where guardian writes the IR and assembly, inside the project, while it reads them.
 const IR_DIRECTORY: &str = ".guardian/ir";
+
+/// Whether Rust's stack bounds are worked out. Zig's cost nothing more, so they always are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackBounds {
+    Always,
+    /// When `guardian.toml` asks: each program is built again, whole.
+    AsConfigured,
+}
+
+/// Said in place of Rust's stack bounds.
+const NOT_WORKED_OUT: &str = "stack bounds aren't worked out here: `guardian callgraph` does \
+     that, and so does `check` with `stack = true` under [callgraph.rust] in guardian.toml\n";
 
 type Findings = BTreeMap<String, Vec<Finding>>;
 
@@ -53,6 +65,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         registry,
         &project,
         &project.build_root(&cwd, &project.languages()?),
+        StackBounds::Always,
     )?;
     let rendered = crate::report::render(registry, &outcome.files, crate::report::Show::Both, None);
     print!("{}{}", rendered.text, outcome.chain);
@@ -65,15 +78,13 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 
 /// Compiles each program the project's tests are made from, from `build_root`, and analyses it.
 /// The programs share most of their code, so what several of them find is reported once.
-pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<Outcome, String> {
-    let directory = project.root.join(IR_DIRECTORY);
-    // What a stopped run left behind.
-    if directory.is_dir() {
-        std::fs::remove_dir_all(&directory)
-            .map_err(|error| format!("{}: {error}", directory.display()))?;
-    }
-    std::fs::create_dir_all(&directory)
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
+pub fn run(
+    registry: &Registry,
+    project: &Project,
+    build_root: &Path,
+    wanted: StackBounds,
+) -> Result<Outcome, String> {
+    let directory = empty_directory(project)?;
     let language = crate::languages::language_for(build_root, crate::languages::Step::CallGraph)?;
     let programs = crate::languages::programs(language, &project.root, build_root)?;
     let numbers: Vec<String> = (0..programs.len())
@@ -108,14 +119,39 @@ pub fn run(registry: &Registry, project: &Project, build_root: &Path) -> Result<
         return Err(failures.join("\n"));
     }
     let compiled = programs.len() - failures.len();
+    let whole = match (language, wanted) {
+        (Language::Zig, _) => None,
+        (Language::Rust, StackBounds::AsConfigured)
+            if !crate::config::wants_stack_bounds(build_root)? =>
+        {
+            Some(NOT_WORKED_OUT.to_owned())
+        }
+        (Language::Rust, _) => {
+            let started = crate::languages::stack_programs(programs);
+            Some(whole_bounds(project, &started))
+        }
+    };
     Ok(Outcome {
         files: tidy(language, project, findings),
-        chain: summary(language, &failures, bounds, compiled),
+        chain: summary(&failures, bounds, compiled, whole),
     })
 }
 
-/// What failed to build, what the call graph covers, and the stack bounds.
-fn summary(language: Language, failures: &[String], bounds: Bounds, compiled: usize) -> String {
+/// Where this run's IR goes, without what a stopped run left there.
+fn empty_directory(project: &Project) -> Result<PathBuf, String> {
+    let directory = project.root.join(IR_DIRECTORY);
+    let fail = |error: std::io::Error| format!("{}: {error}", directory.display());
+    if directory.is_dir() {
+        std::fs::remove_dir_all(&directory).map_err(fail)?;
+    }
+    std::fs::create_dir_all(&directory).map_err(fail)?;
+    assert!(directory.is_absolute(), "compilers run in other folders");
+    Ok(directory)
+}
+
+/// What failed to build, what the call graph covers, and the stack bounds: those of `whole`
+/// where the programs were built again for them, or else those of the same programs.
+fn summary(failures: &[String], bounds: Bounds, compiled: usize, whole: Option<String>) -> String {
     let mut chain = String::new();
     for failure in failures {
         append(
@@ -124,16 +160,67 @@ fn summary(language: Language, failures: &[String], bounds: Bounds, compiled: us
         );
     }
     let text = bounds.text(compiled);
-    match language {
-        Language::Zig => chain.push_str(&text),
-        // Without LTO a program only declares what it calls in other crates, std's included,
-        // so a bound from it would be too low. Only what it covers is said.
-        Language::Rust => {
-            chain.push_str(text.lines().next().unwrap_or_default());
-            chain.push_str("\nstack bounds aren't built for Rust yet\n");
-        }
+    if let Some(whole) = whole {
+        // Without LTO a program only declares what it calls in other crates, std's included, so
+        // a bound from it would be too low. Only what it covers is said.
+        chain.push_str(text.lines().next().unwrap_or_default());
+        chain.push('\n');
+        chain.push_str(&whole);
+    } else {
+        chain.push_str(&text);
     }
     chain
+}
+
+/// The stack bounds of `programs`, each built as one module. One at a time: the IR and assembly
+/// of a large program are hundreds of megabytes.
+fn whole_bounds(project: &Project, programs: &[crate::languages::RustProgram]) -> String {
+    if programs.is_empty() {
+        return "stack bounds need a binary or a library, and there is neither\n".to_owned();
+    }
+    let mut text = String::new();
+    let mut bounds = Bounds::default();
+    let mut count = 0;
+    for program in programs {
+        let found = crate::languages::compile_whole(program)
+            .map(|compiled| program_bounds(&compiled, project));
+        match found {
+            Ok(found) => {
+                bounds.add(found);
+                count += 1;
+            }
+            Err(reason) => append(
+                &mut text,
+                format_args!("no stack bounds for {}: {reason}\n", program.name),
+            ),
+        }
+    }
+    if count > 0 {
+        let whole = bounds.text(count);
+        // Its first line says what it covers, which was said of all of the programs.
+        text.extend(whole.lines().skip(1).flat_map(|line| [line, "\n"]));
+    }
+    text
+}
+
+fn program_bounds(compiled: &Compiled, project: &Project) -> Bounds {
+    let language = Language::Rust;
+    assert!(!compiled.assembly.is_empty(), "frames are read from it");
+    let mut module = Module::default();
+    for text in compiled.modules(language) {
+        module.join(Module::read(
+            text,
+            &compiled.assembly,
+            ir::Arrays::of(language),
+        ));
+    }
+    let is_ours = |function: &ir::Function<'_>| location(language, function, project).is_some();
+    let graph = Graph::new(language, module, is_ours);
+    let functions = graph.module.functions.iter();
+    let locations: Vec<_> = functions
+        .map(|function| location(language, function, project))
+        .collect();
+    stack::bounds(&graph, &locations)
 }
 
 fn analyse_program(
@@ -182,16 +269,12 @@ impl<'a> Graph<'a> {
             .enumerate()
             .map(|(index, function)| (function.name, index))
             .collect();
-        let pointed_to = pointed_to(language, &module, &index_of, is_ours);
-        let mut by_signature: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (index, function) in module.functions.iter().enumerate() {
-            if pointed_to.contains(function.name) {
-                by_signature
-                    .entry(&function.signature)
-                    .or_default()
-                    .push(index);
-            }
-        }
+        let ours: Vec<&str> = module
+            .functions
+            .iter()
+            .filter(|function| is_ours(function) || names::is_start(language, function.name))
+            .map(|function| function.name)
+            .collect();
         let calls = module
             .functions
             .iter()
@@ -204,68 +287,145 @@ impl<'a> Graph<'a> {
                     .collect()
             })
             .collect();
-        let indirect =
-            module
-                .functions
-                .iter()
-                .map(|function| {
-                    let mut targets = Vec::new();
-                    for call in &function.indirect {
-                        let same_type = by_signature.get(call.signature.as_str());
-                        targets.extend(same_type.into_iter().flatten().copied().filter(|&index| {
-                            module.taken[module.functions[index].name].fits(call)
-                        }));
-                    }
-                    targets.sort_unstable();
-                    targets.dedup();
-                    targets
-                })
-                .collect();
-        Graph {
+        let indirect = pointer_calls(language, &module, &index_of, &ours);
+        let mut graph = Graph {
             language,
             module,
             calls,
             indirect,
+        };
+        graph.follow_catches(&index_of);
+        graph
+    }
+
+    /// Lets what gives a function to `catch_unwind` call it, with the frame between them as its
+    /// own. By type alone, any code that calls a pointer could call what a thread runs.
+    fn follow_catches(&mut self, index_of: &HashMap<&str, usize>) {
+        assert_eq!(self.calls.len(), self.indirect.len());
+        let functions = &mut self.module.functions;
+        let catch = functions
+            .iter()
+            .position(|function| names::is_catch(self.language, function.name));
+        let Some(catch) = catch else {
+            return;
+        };
+        self.indirect[catch].clear();
+        let between = functions[catch].frame_bytes;
+        for (index, function) in functions.iter_mut().enumerate() {
+            let given = function.mentions.iter();
+            let given = given.filter(|name| names::is_caught(self.language, name));
+            self.indirect[index].extend(given.filter_map(|name| index_of.get(name)));
+            if self.calls[index].contains(&catch) {
+                assert!(index != catch, "it calls only what it is given");
+                function.frame_bytes = function.frame_bytes.saturating_add(between);
+            }
         }
     }
 }
 
-/// The functions that the project's own code outside its tests has the address of, itself or by
-/// what it calls and points to. Those that only the test runner or a test has, the project's
-/// code never meets outside a test. What starts the program counts as the project's, since it
-/// chooses the allocator and the I/O that `main` is given.
-fn pointed_to<'a>(
+/// What each function could call through a pointer.
+fn pointer_calls<'a>(
     language: Language,
     module: &Module<'a>,
     index_of: &HashMap<&'a str, usize>,
-    is_ours: impl Fn(&ir::Function<'a>) -> bool,
-) -> HashSet<&'a str> {
-    let mut pointed_to = HashSet::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut pending: Vec<&str> = module
-        .functions
+    ours: &[&'a str],
+) -> Vec<Vec<usize>> {
+    let functions = &module.functions;
+    let met = Met::from(language, module, index_of, ours, Panics::Followed);
+    // What only a panic has the address of, only a panic's own code could call. Rust's prints
+    // through pointers of the commonest types there are.
+    let without_panics = match language {
+        Language::Zig => None,
+        Language::Rust => Some(Met::from(language, module, index_of, ours, Panics::LeftOut)),
+    };
+    // The callers of what `catch_unwind` is given are known: `Graph::follow_catches`.
+    let has_catch = functions
         .iter()
-        .filter(|function| is_ours(function) || names::is_start(language, function.name))
-        .map(|function| function.name)
-        .collect();
-    while let Some(name) = pending.pop() {
-        if names::is_test(language, name) || !seen.insert(name) {
-            continue;
+        .any(|function| names::is_catch(language, function.name));
+    let mut threads: HashSet<usize> = HashSet::new();
+    let mut by_signature: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, function) in functions.iter().enumerate() {
+        let is_caught = has_catch && names::is_caught(language, function.name);
+        if met.pointed_to.contains(function.name) && !is_caught {
+            if names::is_boxed_thread(language, function.name) {
+                threads.insert(index);
+            }
+            let same_type = by_signature.entry(&function.signature).or_default();
+            same_type.push(index);
         }
-        let mut pointers = module.globals.get(name).cloned().unwrap_or_default();
-        if let Some(&index) = index_of.get(name) {
-            let function = &module.functions[index];
-            pending.extend(function.calls.iter().map(|call| call.name));
-            pointers.extend(&function.mentions);
-        }
-        pending.extend(&pointers);
-        pointed_to.extend(
-            pointers
-                .iter()
-                .filter(|pointer| !names::is_test(language, pointer)),
-        );
     }
-    pointed_to
+    let targets = |function: &ir::Function<'a>| {
+        let known = without_panics
+            .as_ref()
+            .filter(|known| known.functions.contains(function.name));
+        let starts_threads = module.threads.contains(function.name);
+        let mut targets = Vec::new();
+        for call in &function.indirect {
+            let same_type = by_signature.get(call.signature.as_str());
+            targets.extend(same_type.into_iter().flatten().copied().filter(|&index| {
+                let name = functions[index].name;
+                module.taken[name].fits(call)
+                    && known.is_none_or(|known| known.pointed_to.contains(name))
+                    && (starts_threads || !threads.contains(&index))
+            }));
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    };
+    let found: Vec<Vec<usize>> = functions.iter().map(targets).collect();
+    assert_eq!(found.len(), functions.len());
+    found
+}
+
+/// Whether what a panic calls counts as called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panics {
+    Followed,
+    LeftOut,
+}
+
+/// What the project's own code outside its tests meets, itself or by what it calls and points
+/// to. What only the test runner or a test has, the project's code never meets outside a test.
+#[derive(Debug, Default)]
+struct Met<'a> {
+    functions: HashSet<&'a str>,
+    /// Those it has the address of.
+    pointed_to: HashSet<&'a str>,
+}
+
+impl<'a> Met<'a> {
+    /// From the functions in `ours`. What starts the program is among them, since it chooses
+    /// the allocator and the I/O that `main` is given.
+    fn from(
+        language: Language,
+        module: &Module<'a>,
+        index_of: &HashMap<&'a str, usize>,
+        ours: &[&'a str],
+        panics: Panics,
+    ) -> Met<'a> {
+        let mut met = Met::default();
+        let mut pending: Vec<&str> = ours.to_vec();
+        while let Some(name) = pending.pop() {
+            let is_left_out = panics == Panics::LeftOut && names::is_panic(language, name);
+            if is_left_out || names::is_test(language, name) || !met.functions.insert(name) {
+                continue;
+            }
+            let mut pointers = module.globals.get(name).cloned().unwrap_or_default();
+            if let Some(&index) = index_of.get(name) {
+                let function = &module.functions[index];
+                pending.extend(function.calls.iter().map(|call| call.name));
+                pointers.extend(&function.mentions);
+            }
+            pending.extend(&pointers);
+            met.pointed_to.extend(
+                pointers
+                    .iter()
+                    .filter(|pointer| !names::is_test(language, pointer)),
+            );
+        }
+        met
+    }
 }
 
 /// Parses IR and analyses its call graph without a project: the number of functions, and

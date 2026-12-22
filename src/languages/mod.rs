@@ -253,9 +253,29 @@ impl Compiled {
     pub fn modules(&self, language: Language) -> Vec<&str> {
         match language {
             Language::Zig => vec![&self.ir],
+            // With an assembly, it is the whole program in one module.
+            Language::Rust if !self.assembly.is_empty() => vec![&self.ir],
             Language::Rust => rust::digest::parts(&self.ir),
         }
     }
+}
+
+pub use rust::programs::Program as RustProgram;
+
+/// The programs that Rust's stack bounds are worked out from, built with everything they call in
+/// one module. Zig's are the call graph's own programs, which are whole already.
+pub fn stack_programs(programs: Vec<Program>) -> Vec<RustProgram> {
+    let rust = programs.into_iter().filter_map(|program| match program {
+        Program::Zig(_) => None,
+        Program::Rust(program) => Some(*program),
+    });
+    rust::programs::started(rust.collect())
+}
+
+/// Compiles one of them.
+pub fn compile_whole(program: &RustProgram) -> Result<Compiled, String> {
+    let (ir, assembly) = program.whole()?;
+    Ok(Compiled { ir, assembly })
 }
 
 /// The programs that the project's tests are made from, for the call graph.

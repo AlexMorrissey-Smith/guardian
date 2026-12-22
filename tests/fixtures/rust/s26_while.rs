@@ -22,6 +22,16 @@ fn waits(mut at: u32, end: &u32, items: &mut Items) {
         items.push(item);
     }
 }
+fn looks(items: &mut Items) {
+    while let Some(item) = items.peek() {
+        items.step(item);
+    }
+    while let Some(item) = items.peek() {
+        items.next();
+    }
+    assert!(items.count() > 0);
+    assert!(items.count() < 9);
+}
 #[cfg(test)]
 mod tests {
     fn helper(items: &mut Items) {

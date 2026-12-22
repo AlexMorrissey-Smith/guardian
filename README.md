@@ -4,7 +4,7 @@ Power of Ten rules for Zig and Rust, with one analyser that runs on any source t
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So does `callgraph`, for recursion and stack arrays but not stack bounds. So do `mutate`, which builds most mutants into one program, and `fuzz`. Stack bounds aren't built for Rust yet (see [docs/rust-plan.md](docs/rust-plan.md)). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
+**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So do `callgraph`, with stack bounds, `mutate`, which builds most mutants into one program, and `fuzz`. What is left is in [docs/rust-plan.md](docs/rust-plan.md). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
 
 ## Layout
 

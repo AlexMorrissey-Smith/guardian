@@ -297,7 +297,7 @@ mod tests {
             ("src/bin/tool/lost.rs", ""),
             (
                 "tests/it.rs",
-                "mod common; const C: &str = \"tests/ui/*.rs\";",
+                "mod common; const C: &str = \"tests/ui/*.rs\"; const E: &str = \"other\";",
             ),
             ("tests/common/mod.rs", "const D: &str = \"/tests/cases\";"),
             ("tests/ui/fails.rs", ""),

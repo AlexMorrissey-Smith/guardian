@@ -432,6 +432,24 @@ What differs from the plan:
 - **R21 is three lints,** at guardian's levels: `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block` and `unsafe_op_in_unsafe_fn`. A package with its own `[lints]` keeps its own.
 - **Not built:** S31 and S32 inside `unsafe` functions, and Miri as a step of `check`. Code that follows R9 has no `unsafe`, and nothing here would have tested them.
 
+**Phase 9 is done** (22 December 2026), on `rust-phase-9`. Against its "done when":
+
+- **A known program's bound is within 10% of its measured use, or above it.** Four threads painted their stacks and read how much was used. The bounds were 19,520 to 20,864 bytes; the use, 2,448 to 15,856. Down to the project's own deepest function, where std's printing isn't in the way, two were 7,392 and 9,472 bytes against 7,584 and 9,712 used, 2.5% under: the rest is the system's C code, which isn't counted. `callgraph_bounds_a_rust_thread` measures a thread the same way each time.
+- **Bounds are finite where the project doesn't recurse:** 22,416 bytes for that program's `main`. guardian's own are unbounded, since it recurses over syntax trees, and a call through a pointer is matched by type alone.
+- **Time and size on guardian**, on its USB disk: 5.6 s with nothing changed (hyperfine, 3 runs), 2 min after an edit, most of it waiting for the disk, against about 17 s without bounds. The IR and assembly are 520 MB, reading them takes 1.5 GB of memory, and the folder is 937 MB. So `check` makes this build only when `guardian.toml` asks.
+- **Zig:** gui's `callgraph` is the same without instance numbers.
+
+What it took, beyond the plan:
+
+- **`catch_unwind` is in `std::panicking`,** so cutting off panics by that name also cut off all that a thread runs. It is told apart, and what it is given is called only by what gave it.
+- **What only a panic points to** can be called only from a panic's code. Without that, any `Box<dyn FnOnce()>` could print a backtrace: 76 KB for `main`, and 34 KB with it.
+- **Running out of memory** counts as a panic.
+- **A thread's closure** is called only by the function the system starts.
+- **"At least"** is said where another crate recurses, since each turn is counted once. Sorting in std is enough to cause it, so most bounds say it.
+- **Large frames** are taken a page at a time, in a loop. The reader takes the loop's end, on ARM and x86-64; only ARM was run.
+
+These rest on names inside std (`spawn_unchecked`, `catch_unwind`, `__rust_try`), read from Rust 1.100. If std renames `spawn_unchecked`, no thread is listed and `callgraph_bounds_a_rust_thread` fails. If it renames another, a bound grows, or stops short of what a thread runs, which the same test sees.
+
 **On `Alter`** (20 December 2026). Lint: 43,058 rule violations, matching the old version's counts, in 1.05 s; one file at the 99th percentile in 15.5 ms, the largest in 41.9 ms; with a baseline it passes. In 40 sampled findings, 6 were false: R2 took `std::array::from_fn` for `iter::from_fn` and a two-argument `repeat` helper for `iter::repeat`, R8 took an enum variant named `Any` for `std::any::Any`, and R1 took a local closure named like a function for a call to it. All four are fixed, with fixtures: a bare name is std's unless a `use` brings it from another module, a qualified one only under `iter` or `any`, `repeat` needs std's one argument, and a name a function binds isn't a call to another function. That took 394 findings away (R2 1,152 to 838, R8 572 to 508, R1 467 to 451); no other finding changed, and the lint costs 0.77% more instructions. `check` was too slow, for two reasons of guardian's, now fixed:
 
 - **Clippy built from cold for nothing:** every package has its own `[lints]`, so Clippy ran as the project's own `cargo clippy`, yet built in `.guardian/rust/target`: 12 min 24 s. Without guardian's flags it now builds in the project's `target`, as the tests do: 121 s the first time, 0.93 s warm.
@@ -497,6 +515,6 @@ Answered on 20 December 2026.
 - The current `tree-sitter-rust`; only a 2024 copy was tested.
 - Whether a Clippy build in `.guardian/` stays fast on a workspace the size of `Alter`.
 - Combined mutation beyond one hand-made function, and how many compile rounds real code needs.
-- Stack bounds on anything but two tiny programs. Old guardian's own bound came out unbounded, because `syn` recurses.
+- Stack bounds on a large program that doesn't recurse.
 - x86-64, Linux and Windows. Every measurement was on an arm64 Mac.
 - The old claim that 59,523 findings on 60 crates matched the legacy tool; that tool is retired.
