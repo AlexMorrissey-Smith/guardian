@@ -435,6 +435,38 @@ fn init_rust_beside_zig_names_both() {
     );
 }
 
+/// `init` leaves a project's own git hooks on, wherever they are, and says what to add to them.
+#[test]
+fn init_keeps_the_projects_own_hooks() {
+    let repo = Repo::new("init-hooks");
+    repo.write("tools/hooks/pre-commit", "#!/bin/sh\nexit 0\n");
+    repo.git(&["config", "core.hooksPath", "tools/hooks"]);
+    let init = repo.guardian(&["init", "rust", ".", "--no-check"]);
+    let said = stderr(&init);
+    assert!(init.status.success(), "{said}");
+    assert!(
+        said.contains("add these lines to `tools/hooks/pre-commit`"),
+        "{said}"
+    );
+    assert!(said.contains("guardian lint --changed=HEAD"), "{said}");
+    assert!(!said.contains("pre-commit hook on"), "{said}");
+    assert!(!repo.file(".githooks").exists());
+    let config = std::fs::read_to_string(repo.file(".git/config")).expect("git's settings");
+    assert!(config.contains("hooksPath = tools/hooks"), "{config}");
+
+    let usual = Repo::new("init-usual-hooks");
+    usual.write(".git/hooks/pre-push", "#!/bin/sh\nexit 0\n");
+    let said_usual = stderr(&usual.guardian(&["init", "rust", ".", "--no-check"]));
+    assert!(said_usual.contains(".git/hooks/pre-commit"), "{said_usual}");
+    let unset = std::fs::read_to_string(usual.file(".git/config")).expect("git's settings");
+    assert!(!unset.contains("hooksPath"), "{unset}");
+
+    let fresh = Repo::new("init-no-hooks");
+    let said_fresh = stderr(&fresh.guardian(&["init", "rust", ".", "--no-check"]));
+    assert!(said_fresh.contains("pre-commit hook on"), "{said_fresh}");
+    assert!(fresh.file(".githooks/pre-commit").exists());
+}
+
 /// `init rust` keeps a project's own `clippy.toml`, and says what it doesn't ban.
 #[test]
 fn init_rust_says_what_your_clippy_configuration_lacks() {

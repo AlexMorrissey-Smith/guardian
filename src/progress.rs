@@ -1,5 +1,6 @@
 //! What a long command is doing, for whoever waits for it: each step's name and time, a line
-//! every ten seconds while mutants run, and the same in `.guardian/progress.txt` for another
+//! every ten seconds while mutants run, one for each step every thirty with the last line of
+//! its output and how long it has been quiet, and the same in `.guardian/progress.txt` for another
 //! process to read. It also sees to an orderly end when guardian is asked to stop.
 //!
 //! S13 exception: progress goes to standard error, which isn't buffered, so it shows at once
@@ -16,6 +17,10 @@ use std::time::{Duration, Instant};
 pub const FILE: &str = ".guardian/progress.txt";
 /// How often a line is printed while mutants run.
 const LINE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often each step under way gets a line.
+const STEPS_INTERVAL: Duration = Duration::from_secs(30);
+/// A step that has printed nothing for this long is said to be quiet.
+const QUIET_MIN: Duration = Duration::from_secs(30);
 /// How often the file is written.
 const FILE_INTERVAL: Duration = Duration::from_secs(2);
 /// How often a signal is looked for.
@@ -47,6 +52,19 @@ struct Mutation {
     timed_out: usize,
     no_compile: usize,
     survivors: Vec<String>,
+    /// The tests or other pieces of this phase that are done, of how many. None when they
+    /// aren't counted.
+    pieces: Option<(usize, usize)>,
+    /// Those under way, by name.
+    under_way: Vec<(String, Instant)>,
+}
+
+/// A command under way whose output goes to a log.
+#[derive(Debug)]
+struct Logged {
+    log: PathBuf,
+    /// When it last printed something.
+    printed: Instant,
 }
 
 /// The project a partial report is for, and what its first lines say.
@@ -66,11 +84,14 @@ struct State {
     started: Instant,
     /// Those under way: fuzzing goes on beside the others.
     steps: Vec<(String, Instant)>,
+    /// The commands of those steps.
+    commands: Vec<Logged>,
     mutation: Option<Mutation>,
     partial: Option<Partial>,
     /// Folders to remove when stopped.
     copies: Option<PathBuf>,
     last_line: Instant,
+    last_steps: Instant,
 }
 
 // R6 exception: a signal can stop guardian at any point, and needs what to report and clean up.
@@ -103,10 +124,12 @@ impl Watch {
             root: Some(root.to_path_buf()),
             started: now,
             steps: Vec::new(),
+            commands: Vec::new(),
             mutation: None,
             partial: None,
             copies: None,
             last_line: now,
+            last_steps: now,
         });
         crate::process::catch_signals();
         std::thread::spawn(watch);
@@ -144,6 +167,9 @@ fn watch() {
             };
             if state.mutation.is_some() && state.last_line.elapsed() >= LINE_INTERVAL {
                 state.print_line();
+            }
+            if state.last_steps.elapsed() >= STEPS_INTERVAL {
+                state.print_steps();
             }
             if last_file.is_none_or(|last| last.elapsed() >= FILE_INTERVAL) {
                 last_file = Some(Instant::now());
@@ -187,10 +213,8 @@ impl State {
             shown(self.started.elapsed())
         );
         for (name, started) in &self.steps {
-            append(
-                &mut text,
-                format_args!("step: {name}, {}\n", shown(started.elapsed())),
-            );
+            let step = self.step_line(name, *started);
+            append(&mut text, format_args!("step: {step}\n"));
         }
         if let Some(mutation) = &self.mutation {
             append(&mut text, format_args!("{}\n", mutation.line()));
@@ -212,6 +236,52 @@ impl State {
         if let Some(mutation) = &self.mutation {
             eprintln!("guardian: {}", mutation.line());
         }
+    }
+
+    /// A line for each step under way. Mutation testing has its own, unless a command of its
+    /// own is running.
+    fn print_steps(&mut self) {
+        self.last_steps = Instant::now();
+        for (name, started) in &self.steps {
+            let has_line = name == "mutate" && self.mutation.is_some();
+            if !has_line || self.command_of(name).is_some() {
+                eprintln!("guardian: {}", self.step_line(name, *started));
+            }
+        }
+    }
+
+    /// The command that a step is running: its log is named after the step.
+    fn command_of(&self, step: &str) -> Option<&Logged> {
+        let name = step.split(" (`").next().unwrap_or(step);
+        let log = crate::check::log_name(name);
+        assert!(!log.is_empty(), "every step has a name");
+        self.commands.iter().find(|command| {
+            let file = command.log.file_name().unwrap_or_default();
+            file.to_string_lossy().starts_with(&log)
+        })
+    }
+
+    /// A step's name and time, the last line it printed, and what it is at if it is quiet.
+    fn step_line(&self, step: &str, started: Instant) -> String {
+        let name = step.split(" (`").next().unwrap_or(step);
+        let mut line = format!("{name}, {}", shown(started.elapsed()));
+        let Some(command) = self.command_of(step) else {
+            return line;
+        };
+        let tail = crate::stall::tail(&command.log);
+        if let Some(last) = crate::stall::last_line(&tail) {
+            append(&mut line, format_args!(": {last}"));
+        }
+        let quiet = command.printed.elapsed();
+        if quiet >= QUIET_MIN {
+            let doing = crate::stall::doing(&tail).words().0;
+            append(
+                &mut line,
+                format_args!(" (quiet for {}: {doing})", shown(quiet)),
+            );
+        }
+        assert!(!line.contains('\n'), "{line}");
+        line
     }
 
     /// The report of a run that was stopped. Only `result: pass` is a pass.
@@ -278,6 +348,16 @@ impl Mutation {
                 self.phase
             ),
         );
+        if let Some((done, total)) = self.pieces {
+            append(&mut line, format_args!(", {done} of {total}"));
+        }
+        if let Some((name, started)) = self.under_way.first() {
+            // They are in the order they started, so this one has taken the longest.
+            append(
+                &mut line,
+                format_args!(", on `{name}` for {}", shown(started.elapsed())),
+            );
+        }
         if let Some(left) = self.left() {
             append(&mut line, format_args!(", about {} left", shown(left)));
         }
@@ -391,6 +471,8 @@ pub fn mutation(total: usize) {
             timed_out: 0,
             no_compile: 0,
             survivors: Vec::new(),
+            pieces: None,
+            under_way: Vec::new(),
         });
     });
 }
@@ -403,8 +485,83 @@ pub fn phase(name: &str, work: f64) {
             mutation.phase_started = Instant::now();
             mutation.work = work;
             mutation.work_done = 0.0;
+            mutation.pieces = None;
+            mutation.under_way.clear();
         }
         state.print_line();
+    });
+}
+
+/// The pieces of this phase, to be counted as each one ends.
+pub fn pieces(total: usize) {
+    change(|state| {
+        if let Some(mutation) = &mut state.mutation {
+            mutation.pieces = Some((0, total));
+        }
+    });
+}
+
+/// One piece of a phase, by name, until it is dropped.
+#[derive(Debug)]
+pub struct Piece(String);
+
+/// Starts a piece of this phase.
+pub fn piece(name: &str) -> Piece {
+    assert!(!name.is_empty(), "a line names it");
+    change(|state| {
+        if let Some(mutation) = &mut state.mutation {
+            mutation.under_way.push((name.to_owned(), Instant::now()));
+        }
+    });
+    Piece(name.to_owned())
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        change(|state| {
+            let Some(mutation) = &mut state.mutation else {
+                return;
+            };
+            let mut under_way = mutation.under_way.iter();
+            if let Some(at) = under_way.position(|(name, _)| *name == self.0) {
+                mutation.under_way.remove(at);
+            }
+            if let Some((done, _)) = &mut mutation.pieces {
+                *done += 1;
+            }
+        });
+    }
+}
+
+/// A command whose output goes to `log`, until it is dropped.
+#[derive(Debug)]
+pub struct Shown(PathBuf);
+
+/// Has the lines about a step repeat what its command prints.
+pub fn logged(log: &Path) -> Shown {
+    assert!(log.file_name().is_some(), "a log is a file");
+    change(|state| {
+        state.commands.push(Logged {
+            log: log.to_path_buf(),
+            printed: Instant::now(),
+        });
+    });
+    Shown(log.to_path_buf())
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        change(|state| state.commands.retain(|command| command.log != self.0));
+    }
+}
+
+/// The command with this log has printed something.
+pub fn grew(log: &Path) {
+    change(|state| {
+        let mut commands = state.commands.iter_mut();
+        if let Some(command) = commands.find(|command| command.log == log) {
+            command.printed = Instant::now();
+        }
     });
 }
 
@@ -466,7 +623,57 @@ mod tests {
             timed_out: 1,
             no_compile: 1,
             survivors: vec!["a.zig:1: `<` -> `<=`".to_owned()],
+            pieces: None,
+            under_way: Vec::new(),
         }
+    }
+
+    fn state_of(steps: &[&str], mutation: Option<Mutation>) -> State {
+        let now = Instant::now();
+        State {
+            root: None,
+            started: now,
+            steps: steps.iter().map(|&name| (name.to_owned(), now)).collect(),
+            commands: Vec::new(),
+            mutation,
+            partial: None,
+            copies: None,
+            last_line: now,
+            last_steps: now,
+        }
+    }
+
+    /// A step's line has the last thing its command printed, and says when it has gone quiet
+    /// and at what.
+    #[test]
+    fn a_step_says_what_it_is_at() {
+        let dir = crate::testing::TempDir::new("progress-step");
+        dir.write("rust-test-dev.log", "   Compiling a v0.1.0\n");
+        let mut state = state_of(&["rust-test-dev (`cargo test`)", "callgraph"], None);
+        let now = Instant::now();
+        let long_ago = now.checked_sub(Duration::from_secs(90)).unwrap_or(now);
+        state.commands.push(Logged {
+            log: dir.path().join("rust-test-dev.log"),
+            printed: now,
+        });
+        let text = state.text("running");
+        assert!(text.contains(": Compiling a v0.1.0\n"), "{text}");
+        assert!(text.contains("step: callgraph, 0.0s\n"), "{text}");
+        state.commands[0].printed = long_ago;
+        let quiet = state.text("running");
+        assert!(quiet.contains("(quiet for 1m30s: compiling)"), "{quiet}");
+    }
+
+    /// A phase with pieces counts them, and names the one that has taken the longest.
+    #[test]
+    fn pieces_are_counted_and_named() {
+        let mut mutation = mutation_of(20);
+        mutation.pieces = Some((3, 40));
+        let now = Instant::now();
+        mutation.under_way = vec![("tests::slow".to_owned(), now), ("b".to_owned(), now)];
+        let line = mutation.line();
+        assert!(line.contains("3 of 40, on `tests::slow` for "), "{line}");
+        assert!(!line.contains("`b`"), "{line}");
     }
 
     /// The line has every count, and the time left follows from the work done.
@@ -485,16 +692,7 @@ mod tests {
     /// A stopped run's report says so, and is never read as a pass.
     #[test]
     fn a_partial_report_is_no_pass() {
-        let now = Instant::now();
-        let state = State {
-            root: None,
-            started: now,
-            steps: vec![("mutate".to_owned(), now)],
-            mutation: Some(mutation_of(20)),
-            partial: None,
-            copies: None,
-            last_line: now,
-        };
+        let state = state_of(&["mutate"], Some(mutation_of(20)));
         let text = state.partial_report(&Partial {
             path: PathBuf::new(),
             header: "commit: a\nfingerprint: b\nbase: c\n".to_owned(),

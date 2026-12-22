@@ -217,11 +217,9 @@ impl Run<'_> {
         let ended = crate::process::run_logged(&mut command, log, crate::process::idle_limit());
         let ok = match ended {
             crate::process::Ended::Exited(status) => status.success(),
-            crate::process::Ended::Silent(idle) => {
-                return Err(format!(
-                    "cargo clippy printed nothing for {} minute(s), and was stopped",
-                    idle.as_secs() / 60
-                ));
+            crate::process::Ended::Silent(quiet) => {
+                let why = crate::check::stopped_text(log, quiet);
+                return Err(format!("cargo clippy hangs\n{why}"));
             }
             crate::process::Ended::NotRun(error) => return Err(format!("cargo clippy: {error}")),
         };

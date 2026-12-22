@@ -557,8 +557,8 @@ fn choose_command(
                 });
             }
             crate::process::Ended::Exited(_) => {}
-            crate::process::Ended::Silent(_) => {
-                return Err(unchanged_tests("hang", &command, &output));
+            crate::process::Ended::Silent(quiet) => {
+                return Err(hung_tests(&command, &output, &log, quiet));
             }
             crate::process::Ended::NotRun(error) => return Err(format!("{}: {error}", command[0])),
         }
@@ -579,6 +579,14 @@ fn new_seed() -> u32 {
     let since = std::time::UNIX_EPOCH.elapsed();
     let since = since.unwrap_or_else(|error| error.duration());
     since.subsec_nanos()
+}
+
+/// The same, of tests that were stopped for silence: what they were at, and what was running.
+fn hung_tests(command: &[String], output: &str, log: &Path, quiet: Duration) -> String {
+    assert!(!command.is_empty(), "a command names a program");
+    let why = unchanged_tests("hang", command, output);
+    assert!(why.contains("hang"), "{why}");
+    format!("{why}\n{}", crate::check::stopped_text(log, quiet))
 }
 
 /// Why nothing can be said of any mutant: what the tests do before there is one.

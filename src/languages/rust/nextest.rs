@@ -12,7 +12,7 @@ use std::process::Command;
 /// The first version whose `run` takes `--no-tests pass` and the filters guardian writes.
 const VERSION_MIN: (u64, u64, u64) = (0, 9, 85);
 /// Where a project sets nextest up.
-const CONFIG: &str = ".config/nextest.toml";
+pub const CONFIG: &str = ".config/nextest.toml";
 /// How its output starts the line of a test that failed, before the time it took. A test that
 /// crashed has the signal's name.
 const FAILURES: [&str; 3] = ["FAIL", "TIMEOUT", "SIG"];

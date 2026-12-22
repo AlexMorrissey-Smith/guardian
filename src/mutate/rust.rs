@@ -14,6 +14,7 @@
 //! needs, and the operating system takes it all back when it exits.
 
 mod combined;
+mod limits;
 
 use super::saved::{self, Depends, Saved};
 use super::{
@@ -31,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const LANGUAGE: Language = Language::Rust;
@@ -67,7 +69,9 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
     progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
     let configured = configured_command(LANGUAGE, build_root)?;
     let compiler = cargo::compiler_version(build_root);
-    let default = ["cargo".to_owned(), "test".to_owned()];
+    let limits = nextest_limits(&workspace, build_root)?;
+    let runner = if limits.is_some() { "nextest" } else { "test" };
+    let default = ["cargo".to_owned(), runner.to_owned()];
     let command = configured.as_deref().unwrap_or(&default);
     let saved = Saved::open(
         build_root,
@@ -96,6 +100,8 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
             workspace: &workspace,
             packages: &packages,
             configured,
+            limits,
+            alone: Mutex::new(()),
             rechecks_all: !super::zig::skips_proven(build_root)?,
         };
         keep_cache_of(&engine.home, &compiler);
@@ -105,6 +111,27 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
         }
     }
     Ok(Tested { targets, results })
+}
+
+/// What a project that sets nextest up says of its tests, if nextest is there to run them. Such
+/// tests may fail beside each other under `cargo test`, which has no such limits.
+fn nextest_limits(
+    workspace: &Workspace,
+    build_root: &Path,
+) -> Result<Option<limits::Settings>, String> {
+    let path = workspace.root.join(nextest::CONFIG);
+    if !path.is_file() || !nextest::is_wanted(workspace, build_root)? {
+        return Ok(None);
+    }
+    assert!(
+        path.starts_with(&workspace.root),
+        "it is the workspace's own"
+    );
+    let shown = path.display();
+    let text = std::fs::read_to_string(&path).map_err(|error| format!("{shown}: {error}"))?;
+    let limits = limits::settings(&text).map_err(|error| format!("{shown}: {error}"))?;
+    assert!(limits.rules.iter().all(|rule| !rule.filter.is_empty()));
+    Ok(Some(limits))
 }
 
 /// The verdicts that earlier runs left, where they still hold.
@@ -285,6 +312,10 @@ struct Engine<'a> {
     /// The package of each target.
     packages: &'a [String],
     configured: Option<Vec<String>>,
+    /// What `.config/nextest.toml` says, where nextest runs the tests.
+    limits: Option<limits::Settings>,
+    /// Held while tests with such limits run in a copy, as nextest knows of its own run only.
+    alone: Mutex<()>,
     /// `[mutate] recheck = "all"`: a mutant the combined build missed is built by itself too.
     rechecks_all: bool,
 }
@@ -501,10 +532,25 @@ impl Engine<'_> {
                 is_empty: false,
             };
         }
-        let mut run: Vec<String> = ["cargo", "test", "-p", package].map(str::to_owned).to_vec();
-        run.extend(self.workspace.locking().iter().map(|&flag| flag.to_owned()));
-        let mut build = run.clone();
-        build.push("--no-run".to_owned());
+        let locking = self.workspace.locking();
+        let with_flags = |words: &[&str]| -> Vec<String> {
+            let words = words.iter().chain(locking);
+            words.map(|&word| word.to_owned()).collect()
+        };
+        let build = with_flags(&["cargo", "test", "-p", package, "--no-run"]);
+        let run = if self.limits.is_some() {
+            with_flags(&[
+                "cargo",
+                "nextest",
+                "run",
+                "--no-tests",
+                "pass",
+                "-p",
+                package,
+            ])
+        } else {
+            with_flags(&["cargo", "test", "-p", package])
+        };
         Tests {
             build: Some(build),
             run,
@@ -567,18 +613,17 @@ impl Engine<'_> {
         let started = Instant::now();
         let ended = crate::process::run_logged(&mut command, &log, crate::process::idle_limit());
         let took = started.elapsed();
-        let what = match ended {
+        let (what, silent) = match ended {
             Ended::Exited(status) if status.success() => return Ok(took),
-            Ended::Exited(_) => "fail",
-            Ended::Silent(_) => "hang",
+            Ended::Exited(_) => ("fail", None),
+            Ended::Silent(quiet) => ("hang", Some(quiet)),
             Ended::NotRun(error) => return Err(format!("{}: {error}", argv[0])),
         };
-        let output = crate::read::log(&log);
         Err(format!(
             "the tests {what} before any change, in a copy of the project without `.git` (`{}`); \
              fix them first.\n{}",
             argv.join(" "),
-            crate::check::failure_text(LANGUAGE, &output)
+            crate::check::failure_detail(LANGUAGE, &log, silent)
         ))
     }
 
@@ -629,6 +674,11 @@ impl Engine<'_> {
             }
             return Outcome::NoCompile;
         }
+        let is_limited = self
+            .limits
+            .as_ref()
+            .is_some_and(|limits| !limits.rules.is_empty());
+        let _alone = is_limited.then(|| self.alone.lock().unwrap_or_else(PoisonError::into_inner));
         let (outcome, _) = run(&tests.run, tests.limit);
         // It compiled, so what the tests print about compiling is their own.
         if outcome == Outcome::NoCompile {

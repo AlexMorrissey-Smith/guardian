@@ -8,6 +8,7 @@
 //!   `ROUNDS_MAX` times. It is built by itself afterwards, where it may compile; an error that
 //!   no mutant can be blamed for leaves them all to that.
 //! - Each test runs alone, in a process of its own (`--exact`), first with no mutant chosen.
+//!   Those that `.config/nextest.toml` keeps apart are kept apart here too ([`limits`]).
 //!   One that fails then is set aside, and named; it can't judge a mutant here, so a mutant
 //!   that the rest miss in its package is built by itself, where every test runs.
 //! - The unchanged run of each test notes the switches it reaches. Until a mutant's switch is
@@ -23,6 +24,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
+use super::limits::{self, Gate, Need, Needs};
 use super::{Engine, LANGUAGE, Tests};
 use crate::languages::rust::combine::{self, Choice, Expanded, Site};
 use crate::languages::rust::mutants;
@@ -64,9 +66,18 @@ struct Active {
 struct Test {
     binary: usize,
     name: String,
+    /// What it takes of what the tests share.
+    need: Need,
     elapsed: Duration,
     /// The switches it reached, and how often.
     reached: BTreeMap<u32, u64>,
+}
+
+/// A test that a binary lists, before it has run.
+struct Listed {
+    binary: usize,
+    name: String,
+    need: Need,
 }
 
 /// A test binary of the combined build.
@@ -371,8 +382,10 @@ impl Build<'_> {
     ) -> Vec<Option<Verdict>> {
         assert!(workers > 0, "something runs the tests");
         progress::phase("timing each test", 0.0);
+        let gate = Gate::new(workers, &self.engine.limits.clone().unwrap_or_default());
         let listed = self.list(binaries);
-        let (tests, set_aside) = self.baseline(binaries, &listed, workers);
+        progress::pieces(listed.len());
+        let (tests, set_aside) = self.baseline(binaries, &listed, &gate, workers);
         let packages_set_aside: BTreeSet<&str> = set_aside
             .iter()
             .map(|test| binaries[test.0].package.as_str())
@@ -390,7 +403,7 @@ impl Build<'_> {
         let judged = in_turn(workers, active.len(), |worker, at| {
             let entry = &active[at];
             let package = engine.packages[entry.file].as_str();
-            let mut verdict = self.try_mutant(binaries, &tests, entry, package, worker);
+            let mut verdict = self.try_mutant((binaries, &gate), &tests, entry, package, worker);
             let is_unsure = engine.rechecks_all || packages_set_aside.contains(package);
             if verdict
                 .as_ref()
@@ -411,7 +424,8 @@ impl Build<'_> {
     }
 
     /// Each binary's tests, by name.
-    fn list(&self, binaries: &[Binary]) -> Vec<(usize, String)> {
+    fn list(&self, binaries: &[Binary]) -> Vec<Listed> {
+        let needs = self.needs(binaries);
         let mut listed = Vec::new();
         for (index, binary) in binaries.iter().enumerate() {
             let mut command = self.test_command(binary);
@@ -421,14 +435,58 @@ impl Build<'_> {
             };
             let text = String::from_utf8_lossy(&output.stdout);
             let names = text.lines().filter_map(|line| line.strip_suffix(": test"));
-            listed.extend(names.map(|name| (index, name.to_owned())));
+            listed.extend(names.map(|name| {
+                let key = (binary.package.clone(), binary.name.clone(), name.to_owned());
+                Listed {
+                    binary: index,
+                    name: name.to_owned(),
+                    need: limits::need_of(&needs, &key),
+                }
+            }));
         }
-        assert!(listed.iter().all(|(index, _)| *index < binaries.len()));
+        assert!(listed.iter().all(|test| test.binary < binaries.len()));
         assert!(
-            listed.iter().all(|(_, name)| !name.is_empty()),
+            listed.iter().all(|test| !test.name.is_empty()),
             "each test has a name"
         );
         listed
+    }
+
+    /// Which tests the project keeps apart from others. nextest is asked about each limit, for
+    /// one package at a time, as each was built: then nothing is built again.
+    fn needs(&self, binaries: &[Binary]) -> Needs {
+        let engine = self.engine;
+        let target = crate::languages::copy_cache(LANGUAGE, self.copy);
+        let packages: BTreeSet<&str> = binaries.iter().map(|one| &*one.package).collect();
+        let mut needs = Needs::new();
+        for rule in engine.limits.iter().flat_map(|limits| &limits.rules) {
+            for package in &packages {
+                let mut words = vec!["cargo", "nextest", "list", "--message-format", "json"];
+                words.extend(["--ignore-default-filter", "-p", package, "-E", &rule.filter]);
+                words.extend(engine.workspace.locking());
+                let words: Vec<String> = words.into_iter().map(str::to_owned).collect();
+                let mut command = engine.command(self.copy, &target, &words);
+                if engine.configured.is_some() {
+                    command.envs(crate::languages::copy_environment(LANGUAGE, self.copy));
+                }
+                if let Err(error) = listed_by(&mut command)
+                    .and_then(|listed| limits::add(&mut needs, rule, &listed))
+                {
+                    eprintln!(
+                        "guardian: nextest can't say which tests of {package} `{}` names, so \
+                         their limit isn't kept: {error}",
+                        rule.filter
+                    );
+                }
+            }
+        }
+        assert!(engine.limits.is_some() || needs.is_empty());
+        assert!(
+            needs
+                .keys()
+                .all(|(package, _, _)| packages.contains(&**package))
+        );
+        needs
     }
 
     /// Runs each test alone with no mutant chosen. Returns those that pass, and the binary and
@@ -436,11 +494,14 @@ impl Build<'_> {
     fn baseline(
         &self,
         binaries: &[Binary],
-        listed: &[(usize, String)],
+        listed: &[Listed],
+        gate: &Gate,
         workers: usize,
     ) -> (Vec<Test>, Vec<(usize, String)>) {
         let ran = in_turn(workers, listed.len(), |worker, at| {
-            let (binary, name) = &listed[at];
+            let Listed { binary, name, need } = &listed[at];
+            let _room = gate.enter(*need);
+            let _shown = progress::piece(name);
             let reach = self.copy.with_extension(format!("reach{worker}"));
             if let Err(error) = std::fs::write(&reach, "") {
                 eprintln!("guardian: {}: {error}", reach.display());
@@ -459,17 +520,18 @@ impl Build<'_> {
         });
         let mut tests = Vec::new();
         let mut set_aside = Vec::new();
-        for ((binary, name), (outcome, elapsed, reached)) in listed.iter().zip(ran) {
+        for (test, (outcome, elapsed, reached)) in listed.iter().zip(ran) {
+            let (binary, name) = (test.binary, test.name.clone());
             if outcome == Outcome::Survived {
-                let binary = *binary;
                 tests.push(Test {
                     binary,
-                    name: name.clone(),
+                    name,
+                    need: test.need,
                     elapsed,
                     reached,
                 });
             } else {
-                set_aside.push((*binary, name.clone()));
+                set_aside.push((binary, name));
             }
         }
         tests.sort_by_key(|test| test.elapsed);
@@ -486,7 +548,7 @@ impl Build<'_> {
     /// first that fails twice. None when the tests can't say.
     fn try_mutant(
         &self,
-        binaries: &[Binary],
+        (binaries, gate): (&[Binary], &Gate),
         tests: &[Test],
         entry: &Active,
         package: &str,
@@ -502,6 +564,7 @@ impl Build<'_> {
             let binary = &binaries[test.binary];
             let limit = (test.elapsed * FACTOR).max(LIMIT_MIN);
             let run = |allowed: Duration| {
+                let _room = gate.enter(test.need);
                 let mut command = self.test_command(binary);
                 command.args(["--exact", &test.name]);
                 command.env(combine::TURNS, turns_max.to_string());
@@ -574,6 +637,17 @@ impl Build<'_> {
         }
         (outcome, elapsed)
     }
+}
+
+/// What a command that lists tests printed.
+fn listed_by(command: &mut Command) -> Result<String, String> {
+    let output = crate::process::output(command).map_err(|error| error.to_string())?;
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "it says why it failed");
+    Err(said.trim().to_owned())
 }
 
 /// Reads one line of cargo's JSON messages: a test binary it built, or where an error is.

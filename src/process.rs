@@ -3,7 +3,9 @@
 //!
 //! A step that prints nothing for [`idle_limit`] is stopped: compilers and test runners print
 //! as they go, so a long silence is a hung test, not slow work. Total time isn't limited, so
-//! a large build that keeps printing is never cut short.
+//! a large build that keeps printing is never cut short. A step that waits for cargo's lock is
+//! given [`LOCK_FACTOR`] times as long, as the command that has it may be a long build. What a
+//! step was doing is written down before it is stopped ([`crate::stall`]).
 //!
 //! Nothing guardian starts outlives it. Every group it starts is listed here until it ends, so
 //! a signal that stops guardian stops them all first ([`stop_all`]). A run that is killed
@@ -29,6 +31,8 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(WATCH_MILLIS);
 const IDLE_MINUTES_DEFAULT: u64 = 15;
 /// Overrides [`IDLE_MINUTES_DEFAULT`].
 const IDLE_VARIABLE: &str = "GUARDIAN_IDLE_MINUTES";
+/// How many times longer a step may wait in silence for cargo's lock.
+const LOCK_FACTOR: u32 = 4;
 /// The longest any step runs, so the watch loop has a bound: a week.
 const RUN_SECONDS_MAX: u64 = 7 * 24 * 60 * 60;
 
@@ -65,6 +69,7 @@ pub fn run_logged(command: &mut Command, log: &Path, idle: Duration) -> Ended {
     {
         return Ended::NotRun(format!("{}: {error}", parent.display()));
     }
+    crate::stall::forget(log);
     let file = match std::fs::File::create(log) {
         Ok(file) => file,
         Err(error) => return Ended::NotRun(format!("{}: {error}", log.display())),
@@ -78,6 +83,7 @@ pub fn run_logged(command: &mut Command, log: &Path, idle: Duration) -> Ended {
         Ok(child) => child,
         Err(error) => return Ended::NotRun(error.to_string()),
     };
+    let _shown = crate::progress::logged(log);
     watch(&mut child, log, idle)
 }
 
@@ -101,14 +107,23 @@ fn watch(child: &mut Child, log: &Path, idle: Duration) -> Ended {
         if now != length {
             length = now;
             quiet_since = Instant::now();
-        } else if quiet_since.elapsed() >= idle {
+            crate::progress::grew(log);
+        } else if quiet_since.elapsed() >= idle && !may_wait(log, quiet_since.elapsed(), idle) {
+            crate::stall::record(child.id(), log);
             kill_group(child);
-            return Ended::Silent(idle);
+            return Ended::Silent(quiet_since.elapsed());
         }
         std::thread::sleep(WATCH_INTERVAL);
     }
     kill_group(child);
     Ended::Silent(idle)
+}
+
+/// Whether a step that has been quiet for this long is waiting for cargo's lock, and may go on.
+fn may_wait(log: &Path, quiet: Duration, idle: Duration) -> bool {
+    assert!(quiet >= idle, "it is quiet for too long otherwise");
+    quiet < idle.saturating_mul(LOCK_FACTOR)
+        && crate::stall::doing(&crate::stall::tail(log)) == crate::stall::Doing::Waiting
 }
 
 /// Marks every process a run starts, with the run's token.
@@ -251,11 +266,15 @@ pub fn kill_group(child: &mut Child) {
     assert!(child.id() > 0);
     // Its group is its own (`spawn`), never guardian's.
     assert_ne!(child.id(), std::process::id());
+    let under = crate::stall::under(child.id());
     let mut groups = groups();
     if !system::kill_group(child.id())
         && let Err(error) = child.kill()
     {
         eprintln!("guardian: couldn't stop a hung command: {error}");
+    }
+    for process in under {
+        system::kill(process);
     }
     reap(child);
     groups.live.remove(&child.id());
@@ -553,7 +572,42 @@ mod tests {
         let started = Instant::now();
         let ended = run_logged(&mut command, &log, Duration::from_secs(1));
         assert!(matches!(ended, Ended::Silent(_)), "{ended:?}");
-        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(50));
+        // What it was at is written down first.
+        let record = std::fs::read_to_string(dir.path().join("sleep.stuck.txt"));
+        let record = record.expect("the processes are recorded");
+        assert!(record.contains("sleep 60"), "{record}");
+    }
+
+    /// A command that waits for another cargo is given longer, and one that ends leaves no
+    /// record of an earlier stop.
+    #[test]
+    fn a_wait_for_cargos_lock_is_no_hang() {
+        let dir = crate::testing::TempDir::new("process-lock");
+        dir.write("lock.stuck.txt", "old\n");
+        let mut command = Command::new("sh");
+        let waits = "echo '    Blocking waiting for file lock on build directory'; sleep 2";
+        command.args(["-c", waits]);
+        let log = dir.path().join("lock.log");
+        let ended = run_logged(&mut command, &log, Duration::from_secs(1));
+        assert!(matches!(ended, Ended::Exited(_)), "{ended:?}");
+        assert!(!dir.path().join("lock.stuck.txt").exists());
+    }
+
+    /// A process that has left the group, as nextest's tests do, is stopped with the rest.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stop_reaches_other_groups() {
+        let dir = crate::testing::TempDir::new("process-groups");
+        let mut command = Command::new("sh");
+        // `set -m` gives each job in the background a group of its own.
+        command.args(["-c", "set -m; sleep 47 & echo $!; wait"]);
+        let log = dir.path().join("groups.log");
+        let ended = run_logged(&mut command, &log, Duration::from_secs(1));
+        assert!(matches!(ended, Ended::Silent(_)), "{ended:?}");
+        let number = std::fs::read_to_string(&log).expect("the log is there");
+        let listed = Command::new("ps").args(["-p", number.trim()]).output();
+        assert!(!listed.expect("ps runs").status.success(), "{number}");
     }
 
     /// Something to stop, for the test below.

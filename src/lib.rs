@@ -30,6 +30,7 @@ pub mod reduce;
 pub mod registry;
 pub mod report;
 pub mod scope;
+pub mod stall;
 #[cfg(test)]
 mod testing;
 pub mod triage;

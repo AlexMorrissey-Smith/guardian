@@ -16,7 +16,7 @@ usage: guardian <command> [options]
 
   init zig|rust [<dir>] [--no-check] [--no-git]
            A project with guardian's rules: AGENTS.md, the build files, starter code
-           and the git pre-commit hook. Existing files are kept, never overwritten.
+           and the git pre-commit hook. Existing files and hooks are kept, never overwritten.
   hooks [--install]
            Shows the Claude Code hooks guardian needs in your user settings; --install adds
            them, keeping everything else, after backing the file up.
@@ -28,13 +28,14 @@ usage: guardian <command> [options]
            lines changed since <ref> (default HEAD) and untracked files, with no baseline.
   baseline [<path>...]
            Record today's rule violations in guardian-baseline.txt.
-  check [--base=<ref>] [--all]
+  check [--base=<ref>] [--all] [--quick]
            Everything before calling work done: the tests in debug and safe builds, and
            every rule on lines changed since the last passing check, Clippy's at guardian's
            levels too. What doesn't compile fails it anywhere, and so do Clippy's warnings at
            a project's own `[lints]`. Rust packages whose files are as they were when their
            tests passed are left out; --all runs them too. --base chooses the commit to
-           compare with. Writes .guardian/check-report.txt.
+           compare with. --quick runs only the tests and lints, and is no pass. Writes
+           .guardian/check-report.txt.
   format [--changed=<ref>]
            Whether the files changed since <ref> (default HEAD) are laid out as cargo fmt or
            zig fmt would, as check asks. Changes nothing. The pre-commit hook runs it.

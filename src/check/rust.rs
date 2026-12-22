@@ -457,7 +457,7 @@ fn unformatted_text(
              `rustfmt.toml`, so\n    rustfmt's defaults count, not your own settings; with an \
              empty one, plain `cargo fmt` agrees\n"
         });
-        for line in output.lines().take(super::FAILURE_LINES_MAX) {
+        for line in output.lines().take(super::failures::TAIL_LINES_MAX) {
             append(&mut text, format_args!("    {line}\n"));
         }
     }

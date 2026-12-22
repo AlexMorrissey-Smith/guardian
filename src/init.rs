@@ -6,7 +6,8 @@
 //! - Rust: Cargo.toml with the `release-safe` profile and the registry's lints, clippy.toml,
 //!   rustfmt.toml, a starter `src/main.rs` and `src/lib.rs`, and `tests/no_alloc.rs`.
 //!
-//! An existing file is never overwritten: it is kept, and said so. A project that already has
+//! An existing file is never overwritten: it is kept, and said so. A project with git hooks of
+//! its own keeps those too, and is told what to add to them. A project that already has
 //! guardian's rules for another language keeps its AGENTS.md, and `guardian.toml` names both.
 //!
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
@@ -16,7 +17,7 @@ use crate::agents;
 use crate::languages::rust::clippy;
 use crate::project::Project;
 use crate::registry::{Language, Registry};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const ZIG_BUILD: &str = include_str!("../templates/zig/build.zig");
@@ -31,6 +32,17 @@ const RUST_GITIGNORE: &str = include_str!("../templates/rust/gitignore");
 /// One hook for every language.
 const PRE_COMMIT: &str = include_str!("../templates/githooks/pre-commit");
 const CLAUDE: &str = include_str!("../templates/CLAUDE.md");
+/// The folder of the hook that guardian writes, as `core.hooksPath` names it.
+const GUARDIAN_HOOKS: &str = ".githooks";
+/// The hooks that a project may run around a commit or a push. git's own samples end in
+/// `.sample`.
+const GIT_HOOKS: [&str; 5] = [
+    "pre-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-push",
+];
 const EXCEPTIONS_FILE: &str = crate::approved::FILE_DEFAULT;
 const EXCEPTIONS: &str = include_str!("../templates/exceptions.md");
 const RUST_EXCEPTIONS: &str = include_str!("../templates/rust/exceptions.md");
@@ -322,6 +334,9 @@ fn write_shared(
     opt_in(language, directory)?;
     write(directory, "CLAUDE.md", CLAUDE, false)?;
     add_ignores(directory, gitignore)?;
+    if own_hooks(directory).is_some() {
+        return Ok(()); // `set_up_git` says what to add to them.
+    }
     let hook = directory.join(".githooks/pre-commit");
     if let Ok(existing) = std::fs::read_to_string(&hook)
         && !FORMAT_COMMANDS
@@ -443,7 +458,44 @@ fn make_executable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A repository, if the directory isn't in one already, with the pre-commit hook turned on.
+/// The folder that git takes the project's hooks from, if they are its own: one that
+/// `core.hooksPath` names, or git's usual one with a hook in it. Pointing git at guardian's
+/// folder would turn those hooks off without a word.
+fn own_hooks(directory: &Path) -> Option<PathBuf> {
+    if !directory.is_dir() {
+        return None;
+    }
+    let chosen = crate::git::run(directory, &["config", "core.hooksPath"]).ok();
+    let chosen = chosen.map(|path| path.trim().to_owned());
+    if let Some(path) = chosen.filter(|path| !path.is_empty()) {
+        return (path.trim_end_matches('/') != GUARDIAN_HOOKS).then(|| PathBuf::from(path));
+    }
+    let usual = crate::git::run(directory, &["rev-parse", "--git-path", "hooks"]).ok()?;
+    let usual = PathBuf::from(usual.trim());
+    let entries = std::fs::read_dir(directory.join(&usual)).ok()?;
+    let mut names = entries.flatten().map(|entry| entry.file_name());
+    let has_hook = names.any(|name| GIT_HOOKS.iter().any(|hook| name == *hook));
+    assert!(!usual.as_os_str().is_empty(), "git names a folder");
+    has_hook.then_some(usual)
+}
+
+/// What to say about hooks that were left alone, with what to add to them.
+fn hooks_kept(folder: &Path) -> String {
+    assert!(!folder.as_os_str().is_empty(), "git names a folder");
+    let hook = folder.join("pre-commit");
+    let text = format!(
+        "guardian: git takes this project's hooks from `{}`, so they are left as they are. To \
+         check each commit, add these lines to `{}`:\n    {}\n    guardian lint --changed=HEAD",
+        folder.display(),
+        hook.display(),
+        FORMAT_COMMANDS[0]
+    );
+    assert!(text.contains("left as they are"));
+    text
+}
+
+/// A repository, if the directory isn't in one already, with the pre-commit hook turned on
+/// unless the project has hooks of its own.
 fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
     let inside = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -453,7 +505,11 @@ fn set_up_git(language: Language, directory: &Path) -> Result<(), String> {
         crate::git::run(directory, &["init", "--quiet"])?;
         eprintln!("guardian: created a git repository");
     }
-    crate::git::run(directory, &["config", "core.hooksPath", ".githooks"])?;
+    if let Some(folder) = own_hooks(directory) {
+        eprintln!("{}", hooks_kept(&folder));
+        return Ok(());
+    }
+    crate::git::run(directory, &["config", "core.hooksPath", GUARDIAN_HOOKS])?;
     let formatter = match language {
         Language::Zig => "zig fmt",
         Language::Rust => "cargo fmt",

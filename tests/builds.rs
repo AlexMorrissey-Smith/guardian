@@ -1097,6 +1097,94 @@ fn check_uses_nextest_where_it_is_set_up() {
     assert!(log.is_ok_and(|log| log.contains("2 tests run: 0 passed, 2 failed")));
 }
 
+/// A quick check runs the tests and the lints alone, and isn't taken for a pass. A test that
+/// fails beside the other steps and passes by itself leaves its first output, with its error.
+#[test]
+fn a_quick_check_keeps_the_first_failure() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "rust-quick",
+        "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    \
+         fn second_time_lucky() {\n        \
+         let mark = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/mark\");\n        \
+         let is_second = std::path::Path::new(mark).exists();\n        \
+         std::fs::write(mark, \"\").expect(\"written\");\n        \
+         assert!(is_second, \"it is the first {}\", super::one());\n    }\n}\n",
+    );
+    repo.commit();
+    let ran = repo.guardian(&["check", "--quick"]);
+    let report = check_report(&repo);
+    assert!(ran.status.success(), "{report}\n{}", stderr(&ran));
+    assert!(report.contains("result: quick pass\n"), "{report}");
+    assert!(report.contains("mutate: skipped: --quick\n"), "{report}");
+    assert!(!report.contains("last pass: "), "{report}");
+    assert!(
+        report.contains("the first run failed, beside other steps"),
+        "{report}"
+    );
+    let first = std::fs::read_to_string(repo.file(".guardian/steps/rust-test-dev.first.log"));
+    assert!(first.is_ok_and(|first| first.contains("it is the first 1")));
+    let said = stderr(&ran);
+    assert!(said.contains("second_time_lucky printed:"), "{said}");
+}
+
+/// Tests that a project's nextest settings keep apart are kept apart while mutants run too: the
+/// ones here fail when two of them run at once.
+#[test]
+fn mutate_keeps_nextests_groups() {
+    let nextest = Command::new("cargo")
+        .args(["nextest", "--version"])
+        .output();
+    if !nextest.is_ok_and(|output| output.status.success()) {
+        eprintln!("cargo-nextest isn't installed; skipping");
+        return;
+    }
+    let repo = cargo_repo(
+        "rust-groups",
+        "pub fn is_large(x: u32) -> bool {\n    x > 10\n}\n",
+    );
+    let test = |name: &str, body: &str| {
+        format!(
+            "#[test]\nfn window_{name}() {{\n    let _screen = Screen::take();\n    {body}\n}}\n"
+        )
+    };
+    let screen = "struct Screen;\n\
+        const HELD: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/held\");\n\
+        impl Screen {\n    fn take() -> Screen {\n        \
+        std::fs::File::create_new(HELD).expect(\"nobody else has the screen\");\n        \
+        std::thread::sleep(std::time::Duration::from_millis(150));\n        Screen\n    }\n}\n\
+        impl Drop for Screen {\n    fn drop(&mut self) {\n        \
+        std::fs::remove_file(HELD).expect(\"it was held\");\n    }\n}\n";
+    let tests = [
+        screen.to_owned(),
+        test("a", "assert!(demo::is_large(11));"),
+        test("b", "assert!(!demo::is_large(10));"),
+        test("c", "assert!(!demo::is_large(9));"),
+        test("d", "assert!(demo::is_large(12));"),
+    ];
+    repo.write("tests/it.rs", &tests.concat());
+    repo.write(
+        ".config/nextest.toml",
+        "[test-groups.screen]\nmax-threads = 1\n\n[[profile.default.overrides]]\n\
+         filter = 'binary_id(=demo::it) & test(/^window_/)'\ntest-group = 'screen'\n",
+    );
+    repo.commit();
+    let mut command = guardian_command();
+    command.args(["mutate", "--workers", "4", "src/lib.rs"]);
+    command
+        .env_remove("CARGO_TARGET_DIR")
+        .current_dir(&repo.path);
+    let ran = command.output().expect("guardian runs");
+    let (report, said) = (stdout(&ran), stderr(&ran));
+    assert!(ran.status.success(), "{said}");
+    assert!(said.contains("in one build"), "{said}");
+    assert!(!said.contains("set aside"), "{said}");
+    assert!(!said.contains("their limit isn't kept"), "{said}");
+    assert!(report.contains("score 100%"), "{report}\n{said}");
+}
+
 /// A thread that says how much stack it takes: its bound, down to the project's deepest
 /// function, is that much or up to a tenth more.
 #[test]

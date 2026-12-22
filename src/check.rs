@@ -19,6 +19,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
+mod failures;
 pub mod format;
 mod kept;
 mod mutants;
@@ -38,6 +39,7 @@ use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
 use crate::scope::BuildKeys;
+pub use failures::{detail as failure_detail, stopped_text, text as failure_text};
 use kept::Kept;
 use mutants::Mutated;
 use rust::Known;
@@ -45,10 +47,10 @@ use std::path::Path;
 use std::process::{Command, ExitCode};
 
 pub const REPORT: &str = ".guardian/check-report.txt";
-/// The last lines of a failing step's output that go in the report and on screen.
-const FAILURE_LINES_MAX: usize = 40;
-/// Failed tests named in the report; the step's log has them all.
-const FAILED_TESTS_SHOWN_MAX: usize = 100;
+/// The result of a `--quick` check that found nothing wrong: no pass, since it left steps out.
+const QUICK_PASS: &str = "quick pass";
+/// The steps that `--quick` leaves out.
+const NOT_QUICK: [&str; 3] = ["callgraph", "mutate", "fuzz"];
 /// Where each step's whole output is kept, inside the project.
 pub const STEP_LOGS: &str = ".guardian/steps";
 
@@ -58,6 +60,8 @@ pub struct Report {
     pub commit: String,
     pub fingerprint: String,
     pub passed: bool,
+    /// It was a `--quick` one with nothing wrong, so it isn't a pass.
+    pub is_quick_pass: bool,
     /// The commit of the last check that passed, this one's if it did.
     pub last_pass: Option<String>,
 }
@@ -84,6 +88,7 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         commit: git::head(&project.root).unwrap_or_else(|| "none".to_owned()),
         fingerprint: fingerprint(&project.root, &wanted)?,
         passed: false,
+        is_quick_pass: false,
         last_pass,
     };
     progress::report_to(&project.root.join(REPORT), report.header(&base));
@@ -95,24 +100,22 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         language: languages::language_of_build(&build_root, &wanted),
         rust: None,
         reruns_all: options.reruns_all,
+        is_quick: options.is_quick,
     };
     // A check that was stopped may have left one.
     unresolved::settle(&project.root, false)?;
-    let (main_passed, mut steps) = checked.with_rust().run()?;
+    let (main_passed, mut steps) = checked.with_rust().run_steps()?;
     let others = other_builds(&checked, &wanted, &mut steps)?;
 
     let passed = main_passed && others && is_built(&project, &build_root, &wanted, &mut steps)?;
     space::keep_to_limit(&project.root, &build_root)?;
-    report.passed = passed;
-    unresolved::settle(&project.root, passed)?;
     // The commit and fingerprint stay those of the start: an edit made since isn't checked.
-    if passed {
-        report.last_pass = Some(report.commit.clone());
-    }
+    report.end(passed, options.is_quick);
+    unresolved::settle(&project.root, report.passed)?;
     write_report(&project.root, &report, &base, &steps)?;
     eprintln!(
-        "guardian: check {} in {}; report in {REPORT}",
-        if passed { "passed" } else { "FAILED" },
+        "guardian: {} in {}; report in {REPORT}",
+        outcome(passed, options.is_quick),
         progress::shown(started.elapsed())
     );
     Ok(if passed {
@@ -120,6 +123,17 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// How a check ended, for whoever waits for it.
+fn outcome(passed: bool, is_quick: bool) -> &'static str {
+    match (passed, is_quick) {
+        (true, false) => "check passed",
+        (true, true) => {
+            "quick check passed: tests and lints only, so it is no pass until `guardian check` is"
+        }
+        (false, _) => "check FAILED",
+    }
 }
 
 /// The commit of the last check that passed. Before the first check, says what it will cover, so
@@ -156,6 +170,8 @@ struct Options {
     base: Option<String>,
     /// Runs the tests of packages that are as they were when they passed, too.
     reruns_all: bool,
+    /// Only the tests and the lints.
+    is_quick: bool,
 }
 
 fn parse(arguments: &[String]) -> Result<Options, String> {
@@ -163,10 +179,12 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
     for argument in arguments {
         if argument == "--all" {
             options.reruns_all = true;
+        } else if argument == "--quick" {
+            options.is_quick = true;
         } else if let Some(base) = argument.strip_prefix("--base=") {
             options.base = Some(base.to_owned());
         } else {
-            return Err("usage: guardian check [--base=<ref>] [--all]".to_owned());
+            return Err("usage: guardian check [--base=<ref>] [--all] [--quick]".to_owned());
         }
     }
     assert!(options.base.is_none() || !arguments.is_empty());
@@ -183,6 +201,7 @@ struct Checked<'a> {
     /// The Cargo build and what passed in it, or why there is none. None in another language.
     rust: Option<Result<(cargo::Build, Kept), String>>,
     reruns_all: bool,
+    is_quick: bool,
 }
 
 /// The tests and the fuzzing, with their lines of the report.
@@ -207,6 +226,43 @@ impl Checked<'_> {
         let build = cargo::prepare(&self.project.root, build_root)?;
         let kept = Kept::open(self.project, (&build, build_root), self.reruns_all);
         Ok((build, kept))
+    }
+
+    /// The steps that were asked for: whether they passed, and their lines of the report.
+    fn run_steps(&self) -> Result<(bool, String), String> {
+        if self.is_quick {
+            self.run_quick()
+        } else {
+            self.run()
+        }
+    }
+
+    /// The tests and the lints alone. The rest is named as left out.
+    fn run_quick(&self) -> Result<(bool, String), String> {
+        assert!(self.is_quick, "the other steps are left out only then");
+        let _jobs = crate::jobs::Jobs::begin(self.build_root);
+        let ((passed, tests), (linted, lints), changes) = std::thread::scope(|scope| {
+            let testing = scope.spawn(|| self.test());
+            let linting = scope.spawn(|| self.lint_build());
+            let changes = self.lint_lines();
+            let tested = testing.join().expect("the test steps don't panic");
+            let linted = linting.join().expect("the lint steps don't panic");
+            (tested, linted, changes)
+        });
+        let (code_passed, code) = changes?;
+        let mut tested = Tested {
+            passed,
+            fuzzed: Ok(Fuzzed::Passed),
+            tests,
+            fuzzing: String::new(),
+        };
+        self.test_again(&mut tested)?;
+        let mut steps = tested.tests + &lints + &code;
+        for name in NOT_QUICK {
+            append(&mut steps, format_args!("{name}: skipped: --quick\n"));
+        }
+        assert!(!code.is_empty(), "every step says how it went");
+        Ok((tested.passed && linted && code_passed, steps))
     }
 
     /// Runs every step, and gives whether all passed, and their lines of the report. Four lines
@@ -236,7 +292,9 @@ impl Checked<'_> {
                 eprintln!(
                     "guardian: the tests failed beside other steps; trying again by themselves"
                 );
+                let first = failures::keep_first(&mutated.1);
                 mutated = self.mutate();
+                mutated.1.push_str(&first);
             }
             (tested, linted, changes, mutated)
         });
@@ -307,20 +365,28 @@ impl Checked<'_> {
         (passed && is_formatted, lints)
     }
 
-    /// guardian's rules on the changed lines, then the call graph.
-    fn check_code(&self) -> Result<(bool, String), String> {
+    /// guardian's rules on the changed lines.
+    fn lint_lines(&self) -> Result<(bool, String), String> {
         let mut steps = String::new();
         let linted = {
             let _step = Step::start("lint-changed");
             lint_changed(self.registry, self.project, self.base, &mut steps)
         };
         progress::finished(2, &steps);
+        let linted = linted?;
+        assert!(!steps.is_empty(), "every step says how it went");
+        Ok((linted, steps))
+    }
+
+    /// guardian's rules on the changed lines, then the call graph.
+    fn check_code(&self) -> Result<(bool, String), String> {
+        let (linted, mut steps) = self.lint_lines()?;
         let graphed = {
             let _step = Step::start("callgraph");
             callgraph(self.registry, self.project, self.build_root, &mut steps)
         };
         progress::finished(2, &steps);
-        Ok((linted? && graphed, steps))
+        Ok((linted && graphed, steps))
     }
 
     fn mutate(&self) -> (Result<Mutated, String>, String) {
@@ -341,6 +407,7 @@ impl Checked<'_> {
     fn test_again(&self, tested: &mut Tested) -> Result<(), String> {
         if !tested.passed {
             eprintln!("guardian: running the tests again by themselves");
+            let first = failures::keep_first(&tested.tests);
             tested.tests.clear();
             let tests = &mut tested.tests;
             tested.passed = match &self.rust {
@@ -350,12 +417,15 @@ impl Checked<'_> {
                     run_tests(self.language, project, root, rust.as_ref(), tests)
                 }
             };
+            tested.tests.push_str(&first);
         }
         if tested.fuzzed.clone()? == Fuzzed::Failed {
             eprintln!("guardian: fuzzing again by itself");
+            let first = failures::keep_first(&tested.fuzzing);
             tested.fuzzing.clear();
             let _step = Step::start("fuzz");
             tested.fuzzed = self.run_fuzz(&mut tested.fuzzing);
+            tested.fuzzing.push_str(&first);
         }
         tested.fuzzed.clone().map(|_| ())
     }
@@ -451,7 +521,7 @@ fn step_name(name: &str, label: &str) -> String {
 }
 
 /// The name of a step's log file: its name, with what a path can't hold changed to `_`.
-fn log_name(name: &str) -> String {
+pub fn log_name(name: &str) -> String {
     name.chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
@@ -744,76 +814,6 @@ fn why_no_tests(
     }))
 }
 
-/// The last lines of a step's output.
-/// Why a step failed: the tests it names as failed, the end of its output, and where the
-/// whole output is. A step stopped for silence says so, and names the tests still running.
-pub fn failure_detail(
-    language: Language,
-    log: &Path,
-    silent: Option<std::time::Duration>,
-) -> String {
-    let output = crate::read::log(log);
-    let mut text = String::new();
-    if let Some(idle) = silent {
-        append(
-            &mut text,
-            format_args!(
-                "    stopped: no output for {} minute(s); a test is probably hung \
-                 (GUARDIAN_IDLE_MINUTES sets the limit)\n",
-                idle.as_secs() / 60
-            ),
-        );
-    }
-    text.push_str(&failure_text(language, &output));
-    append(
-        &mut text,
-        format_args!("    full output: {}\n", log.display()),
-    );
-    text
-}
-
-/// The tests a run's output names as failed or hung, then the end of the output.
-pub fn failure_text(language: Language, output: &str) -> String {
-    let mut text = String::new();
-    let failed = languages::failed_tests(language, output);
-    if !failed.is_empty() {
-        append(
-            &mut text,
-            format_args!("    failed tests ({}):\n", failed.len()),
-        );
-        for line in failed.iter().take(FAILED_TESTS_SHOWN_MAX) {
-            append(&mut text, format_args!("      {}\n", line.trim()));
-        }
-        if failed.len() > FAILED_TESTS_SHOWN_MAX {
-            append(
-                &mut text,
-                format_args!(
-                    "      ... and {} more\n",
-                    failed.len() - FAILED_TESTS_SHOWN_MAX
-                ),
-            );
-        }
-    }
-    text.push_str(&tail(output));
-    text
-}
-
-fn tail(output: &str) -> String {
-    let lines: Vec<&str> = output.lines().collect();
-    let start = lines.len().saturating_sub(FAILURE_LINES_MAX);
-    let mut text = String::new();
-    for line in &lines[start..] {
-        append(
-            &mut text,
-            format_args!(
-                "    {line}
-"
-            ),
-        );
-    }
-    text
-}
-
 /// What to compare with when no base is given ([`crate::base::choose`]).
 pub fn default_base(root: &Path) -> Base {
     let last_pass = read_report(root).and_then(|report| report.last_pass);
@@ -823,6 +823,17 @@ pub fn default_base(root: &Path) -> Base {
 }
 
 impl Report {
+    /// Takes in how the check ended. A quick one is never a pass: the next check still covers
+    /// everything since the last whole one that was.
+    fn end(&mut self, passed: bool, is_quick: bool) {
+        self.passed = passed && !is_quick;
+        self.is_quick_pass = passed && is_quick;
+        if self.passed {
+            self.last_pass = Some(self.commit.clone());
+        }
+        assert!(!(self.passed && self.is_quick_pass));
+    }
+
     /// The lines above the result.
     fn header(&self, base: &str) -> String {
         let mut text = format!(
@@ -838,7 +849,11 @@ impl Report {
 }
 
 fn write_report(root: &Path, report: &Report, base: &str, steps: &str) -> Result<(), String> {
-    let result = if report.passed { "pass" } else { "fail" };
+    let result = match (report.passed, report.is_quick_pass) {
+        (true, _) => "pass",
+        (false, true) => QUICK_PASS,
+        (false, false) => "fail",
+    };
     let text = format!("{}result: {result}\n{steps}", report.header(base));
     let path = root.join(REPORT);
     crate::mutate::replace(&path, &text).map_err(|error| format!("{}: {error}", path.display()))
@@ -855,10 +870,12 @@ fn parse_report(text: &str) -> Option<Report> {
             .map(str::to_owned)
     };
     let commit = field("commit: ")?;
-    let passed = field("result: ")? == "pass";
+    let result = field("result: ")?;
+    let passed = result == "pass";
     Some(Report {
         fingerprint: field("fingerprint: ")?,
         passed,
+        is_quick_pass: result == QUICK_PASS,
         // Reports from before this field: a pass speaks for itself.
         last_pass: field("last pass: ").or_else(|| passed.then(|| commit.clone())),
         commit,
@@ -932,6 +949,7 @@ mod tests {
                 commit: "abc123".to_owned(),
                 fingerprint: "f00d".to_owned(),
                 passed: true,
+                is_quick_pass: false,
                 last_pass: Some("abc123".to_owned()),
             }
         );
@@ -949,6 +967,20 @@ mod tests {
         assert_eq!(stopped.last_pass.as_deref(), Some("a"));
     }
 
+    /// A quick check says that it found nothing, and is still no pass.
+    #[test]
+    fn a_quick_check_is_no_pass() {
+        let mut report = parse_report("commit: b\nfingerprint: c\nlast pass: a\nresult: fail\n")
+            .expect("parses");
+        report.end(true, true);
+        assert!(!report.passed);
+        assert_eq!(report.last_pass.as_deref(), Some("a"));
+        let dir = TempDir::new("quick-report");
+        write_report(dir.path(), &report, "a", "test: pass\n").expect("written");
+        assert_eq!(read_report(dir.path()), Some(report));
+        assert!(outcome(true, true).contains("no pass"));
+    }
+
     #[test]
     fn options_are_read() {
         let read = |arguments: &[&str]| {
@@ -956,6 +988,7 @@ mod tests {
             parse(&arguments)
         };
         assert_eq!(read(&[]), Ok(Options::default()));
+        assert!(read(&["--quick"]).is_ok_and(|options| options.is_quick));
         let both = read(&["--all", "--base=main"]).expect("both are options");
         assert!(both.reruns_all);
         assert_eq!(both.base.as_deref(), Some("main"));

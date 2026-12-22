@@ -317,7 +317,11 @@ fn unchecked(
     assert!(project.git, "only git says what changed");
     let root = &project.root;
     let report = check::read_report(root);
-    let failed = report.as_ref().is_some_and(|report| !report.passed);
+    let last = match &report {
+        Some(report) if report.is_quick_pass => Last::Quick,
+        Some(report) if !report.passed => Last::Failed,
+        Some(_) | None => Last::Older,
+    };
     if let Some(report) = &report
         && report.passed
         && report.fingerprint == check::fingerprint(root, wanted)?
@@ -335,18 +339,31 @@ fn unchecked(
     );
     let mut changed = check::changed_sources(root, &since, wanted)?;
     changed.retain(|path| !crate::config::is_in(ignored, path));
-    Ok((failed || !changed.is_empty()).then(|| stop_reason(&changed, failed)))
+    let is_unchecked = last != Last::Older || !changed.is_empty();
+    Ok(is_unchecked.then(|| stop_reason(&changed, last)))
 }
 
-fn stop_reason(changed: &[String], failed: bool) -> String {
+/// How the last check ended, where the work isn't done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Failed,
+    /// It was a `--quick` one, and found nothing.
+    Quick,
+    /// It passed before the last change, or there was none.
+    Older,
+}
+
+fn stop_reason(changed: &[String], last: Last) -> String {
     let report = check::REPORT;
-    let first = if failed {
-        format!("The last `guardian check` failed (see {report}).")
-    } else {
-        format!(
+    let first = match last {
+        Last::Quick => "The last check was a `--quick` one, which leaves out the call graph, \
+                        mutation testing and fuzzing."
+            .to_owned(),
+        Last::Failed => format!("The last `guardian check` failed (see {report})."),
+        Last::Older => format!(
             "Source changed since the last passing `guardian check`: {}.",
             changed.join(", ")
-        )
+        ),
     };
     format!(
         "{first} Before you call the work done, run `guardian check`, deal with what it reports, \
@@ -413,7 +430,8 @@ mod tests {
 
     #[test]
     fn stop_reasons_name_the_cause() {
-        assert!(stop_reason(&["src/a.zig".to_owned()], false).contains("src/a.zig"));
-        assert!(stop_reason(&[], true).starts_with("The last `guardian check` failed"));
+        assert!(stop_reason(&["src/a.zig".to_owned()], Last::Older).contains("src/a.zig"));
+        assert!(stop_reason(&[], Last::Failed).starts_with("The last `guardian check` failed"));
+        assert!(stop_reason(&[], Last::Quick).contains("`--quick`"));
     }
 }
