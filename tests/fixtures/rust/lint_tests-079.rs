@@ -1,1 +1,1 @@
-fn f() { loop {} } // R2 exception: event loop.
+fn f() { loop {} } // R2 exception: the event loop never ends.

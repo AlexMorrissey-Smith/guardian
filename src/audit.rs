@@ -1,6 +1,9 @@
 //! What `guardian report` adds to the findings themselves: the files where findings and
 //! change meet (hotspots), the exception comments and what they still waive, how far the
 //! baseline has come down, and the function each surviving mutant is in.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
 
 use crate::approved::Approved;
 use crate::finding::Finding;
@@ -15,8 +18,6 @@ use std::path::Path;
 pub const CHURN_SINCE: &str = "90.days.ago";
 /// A file changed fewer times than this in the window isn't hot, whatever it holds.
 const HOT_COMMITS_MIN: usize = 2;
-/// A reason shorter than this many words doesn't say why.
-const REASON_WORDS_MIN: usize = 4;
 /// Reasons that name no cause.
 const EMPTY_REASONS: [&str; 10] = [
     "needed",
@@ -49,13 +50,12 @@ pub struct Exception {
 impl Exception {
     /// Too short, or a word that names no cause.
     pub fn is_weak(&self) -> bool {
-        let words = self.reason.split_whitespace().count();
         let bare = self
             .reason
             .trim_end_matches(['.', '*', '/'])
             .trim()
             .to_lowercase();
-        words < REASON_WORDS_MIN || EMPTY_REASONS.contains(&bare.as_str())
+        !crate::finding::is_reason(&self.reason) || EMPTY_REASONS.contains(&bare.as_str())
     }
 
     /// It waives nothing the per-file rules find, and they are what would find it.

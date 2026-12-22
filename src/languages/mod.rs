@@ -634,6 +634,19 @@ pub fn lint(registry: &Registry, language: Language, path: &str, text: &str) -> 
     lint_waived(registry, language, path, text).findings
 }
 
+/// Whether a function's name says it is setup, which may allocate (R3): `main`, or one of the
+/// prefixes as a whole word, so not `initialRequest`, but `initialize` too.
+pub fn is_setup_name(prefixes: &[String], name: &str) -> bool {
+    assert!(prefixes.iter().all(|prefix| !prefix.is_empty()));
+    name == "main"
+        || prefixes.iter().any(|prefix| {
+            name.strip_prefix(prefix.as_str()).is_some_and(|rest| {
+                let goes_on = rest.starts_with(|next: char| next.is_ascii_lowercase());
+                !goes_on || rest.starts_with("ialize") || rest.starts_with("ialise")
+            })
+        })
+}
+
 /// A finding an exception comment waived, and the 1-based line of that comment.
 pub type Waived = (Finding, usize);
 
@@ -681,6 +694,13 @@ pub fn lint_waived<'a>(
             None => true,
         },
     );
+    for finding in &mut findings {
+        if exceptions.lacks_reason(finding.id, finding.line) {
+            finding
+                .message
+                .push_str("; its exception needs a reason of four words or more");
+        }
+    }
     findings.sort_by_key(|finding| (finding.line, finding.column));
     Linted {
         findings,
@@ -1043,6 +1063,65 @@ mod tests {
 
     /// Seeded random edits of every fixture, through the whole lint and mutant selection:
     /// nothing panics, findings point inside the file, and mutants hold their tokens.
+    /// Zig that goes through the motions, and beside it Zig that does the work.
+    #[test]
+    fn zig_dodges_are_told_from_work() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let found = |body: &str, id: &str| {
+            let text = format!("fn f(a: u32, b: i32) void {{\n    {body}\n}}\n");
+            let findings = lint(&registry, Language::Zig, "src/a.zig", &text);
+            findings
+                .iter()
+                .any(|found| found.id == id && !found.whole_file)
+        };
+        for (body, id) in [
+            ("while (i < 18446744073709551615) : (i += 1) {}", "R2"),
+            ("while (i < std.math.maxInt(u64)) : (i += 1) {}", "R2"),
+            ("while (i < a) : (i += 0) {}", "S26"),
+            ("assert(a >= 0);", "R5"),
+            ("assert(1 < 2);", "R5"),
+            ("assert(a < 9 or a >= 9);", "R5"),
+            ("const c = g() catch 0;", "R7"),
+            ("if (g()) |_| {} else |_| {}", "R7"),
+        ] {
+            assert!(found(body, id), "{body}");
+        }
+        for (body, id) in [
+            ("while (i < 4096) : (i += 1) {}", "R2"),
+            ("while (i < std.math.maxInt(u8)) : (i += 1) {}", "R2"),
+            ("while (i < a) : (i += 1) {}", "S26"),
+            ("assert(b >= 0);", "R5"),
+            ("assert(a < 2);", "R5"),
+            ("assert(a < 9 or a >= 10);", "R5"),
+            ("assert(a < 9 or b >= 9);", "R5"),
+            ("const c = g() catch 0; // An empty file has none.", "R7"),
+            ("const c = g() catch |e| handle(e);", "R7"),
+            ("if (g()) |_| {} else |e| log(e);", "R7"),
+            ("if (g()) |_| return error.TooEasy else |_| {}", "R7"),
+            ("if (g()) |_| {} else |_| {} // It was only a hint.", "R7"),
+        ] {
+            assert!(!found(body, id), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_setup_name_is_a_whole_word() {
+        let prefixes = ["init".to_owned(), "new".to_owned()];
+        for name in [
+            "main",
+            "init",
+            "initCapacity",
+            "init_all",
+            "initialize",
+            "new2",
+        ] {
+            assert!(is_setup_name(&prefixes, name), "{name}");
+        }
+        for name in ["initialRequest", "newest", "reinit", "f"] {
+            assert!(!is_setup_name(&prefixes, name), "{name}");
+        }
+    }
+
     /// One failure is one line, whichever runner says so.
     #[test]
     fn a_failed_test_is_named_once() {

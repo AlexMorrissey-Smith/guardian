@@ -25,7 +25,7 @@ use crate::finding::Finding;
 use crate::registry::{Kind, id_kind};
 use std::path::Path;
 
-const FILE_DEFAULT: &str = "docs/exceptions.md";
+pub const FILE_DEFAULT: &str = "docs/exceptions.md";
 
 #[derive(Debug)]
 pub struct Approved {

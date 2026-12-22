@@ -3,6 +3,9 @@
 //! `unnecessary_wraps`.
 //!
 //! - R7: an `Err(...)` arm with an empty body, which drops the error.
+//! - R7: `if let Ok(..) = f() {}`, and, where `f` is in this file and returns a `Result`,
+//!   `drop(f())` and `let _unused = f();`. Without types, a variable's `drop` and
+//!   `.unwrap_or_default()` can't be told from the ones that drop no error.
 //! - S16: an `Err(_)` arm, which handles every error alike, including ones added later.
 //! - S17: a variant of an `*Error` enum declared here that nothing in this file constructs.
 //! - S18: a `?` that can return after the function changed `self`, leaving it half-updated.
@@ -17,7 +20,8 @@
 //! needs, and the operating system takes it all back when it exits.
 
 use super::checks::{Check, Finding, Place, place_of};
-use std::collections::BTreeSet;
+use quote::ToTokens;
+use std::collections::{BTreeMap, BTreeSet};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{BinOp, Expr, Pat};
@@ -44,7 +48,12 @@ const MUTATING_METHODS: [&str; 15] = [
 const PLACE_DEPTH_MAX: u32 = 64;
 
 pub fn error_findings(file: &syn::File) -> Vec<Finding> {
-    let mut visitor = ErrorVisitor::default();
+    let mut returns = Returns::default();
+    returns.visit_file(file);
+    let mut visitor = ErrorVisitor {
+        fallible: returns.fallible,
+        ..ErrorVisitor::default()
+    };
     visitor.visit_file(file);
     assert!(visitor.scopes.is_empty());
     let mut findings = visitor.findings;
@@ -67,8 +76,26 @@ struct Scope {
     is_reported: bool,
 }
 
+/// The functions in a file, by name, and whether every one of that name returns a `Result`.
+#[derive(Debug, Default)]
+struct Returns {
+    fallible: BTreeMap<String, bool>,
+}
+
+impl<'ast> Visit<'ast> for Returns {
+    fn visit_signature(&mut self, node: &'ast syn::Signature) {
+        let is_result = matches!(&node.output, syn::ReturnType::Type(_, output)
+            if matches!(output.as_ref(), syn::Type::Path(path)
+                if path.path.segments.last().is_some_and(|last| last.ident == "Result")));
+        let known = self.fallible.entry(node.ident.to_string());
+        *known.or_insert(true) &= is_result;
+    }
+}
+
 #[derive(Debug, Default)]
 struct ErrorVisitor {
+    /// The functions of this file that return a `Result` (see `Returns`).
+    fallible: BTreeMap<String, bool>,
     findings: Vec<Finding>,
     /// Variants of `*Error` enums declared in this file: enum, variant, line.
     error_variants: Vec<(String, String, Place)>,
@@ -95,6 +122,24 @@ impl ErrorVisitor {
         if let Some(scope) = self.scopes.last_mut() {
             scope.self_changed.get_or_insert(place);
         }
+    }
+
+    /// The function of this file that the expression calls, if it returns a `Result`.
+    fn fallible_call(&self, value: &Expr) -> Option<String> {
+        let name = if let Expr::MethodCall(call) = value {
+            let is_own = call.receiver.to_token_stream().to_string() == "self";
+            is_own.then(|| call.method.to_string())?
+        } else if let Expr::Call(call) = value
+            && let Expr::Path(path) = call.func.as_ref()
+        {
+            let segments = &path.path.segments;
+            let is_own = segments.len() == 1 || segments.first()?.ident == "Self";
+            is_own.then(|| segments.last().map(|last| last.ident.to_string()))??
+        } else {
+            return None;
+        };
+        let is_fallible = self.fallible.get(&name).copied().unwrap_or(false);
+        is_fallible.then_some(name)
     }
 
     fn in_scope(&mut self, visit_body: impl FnOnce(&mut Self)) {
@@ -180,6 +225,45 @@ impl<'ast> Visit<'ast> for ErrorVisitor {
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         self.in_scope(|visitor| visit::visit_expr_closure(visitor, node));
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if let Expr::Let(condition) = node.cond.as_ref()
+            && let Pat::TupleStruct(pattern) = condition.pat.as_ref()
+            && pattern.path.is_ident("Ok")
+            && node.then_branch.stmts.is_empty()
+            && node.else_branch.is_none()
+        {
+            let message = "`if let Ok(..) = .. {}` drops the error; handle it";
+            self.report(place_of(node.if_token.span), Check::R7, message);
+        }
+        visit::visit_expr_if(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        let function = node.func.to_token_stream().to_string();
+        let is_drop = matches!(
+            function.as_str(),
+            "drop" | "mem :: drop" | "std :: mem :: drop"
+        );
+        if let (true, Some(argument)) = (is_drop, node.args.first())
+            && let Some(name) = self.fallible_call(argument)
+        {
+            let message = format!("`drop({name}(..))` drops its error; handle it");
+            self.report(place_of(node.span()), Check::R7, message);
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if let (Pat::Ident(unused), Some(value)) = (&node.pat, &node.init)
+            && unused.ident.to_string().starts_with('_')
+            && let Some(name) = self.fallible_call(&value.expr)
+        {
+            let message = format!("`{}` hides the error of `{name}`; handle it", unused.ident);
+            self.report(place_of(node.let_token.span), Check::R7, message);
+        }
+        visit::visit_local(self, node);
     }
 
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
@@ -274,5 +358,42 @@ impl<'ast> Visit<'ast> for ErrorVisitor {
             changed.line
         );
         self.report(place_of(node.question_token.span), Check::S18, message);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(body: &str) -> Vec<&'static str> {
+        let source = format!(
+            "fn fails() -> Result<(), String> {{ g() }}\nfn works() -> u8 {{ 1 }}\n\
+             fn f(a: u8) {{ {body} }}"
+        );
+        let file = syn::parse_file(&source).expect("it parses");
+        let findings = error_findings(&file);
+        findings.iter().map(|found| found.check.id()).collect()
+    }
+
+    /// Each way of dropping an error by another name, and beside it one that doesn't.
+    #[test]
+    fn dropped_errors_are_told_from_handled_ones() {
+        for body in [
+            "if let Ok(()) = fails() {}",
+            "drop(fails());",
+            "std::mem::drop(fails());",
+            "let _unused = fails();",
+        ] {
+            assert_eq!(found(body), ["R7"], "{body}");
+        }
+        for body in [
+            "if let Ok(b) = fails() { use_it(b); }",
+            "if let Ok(()) = fails() {} else { warn(); }",
+            "drop(works());",
+            "drop(a);",
+            "let _unused = works();",
+        ] {
+            assert_eq!(found(body), Vec::<&str>::new(), "{body}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! R5 exception: fixture.
+//! R5 exception: a fixture for other rules.
 fn f() void {
     while (true) {}
     g() catch {};

@@ -4,7 +4,7 @@ Power of Ten rules for Zig and Rust, with one analyser that runs on any source t
 
 The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P10.pdf), plus parts of TigerBeetle's [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md), adapted to each language.
 
-**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. For Rust, `lint`, the hooks, the baseline, `report`, `agents rust`, `init rust` and `check` work: `check` runs the tests, doctests, `cargo fmt --check` and Clippy. So do `callgraph`, with stack bounds, `mutate`, which builds most mutants into one program, and `fuzz`. What is left is in [docs/rust-plan.md](docs/rust-plan.md). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
+**Status:** done for Zig: the rules, the per-file checks, the call graph, mutation testing, fuzzing, `guardian init zig`, the hooks and `guardian report`. It matches the old zig-guardrails it replaces. Rust has the same commands, with `cargo fmt` and Clippy as steps of `check`, and fewer kinds of mutant. Known gaps are in [PLAN.md](PLAN.md). guardian once covered Python, TypeScript and Swift too; that support was removed to keep it small, and is in the git history.
 
 ## Layout
 
@@ -35,20 +35,23 @@ cargo install --path .
 | `guardian scope [--files]`                                             | What would be checked: languages, builds and folders, what is left out and why, and what looks wrong, which fails it. The first `check` prints it too |
 | `guardian lint [--advice] [--changed[=ref]] [path...]`                 | The rules, per file. `--advice` adds suggestions; `--changed` keeps only lines changed since `ref` (default `HEAD`), with no baseline                                                                                                                                                                                                                                                             |
 | `guardian baseline [path...]`                                          | Records today's rule violations in `guardian-baseline.txt`                                                                                                                                                                                                                                                                                                                                        |
-| `guardian check [--base=ref] [--all]`                                  | Before calling work done: tests in Debug and ReleaseSafe, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Rust packages that are as they were when their tests passed are left out, unless `--all` is given. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
-| `guardian report [--refresh] [--json]`                                 | Everything guardian found, ranked as a plan of work: findings grouped by cause and ordered by what they break and what fixing them takes, plus hotspots, surviving mutants by function, weak and stale exceptions, baseline progress, and what changed since the last report. Writes `.guardian/report.md` and a snapshot in `.guardian/history/`. It never fails; `--refresh` runs `check` first |
+| `guardian check [--base=ref] [--all]`                                  | Before calling work done: tests in Debug and ReleaseSafe, the formatter, every rule on lines changed since the last passing check, the call graph, mutation testing of changed functions, and fuzzing. Rust packages that are as they were when their tests passed are left out, unless `--all` is given. Writes `.guardian/check-report.txt` and keeps each step's output in `.guardian/steps/`                                                                                                                    |
+| `guardian report [--refresh] [--json]`                                 | Everything guardian found, ranked as a plan of work: findings grouped by cause and ordered by what they break and what fixing them takes, plus hotspots, surviving mutants by function, weak and stale exceptions, baseline progress, tests and clean-ups worth adding, and what changed since the last report. Writes `.guardian/report.md` and a snapshot in `.guardian/history/`. It never fails; `--refresh` runs `check` first |
 | `guardian callgraph`                                                   | Recursion across files, stack arrays, and the most stack that `main`, each thread and each exported function can use, from the compiler's LLVM IR and assembly. Says how many functions it covers                                                                                                                                                                                                 |
 | `guardian mutate [--changed[=ref]] [--workers n] [--seed n] [--shard n/count] [file or folder...]` | Mutation testing: most mutants compiled into one build and picked at run time, the rest in parallel copies; `--changed` keeps only functions changed since `ref`. Survivors listed in `accepted-mutants.txt` with a reason aren't reported                                                                                                                                                        |
 | `guardian mutate --merge results...`                                   | Adds the results that other machines' shares left in `.guardian/mutants.txt` to this project's |
 | `guardian fuzz [--runs n]`                                             | Runs the fuzz tests for `n` inputs each                                                                                                                                                                                                                                                                                                                                                           |
 | `guardian hook`                                                        | Claude Code's `PostToolUse` and `Stop` hook                                                                                                                                                                                                                                                                                                                                                       |
-| `guardian agents zig`                                                  | Prints the Zig AGENTS.md                                                                                                                                                                                                                                                                                                                                                                          |
+| `guardian explain [ID or section]` | A rule in full, with its examples, or a section that AGENTS.md leaves out. With no argument, all of it |
+| `guardian reduce <file> <ID\|unparsed\|crash>` | The smallest part of a file that still gives a finding, that guardian still can't parse though the language's formatter can, or that still crashes it: for a bug report |
+| `guardian agents zig`                                                  | Prints the Zig AGENTS.md; `agents rust` prints Rust's                                                                                                                                                                                                                                                                                                                                                                          |
 
 ### Checks that read more than one file
 
 - **Files the build doesn't reach (R10).** Zig compiles only what is imported, and says nothing about tests in a file that isn't. guardian follows imports from each `.zig` path in `build.zig` and the files it imports. It says nothing about a folder without a `build.zig`, or whose build looks for files itself or joins paths with `++`, and it can't tell an import that nothing uses. A file that something else builds, such as a script, has `//! R10 exception: <what builds it>`.
 - **The same for Rust.** From each target in `Cargo.toml`, and those Cargo finds by itself, guardian follows `mod`, and any string that names a `.rs` file or a folder: `#[path]`, `include!`, the cases a test hands to a compiler. `cfg` is ignored, so a file for another platform is reached. It says nothing about a package where a macro makes up module names, and doesn't see a file that only another package names by path.
-- **Approved exceptions.** In a project with a `docs/exceptions.md`, every exception comment for a rule must be in that list, by the file's path or its folder's. Suggestions need no row:
+- **Reasons.** An exception needs a reason of at least four different words, and one for a whole file goes in the `//!` comments before its first code. `R1 exception: ok` waives nothing. `check` lists each new file-wide exception in its report.
+- **Approved exceptions.** `guardian init` writes a `docs/exceptions.md`. In a project that has one, every exception comment for a rule must be in that list, by the file's path or its folder's. Suggestions need no row:
 
     ```text
     | R9 | `src/state/erased.zig` | Casts stored entities back to their type |
@@ -113,6 +116,14 @@ The edit hook checks the list, but not which files are reached. `--changed` repo
     ```
 
 - **Disk space.** Each worker's copy starts as a clone of `.guardian/cache`, a build cache that holds only what the project's tests need, so a copy is as big as one build of the tests and not the project's whole `.zig-cache`. The first run builds it, which takes longer; later ones keep it until it passes 1 GiB. The copies go when the run ends, or, if it was killed, at the next run or `Stop` hook.
+- **What `check` asks.** It fails when fewer than half of the changed functions' mutants are caught, once there are at least four. Another share, or 0 for none:
+
+    ```toml
+    [mutate]
+    score_min = 70
+    ```
+
+- **Survivors stay.** Those of a check that passed are kept in `.guardian/survivors.txt`, and each later check tries them again, until they are caught, accepted, or their code is gone.
 - **Accepted mutants.** A change no test can see goes in `accepted-mutants.txt` at the project root, under a `#` line giving the reason. The entry is the line the report prints: file, function, and the line before and after, so it survives edits elsewhere. An entry whose mutant is now caught is reported, to be taken out.
 
 Findings read `path:line:column: ID message`, followed by one line per ID with its title and what to do instead.
@@ -187,7 +198,7 @@ This runs `zig init --minimal`, then adds AGENTS.md, a drop-in `build.zig`, a st
 guardian init rust my-app
 ```
 
-This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy levels in `[lints]`, `clippy.toml`, `rustfmt.toml`, a starter `src/main.rs` and `src/lib.rs`, `tests/no_alloc.rs`, and the same shared files; the hook runs `cargo fmt --check`. Existing files are kept. In a project that already has guardian's AGENTS.md for Zig, it keeps that and writes a `guardian.toml` that names both languages; beside an AGENTS.md that isn't guardian's, it writes one that names Rust.
+This writes a `Cargo.toml` with a `release-safe` profile and guardian's Clippy levels in `[lints]`, `clippy.toml`, `rustfmt.toml`, a starter `src/main.rs` and `src/lib.rs`, `tests/no_alloc.rs`, and the same shared files; the hook runs `cargo fmt --check`. Existing files are kept, and a project that has a `Cargo.toml` gets no `rustfmt.toml`, so its layout stays its own. In a project that already has guardian's AGENTS.md for Zig, it keeps that and writes a `guardian.toml` that names both languages; beside an AGENTS.md that isn't guardian's, it writes one that names Rust.
 
 ### `guardian check` on Rust
 
@@ -201,6 +212,8 @@ guardian's own builds are gigabytes, so on a slow disk, such as a USB drive, `ch
 
 In a huge repository, git itself can be the slow part of the hooks. `git config core.fsmonitor true` and `git config core.untrackedCache true` make it keep track of changes instead of looking for them.
 
+On Zig, `check` runs `zig fmt --check` on the files that changed.
+
 In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
 
 ### What the first check covers
@@ -209,7 +222,7 @@ Run `guardian scope` before anything else in a project. It shows the languages a
 
 It fails when something looks wrong: a build in a language that isn't chosen, a chosen language with no files, an `ignore` folder with no source, or no build at all. `check` fails too when something would go untested: a build in a language that isn't chosen, a chosen language with sources and no build, or no build at all. A project that has nothing to build says so with `no_build = true` in `guardian.toml`.
 
-`check` covers what changed since the last one that passed. Before any has, it compares with where the branch left the main one; on the main branch, with the commit that added `guardian.toml` or guardian's AGENTS.md; else with `HEAD`. A check that fails keeps its base for the next. So the first check of an old project doesn't lint and mutate all of its history: `guardian lint` and `guardian mutate` do that, and `--base=<ref>` chooses another commit.
+`check` covers what changed since the last one that passed. Before any has, it compares with where the branch left the main one; on the main branch, with the commit that added `guardian.toml` or guardian's AGENTS.md; else with `HEAD`. A check that fails keeps its base for the next. So the first check of an old project doesn't lint and mutate all of its history: `guardian lint` and `guardian mutate` do that, and `--base=<ref>` chooses another commit. To hold all of an old project to the full check, compare it with git's empty tree: `guardian check --base=4b825dc642cb6eb9a060e54bf8d69288fbee4904`.
 
 ### Opting a project in
 
@@ -218,7 +231,7 @@ It fails when something looks wrong: a build in a language that isn't chosen, a 
 - a `guardian.toml`, or
 - an AGENTS.md from `guardian agents zig > AGENTS.md` or `guardian agents rust > AGENTS.md`.
 
-Either one says which languages to check: `languages = ["zig", "rust"]` in `guardian.toml`, or else the first line of AGENTS.md. When neither does, guardian checks Rust in a project with a `Cargo.toml` and no `build.zig`, and Zig in any other: `.rs` files in a Zig project that didn't name Rust are left alone. A Rust file that can't be parsed, as while it is half-written, gets a note and only the checks that need no syntax tree (R11, R20 and exceptions); the note doesn't fail `lint` or block the edit hook.
+Either one says which languages to check: `languages = ["zig", "rust"]` in `guardian.toml`, or else the first line of AGENTS.md. When neither does, guardian checks Rust in a project with a `Cargo.toml` and no `build.zig`, and Zig in any other: `.rs` files in a Zig project that didn't name Rust are left alone. A Rust file that can't be parsed, as while it is half-written, gets a note and only the checks that need no syntax tree (R11, R20 and exceptions); the note doesn't fail `lint` or block the edit hook. In Zig, only the part that can't be parsed goes unchecked, except for what a few tokens show: `while (true)`, `catch {}`, `always_tail`, skipped tests, runtime safety turned off, and pointer casts.
 
 Sources that break the rules on purpose, such as test fixtures, can be left out with `ignore = ["tests/fixtures"]` in `guardian.toml`: root-relative folders that `lint`, `lint --changed`, `mutate --changed`, `check` and the hooks pass over. `check` doesn't mutate what changed in one, and doesn't test a build in one. The call graph, Clippy and `cargo fmt` cover the whole build, folders in `ignore` included, and what they find in one isn't reported and fails nothing. The project's own tests still run whole, and code in one that doesn't compile still fails the build it is part of. A file in one is still linted or mutated when it is named.
 
@@ -248,7 +261,7 @@ The hooks find the project from the edited file, so a session started in a paren
 
 ## Changing the rules
 
-`guardian agents zig` prints the AGENTS.md: `core.md` merged with `zig.md`, with titles, limits, commands and tables filled from the registry. To change a rule, edit `rules/`, then regenerate:
+`guardian agents zig` prints the AGENTS.md: `core.md` merged with `zig.md`, with titles, limits, commands and tables filled from the registry. A line in `rules/` that ends in `<!-- detail -->`, and each rule's examples, are left out to keep that file short: `guardian explain` prints them. To change a rule, edit `rules/`, then regenerate:
 
 ```bash
 cargo run -q -- agents zig > docs/AGENTS.zig.md
@@ -260,7 +273,7 @@ cargo run -q -- agents zig > docs/AGENTS.zig.md
 cargo test
 ```
 
-The unit and end-to-end tests include random-input tests of guardian's parsers. Each failure is first made as small as it can be, then prints a seed that `GUARDIAN_SEED=<seed>` replays, with the name of its test to run that test alone. `GUARDIAN_FUZZ_RUNS=<n>` runs more inputs. `cargo test --release std_relations -- --ignored` checks over Zig's std that a blank line, a rename or a mutant changes only what it should.
+The unit tests and `tests/cli.rs` take a few seconds. `tests/builds.rs` builds Zig and Rust projects, and takes about half a minute; `cargo test --lib --test cli` leaves it out. The tests include random-input tests of guardian's parsers. Each failure is first made as small as it can be, then prints a seed that `GUARDIAN_SEED=<seed>` replays, with the name of its test to run that test alone. `GUARDIAN_FUZZ_RUNS=<n>` runs more inputs. `cargo test --release std_relations -- --ignored` checks over Zig's std that a blank line, a rename or a mutant changes only what it should.
 
 For deep, coverage-guided fuzzing there is a cargo-fuzz harness in `fuzz/`. It needs nightly Rust and `cargo install cargo-fuzz`:
 

@@ -8,6 +8,8 @@ use crate::registry::Language;
 use std::path::Path;
 
 pub const FILE: &str = "guardian.toml";
+/// Tests that catch fewer than half of the changes made to the code hardly check it.
+const SCORE_MIN_DEFAULT: u32 = 50;
 
 /// The settings in `directory`; empty when it has no file.
 pub fn read(directory: &Path) -> Result<toml::Table, String> {
@@ -131,6 +133,23 @@ pub fn build_bytes_max(directory: &Path) -> Result<Option<u64>, String> {
     }
 }
 
+/// The least share of a change's mutants, in percent, that the tests must catch for `check` to
+/// pass, as `score_min = 80` under `[mutate]`. 0 for none.
+pub fn mutation_score_min(build_root: &Path) -> Result<u32, String> {
+    let Some(value) = nearest(build_root, "mutate", "score_min")? else {
+        return Ok(SCORE_MIN_DEFAULT);
+    };
+    let score = value
+        .as_integer()
+        .and_then(|score| u32::try_from(score).ok());
+    match score.filter(|&score| score <= 100) {
+        Some(score) => Ok(score),
+        None => Err(format!(
+            "{FILE}: `[mutate] score_min` must be from 0 to 100"
+        )),
+    }
+}
+
 fn boolean(found: Option<&toml::Value>, name: &str) -> Result<Option<bool>, String> {
     assert!(!name.is_empty(), "the message names the setting");
     match found {
@@ -193,6 +212,21 @@ mod tests {
         assert_eq!(read("[callgraph.rust]\nstack = false\n"), Ok(false));
         assert!(read("[callgraph.rust]\nstack = \"yes\"\n").is_err());
         std::fs::remove_dir_all(&folder).expect("it was made above");
+    }
+
+    #[test]
+    fn the_lowest_score_is_a_percentage() {
+        let dir = crate::testing::TempDir::new("config-score");
+        assert_eq!(mutation_score_min(dir.path()), Ok(50));
+        for (text, expected) in [
+            ("0", Some(0)),
+            ("100", Some(100)),
+            ("101", None),
+            ("-1", None),
+        ] {
+            dir.write(FILE, &format!("[mutate]\nscore_min = {text}\n"));
+            assert_eq!(mutation_score_min(dir.path()).ok(), expected);
+        }
     }
 
     #[test]

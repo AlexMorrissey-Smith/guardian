@@ -201,11 +201,7 @@ impl Visitor {
 
     /// A setup function's name: it may allocate (R3).
     fn is_setup_name(&self, name: &str) -> bool {
-        let prefixes = &self.settings.setup_prefixes;
-        name == "main"
-            || prefixes
-                .iter()
-                .any(|prefix| name.starts_with(prefix.as_str()))
+        crate::languages::is_setup_name(&self.settings.setup_prefixes, name)
     }
 
     fn report(&mut self, place: Place, check: Check, message: impl Into<String>) {
@@ -630,6 +626,11 @@ impl<'ast> Visit<'ast> for Visitor {
         self.test_module_depth -= u32::from(is_test_module);
     }
 
+    fn visit_block(&mut self, node: &'ast Block) {
+        self.findings.append(&mut super::tested::just_set(node));
+        visit::visit_block(self, node);
+    }
+
     fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
         let place = place_of(node.loop_token.span);
         self.report(
@@ -660,10 +661,21 @@ impl<'ast> Visit<'ast> for Visitor {
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
-        if let Expr::Range(range) = node.expr.as_ref()
+        let mut items = node.expr.as_ref();
+        if let Expr::Paren(inner) = items {
+            items = &inner.expr;
+        }
+        let place = place_of(node.for_token.span);
+        if let Expr::Range(range) = items
+            && let Some(end) = &range.end
+            && super::loops::is_out_of_reach(end)
+        {
+            let message = "this `for` can't get to its end; give it a limit it could reach";
+            self.report(place, Check::R2, message);
+        }
+        if let Expr::Range(range) = items
             && range.end.is_none()
         {
-            let place = place_of(node.for_token.span);
             self.report(
                 place,
                 Check::R2,

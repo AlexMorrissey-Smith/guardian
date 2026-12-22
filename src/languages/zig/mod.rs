@@ -6,6 +6,7 @@
 mod checks;
 pub mod combine;
 mod errors;
+mod fallback;
 mod flow;
 mod lexer;
 #[cfg(test)]
@@ -64,7 +65,7 @@ pub fn compiler_version() -> String {
 
 /// The parser-based findings for one file: every check except the line-and-comment ones the
 /// languages share. A finding inside a region the parser couldn't read is dropped: guardian
-/// doesn't guess at code it can't see.
+/// doesn't guess at code it can't see. `fallback` says what a few tokens are enough to show.
 pub fn check(registry: &Registry, text: &str, comments: &[Comment<'_>]) -> Vec<Finding> {
     let Some(tree) = syntax::parse(text) else {
         return Vec::new();
@@ -83,7 +84,15 @@ pub fn check(registry: &Registry, text: &str, comments: &[Comment<'_>]) -> Vec<F
     patterns::check(&mut context);
     let mut findings = context.findings;
     findings.retain(|finding| finding.whole_file || !syntax.is_unparsed(finding.line));
+    if !syntax.unparsed.is_empty() {
+        findings.extend(fallback::check(text, |line| syntax.is_unparsed(line)));
+    }
     findings
+}
+
+/// Whether the grammar can't read some of this source.
+pub fn has_unparsed(text: &str) -> bool {
+    syntax::parse(text).is_none_or(|tree| !syntax::Syntax::new(&tree, text).unparsed.is_empty())
 }
 
 /// `zig test` on the root file first: it skips the build runner, so it is faster. Then the

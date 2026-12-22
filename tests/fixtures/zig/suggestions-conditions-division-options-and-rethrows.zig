@@ -1,4 +1,4 @@
-//! R5 exception: fixture.
+//! R5 exception: a fixture for other rules.
 fn f(a: u32, b: u32) !u32 {
     if (!(a >= b)) return 0;
     const half = a / 2;

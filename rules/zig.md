@@ -58,17 +58,17 @@ pub fn push(queue: *Queue, event: Event) error{QueueFull}!void {
 }
 ```
 
-- In tests, build large fixtures at compile time (`const chain = comptime testLongestChain();`), not on the stack.
+- In tests, build large fixtures at compile time (`const chain = comptime testLongestChain();`), not on the stack. <!-- detail -->
 
 ### R4
 
-- A function that returns a type counts without the functions inside that type, which each count on their own.
-- Simpler return types, in order: `void`, `bool`, `u32`, `?u32`, `!u32`.
+- A function that returns a type counts without the functions inside that type, which each count on their own. <!-- detail -->
+- Simpler return types, in order: `void`, `bool`, `u32`, `?u32`, `!u32`. <!-- detail -->
 
 ### R5
 
 - `std.debug.assert(x)` is `if (!x) unreachable`: a panic in Debug and ReleaseSafe, but **undefined behavior in ReleaseFast and ReleaseSmall**. Ship ReleaseSafe. A check that must hold in every mode is `if (!ok) @panic("why")`.
-- Its argument is evaluated in every mode.
+- Its argument is evaluated in every mode. <!-- detail -->
 - Test code: `test` blocks, `test*` helpers, fuzz harnesses, `Test*` and `test_*` declarations, and files with tests but no `pub` declarations.
 
 ```zig
@@ -87,6 +87,7 @@ comptime {
 - No `catch {}`, no `else => {}` in an error switch, and no `error.X => {}` or `_ = fallible();` without a comment.
 - `catch unreachable`, `orelse unreachable` and `else => unreachable` need a proof comment. So do `.?` and any other `unreachable` (S27); for `.?`, a null check on that line or the one above is enough.
 - Every `pub fn` except `main` returns an explicit error set: `error{QueueFull}!void`, not `!void`.
+- `catch 0`, or any other plain value, needs a comment saying why the value is right.
 - `else => |e| return e` is fine; naming every error is better.
 - Prove `errdefer` cleanup with `std.testing.checkAllAllocationFailures`.
 
@@ -142,7 +143,7 @@ fn apply(operation: Operation, a: u32, b: u32) u32 {
 
 ### R19
 
-- Passing by value is cheap: Zig may pass by reference. Take `*const T` when you need the object's address, not for speed.
+- Passing by value is cheap: Zig may pass by reference. Take `*const T` when you need the object's address, not for speed. <!-- detail -->
 
 ```zig
 pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
@@ -175,7 +176,11 @@ pub fn init(replica: *Replica, gpa: std.mem.Allocator) !void {
 | `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                             |
 | `zig build test`                        | The project's own tests: the fast loop while you work                                         |
 
-The call graph comes from the compiler's LLVM IR for `zig test src/root.zig` (or `src/main.zig`). It needs no build changes, but it can't see modules that only `build.zig` provides; then `guardian check` says it skipped the call graph. `guardian check` writes `.guardian/check-report.txt`. It mutation-tests only the functions you changed, in parallel; that takes seconds to a few minutes, so run it when the work is done. It prints its progress, also in `.guardian/progress.txt`. A check that was stopped reports `INCOMPLETE`, which is no pass; run it again and it picks up where it was. guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
+- `guardian check` takes seconds to a few minutes, so run it when the work is done. It prints its progress, also in `.guardian/progress.txt`, and writes `.guardian/check-report.txt`.
+- A check that was stopped reports `INCOMPLETE`, which is no pass; run it again and it picks up where it was.
+- guardian's hooks lint each file you edit, lint changed lines after shell commands and at each commit, and stop you once when you finish without a passing check.
+
+The call graph comes from the compiler's LLVM IR for `zig test src/root.zig` (or `src/main.zig`). It needs no build changes, but it can't see modules that only `build.zig` provides; then `guardian check` says it skipped the call graph. <!-- detail -->
 
 ## Zig notes
 

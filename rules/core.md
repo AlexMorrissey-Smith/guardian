@@ -7,7 +7,7 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 - **Priorities: safety, then performance, then developer experience.** When unsure, choose the simpler code.
 - MUST, MUST NOT, SHOULD and MAY are as in RFC 2119.
 
-`guardian` checks what it can see mechanically, and each finding says what to do instead. A rule checked by "Review" binds as hard as the rest: you are the reviewer.
+`guardian` checks what it can see mechanically, and each finding says what to do instead. A rule checked by "Review" binds as hard as the rest: you are the reviewer. This file has each rule in short: `guardian explain R7` prints one in full, with examples.
 
 ## 1. Quick reference
 
@@ -30,7 +30,7 @@ This project follows guardian's rules: Holzmann's [Power of Ten](https://spinroo
 ### Before you say you're done
 
 - Run `{{check}}`. It MUST pass. If you can't run it, say so; never claim it passed.
-- Cover each surviving mutant in its report with a test or an assertion. If no test can notice it, list it in `accepted-mutants.txt` with the reason (S15).
+- Cover each surviving mutant in its report with a test or an assertion. If no test can notice it, list it in `accepted-mutants.txt` with the reason (S15). A survivor comes back in every later check until you do. Tests that catch under half of your change's mutants fail the check.
 - Act on the suggestions `{{advice}}` shows in code you changed, where the fix is cheap.
 - Go through the [checklist](#10-before-you-finish) and write the [summary](#summary-format).
 
@@ -44,7 +44,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 {{comment}} R2 exception: the event loop runs until the process receives SIGTERM.
 ```
 
-- **Format:** `{{comment}} <ID> exception: <reason>`, on the line or in the comment block directly above it; above the function for R3 and R4. The reason says why the code is still safe. "Needed for this to work" is not a reason.
+- **Format:** `{{comment}} <ID> exception: <reason>`, on the line or in the comment block directly above it; above the function for R3 and R4. The reason says why the code is still safe, in four different words or more: a shorter one waives nothing. "Needed for this to work" is not a reason.
 - **File-wide:** a `{{file_comment}}` comment at the top, only when the whole file is the exception: `{{file_comment}} R8 exception: this module is the serializer.`
 - **A proof is not an exception.** Code that assumes something can't happen (an `unreachable`, a discarded error) carries a comment of at least {{proof_words_min}} words saying what was checked, and where.
 - **Approved list:** in a project with a `docs/exceptions.md`, each exception to a rule needs a row there. Only the user approves a new one.
@@ -53,7 +53,9 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 **Baseline.** In an older codebase, `guardian-baseline.txt` records each file's existing violations, and a file fails only when a count rises. It never covers lines you changed. MUST NOT add to it or raise it; when your fixes lower a count, run `{{baseline}}` and say so.
 
-## 4. The Power of Ten rules
+## 4. Tools
+
+## 5. The Power of Ten rules
 
 ### R1
 
@@ -66,10 +68,10 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 **Why:** a bound turns a hang into a crash that names the bug.
 
 - A loop over a collection or a closed range is bounded. Any other loop's bound is a constant, or asserted before the loop, and running out of it is a bug.
-- **Count passes, not items:** pulling from an iterator takes one more pass than there are items, to see the end.
+- **Count passes, not items:** pulling from an iterator takes one more pass than there are items, to see the end. <!-- detail -->
 - An endless loop is allowed only for a top-level event or server loop, with an R2 exception.
 - **Limit everything:** queues, buffers, retries, connections, message sizes, path lengths. At the limit return an error; never grow.
-- Queue outside events up to a limit and process them in batches, at your own pace.
+- Queue outside events up to a limit and process them in batches, at your own pace. <!-- detail -->
 
 ### R3
 
@@ -86,16 +88,16 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 - Count every line from the signature to the closing brace.
 - To split, **keep control flow and state changes in the parent**; move straight-line work into helpers that compute and return. Leaf functions are pure.
-- Prefer simpler return types: each step from "returns nothing" to "returns a value that can fail" adds cases every caller must handle.
+- Prefer simpler return types: each step from "returns nothing" to "returns a value that can fail" adds cases every caller must handle. <!-- detail -->
 
 ### R5
 
 **Why:** an assertion turns a hidden bug into a crash where things first went wrong.
 
 - **Each function over {{function_lines_trivial}} lines asserts something that could be false** about its arguments, result or state. Each file averages {{assertions_per_function_min}} or more per non-test function.
-- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
+- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
 - Assert what must be true and what must never happen. Check important properties twice: before writing a record and after reading it back.
-- Write implications as one-line ifs: `if (is_leader) assert(term > 0);`. Assert relationships between constants at compile time.
+- Write implications as one-line ifs: `if (is_leader) assert(term > 0);`. Assert relationships between constants at compile time. <!-- detail -->
 - No side effects in assertions.
 - **Assertions catch programmer errors; errors handle bad input.** Never assert on data from files, the network, users, the environment or foreign code.
 - Tests are exempt: they check with expectations.
@@ -107,7 +109,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 - Prefer constants. Declare each variable just before its first use, in the narrowest block.
 - No mutable global state without an R6 exception. Pass state in.
 - Store a value once; don't keep copies or aliases that can drift. Check a value right before you use it.
-- Reused buffers leak old data: zero what you send, or track exactly what is valid.
+- Reused buffers leak old data: zero what you send, or track exactly what is valid. <!-- detail -->
 
 ### R7
 
@@ -151,10 +153,10 @@ Each behavior change gets the tests that apply:
 - **Model:** random operations on a data structure, from a printed, replayable seed, compared with a simple model.
 - **Fuzz:** every parser or decoder of outside input. Fuzzing never replaces the limit tests.
 - **Failure paths:** inject each failure and check what happens next. Setting a state field by hand tests the field, not the path.
-- **Durability:** after a crash, every acknowledged write survived.
-- **Data and structure:** writing a collection out writes every item, and a reload has every item.
+- **Durability:** after a crash, every acknowledged write survived. <!-- detail -->
+- **Data and structure:** writing a collection out writes every item, and a reload has every item. <!-- detail -->
 
-## 5. TigerStyle additions
+## 6. TigerStyle additions
 
 ### R11
 
@@ -186,7 +188,7 @@ Each behavior change gets the tests that apply:
 
 - **No abbreviations:** `index`, `count`, `source`, `target`. Short numeric loop counters are fine.
 - **Units and qualifiers last:** `latency_ms_max`, `node_count_max`.
-- Nouns over adjectives. Helpers take their caller's name as prefix (`readSector`, `readSectorCallback`). Callbacks go last. Files open with what matters most.
+- Nouns over adjectives. Helpers take their caller's name as prefix (`readSector`, `readSectorCallback`). Callbacks go last. Files open with what matters most. <!-- detail -->
 
 ### R18
 
@@ -203,7 +205,7 @@ Each behavior change gets the tests that apply:
 - No new dependency without asking. No `TODO`, `FIXME`, `XXX` or stubs: finish, or stop and report what's left.
 - Write project scripts in {{name}}, not shell.
 
-## 6. Memory, ownership and threads
+## 7. Memory, ownership and threads
 
 ### R21
 
@@ -234,15 +236,13 @@ Each behavior change gets the tests that apply:
 
 **Why:** a UI framework builds a view's description whenever and as often as it likes, in an order you don't control. Code that changes state while describing runs an unknown number of times.
 
-## 7. Suggestions
+## 8. Suggestions
 
 {{suggestions_table}}
 
 - Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
 - A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".
 - **S15 matters most:** a surviving mutant is behavior nothing checks. An equivalent mutant really changes nothing (a ring buffer starting at 1 instead of 0): name each one, with why.
-
-## 8. Tools
 
 ## 9. {{name}} notes
 

@@ -8,12 +8,7 @@
 
 ### Before you say you're done
 
-<!-- replace -->
-
-- Run `{{check}}`. It MUST pass. If you can't run it, say so; never claim it passed.
 - `{{check}}` runs the tests, the doctests, `cargo fmt --check` and Clippy. Then the call graph, mutants of the functions you changed, and fuzzing.
-- Act on the suggestions `{{advice}}` shows in code you changed, where the fix is cheap.
-- Go through the [checklist](#10-before-you-finish) and write the [summary](#summary-format).
 
 ### Never weaken a check
 
@@ -34,7 +29,8 @@
 ### R1
 
 - That includes recursion through trait methods and closures.
-- **No recursive types.** A type that contains itself (`struct Node { next: Option<Box<Node>> }`) recurses even when your code doesn't: the generated `Drop`, and derived `Clone`, `Debug`, `PartialEq` and `Hash`, all walk it recursively, and a long enough list overflows the stack when dropped. Store the values in one array and link them by index (R9).
+- **No recursive types** (`struct Node { next: Option<Box<Node>> }`): keep the values in one array and link them by index (R9).
+- A type that contains itself recurses even when your code doesn't: the generated `Drop`, and derived `Clone`, `Debug`, `PartialEq` and `Hash`, all walk it, and a long enough list overflows the stack. <!-- detail -->
 - `?`, `let ... else`, labeled `break` and `continue`, and early `return` are fine.
 
 ```rust
@@ -55,6 +51,7 @@ for _ in 0..NODE_COUNT_MAX {
 
 - The endless forms are `loop` and `while true`. Every `while` and `while let` needs a bound; `while let Some(x) = stack.pop()` is bounded only if the pushes are.
 - A `while` that doesn't count (`while i < n { …; i += 1; }`), go through an iterator or empty a collection that its body never names says what ends it, in a comment or an assertion on the line above (S26).
+- `0..u64::MAX` is no bound: no loop gets there.
 - **Iterators can be endless:** `0..`, `.cycle()`, `iter::repeat`, `repeat_with`, `from_fn` and `successors`. Bound each with `.take(LIMIT)`.
 - **Channels have a capacity:** `sync_channel(LIMIT)`, not `channel()` or `unbounded_channel()`. Bound spawned tasks with a fixed worker pool.
 
@@ -75,7 +72,7 @@ panic!("more hops than nodes: the list has a cycle");
 
 - Rust hides allocation: `Vec::push`, `format!`, `to_string()`, `collect()` and `Box::new` all allocate. guardian flags allocating constructors, allocating methods and `vec!`/`format!` outside setup, and a setup name with `_and_` in it.
 - **At run time,** a test with a counting global allocator, such as `tests/no_alloc.rs`, fails if a hot path allocates after setup. If the project has one, add each new hot path to it: it catches a `push` past capacity, which no lint can see.
-- Reserve in `new`, and assert the capacity before each `push`:
+- Reserve in `new`, and assert the capacity before each `push`: <!-- detail -->
 
 ```rust
 pub fn push(&mut self, event: Event) -> Result<(), QueueFull> {
@@ -88,17 +85,17 @@ pub fn push(&mut self, event: Event) -> Result<(), QueueFull> {
 }
 ```
 
-- `Box::new([0; N])` builds the array on the stack first. Use `vec![0; N].into_boxed_slice()`.
-- Use `try_reserve` where allocation failure must be handled rather than abort.
+- `Box::new([0; N])` builds the array on the stack first. Use `vec![0; N].into_boxed_slice()`. <!-- detail -->
+- Use `try_reserve` where allocation failure must be handled rather than abort. <!-- detail -->
 
 ### R4
 
-- Simpler return types, in order: `()`, `bool`, `u32`, `Option<u32>`, `Result<u32, E>`. Leaf functions take `&self`, not `&mut self`.
+- Simpler return types, in order: `()`, `bool`, `u32`, `Option<u32>`, `Result<u32, E>`. Leaf functions take `&self`, not `&mut self`. <!-- detail -->
 
 ### R5
 
 - **Use `assert!`, not `debug_assert!`:** `assert!` runs in every profile. `debug_assert!` is only for a check too slow for release, with a comment saying so.
-- A failing `assert!` in a `const` block is a compile error:
+- A failing `assert!` in a `const` block is a compile error: <!-- detail -->
 
 ```rust
 const _: () = {
@@ -118,7 +115,7 @@ const _: () = {
 ### R7
 
 - No `.unwrap()` outside tests: use `?`, handle the case, or `.expect("<proof>")`.
-- No discarded `Result` (`let _ = f();`, `.ok();`) without a comment saying why it doesn't matter.
+- No discarded `Result` (`let _ = f();`, `.ok();`) without a comment saying why it doesn't matter. `drop(f())`, `let _unused = f();` and `if let Ok(()) = f() {}` are the same by another name.
 - No `Err(_) => {}`. `Err(error) => return Err(error.into())` is fine; naming each variant is better (S16).
 - **Public functions return a concrete error enum,** not `Box<dyn Error>` or `anyhow::Error`. `anyhow` MAY be used in `main` and tools.
 - No `_ =>` arm over an enum (Clippy: `wildcard_enum_match_arm`). Mark results that must not be ignored `#[must_use]`.
@@ -152,14 +149,14 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ### R10
 
-- `{{check}}` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is.
+- `{{check}}` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is. <!-- detail -->
 - Dead code is a warning, so it fails: every public item is used by a test.
 - **Cargo compiles only the files a target reaches.** A new file needs its `mod`: without it, neither the code nor its tests are built, and the compiler says nothing.
 - Each test can fail for a wrong result: it asserts, unwraps or uses `?`, itself or in a helper. `#[ignore]` says why: `#[ignore = "runs for 20 minutes"]`.
 - What reads a clock, a random source, the environment, files or the network takes it from its caller, so a test can choose it (S28).
 - **Fuzz:** a `#[test] fn fuzz_<name>()` feeds the code seeded random input. Or, for coverage-guided fuzzing, a cargo-fuzz `fuzz/` directory (it needs a nightly toolchain).
 - **No allocation:** each hot path runs in the counting-allocator test after setup, if the project has one (R3).
-- Generic code over `impl Write` or `impl Read` makes failures easy to inject without `dyn`.
+- Generic code over `impl Write` or `impl Read` makes failures easy to inject without `dyn`. <!-- detail -->
 
 ### R11
 
@@ -167,7 +164,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ### R14
 
-- Where mixing them up would be costly, make them types: `struct EventIndex(u16);`.
+- Where mixing them up would be costly, make them types: `struct EventIndex(u16);`. <!-- detail -->
 - Show rounding with `div_ceil` or `div_euclid` instead of `/`.
 
 ### R15
@@ -186,7 +183,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 ### R19
 
 - Pass values over 16 bytes by reference unless the function consumes them (Clippy: `large_types_passed_by_value`).
-- Rust doesn't guarantee building in place. Build large values on the heap (`vec![...].into_boxed_slice()`), and box large enum variants (Clippy: `large_enum_variant`). Leave large structs `!Clone` unless copies are needed.
+- Rust doesn't guarantee building in place. Build large values on the heap (`vec![...].into_boxed_slice()`), and box large enum variants (Clippy: `large_enum_variant`). Leave large structs `!Clone` unless copies are needed. <!-- detail -->
 
 ### R20
 
@@ -210,15 +207,6 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 - The compiler enforces `Send` and `Sync`. Atomics name their `Ordering` on every operation; a `Mutex` guards the data it holds, so put the guarded fields inside it.
 
-## Suggestions
-
-<!-- replace -->
-
-{{suggestions_table}}
-
-- Act on a suggestion in code you're changing when the fix is cheap and clearer. Leave them elsewhere.
-- A suggestion never blocks finishing. If one is wrong here, leave it and list it under "Suggestions left".
-
 ## Tools
 
 | Command                    | What it does                                                                                       |
@@ -233,7 +221,10 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 | `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
 | `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
 
-`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate. It builds in `.guardian/rust/ir-target`. It also builds each binary, or each library's tests where there is no binary, whole with fat LTO in `.guardian/rust/stack-target`, and says how much stack `main`, each thread and each exported function can use. `check` does that only with `stack = true` under `[callgraph.rust]` in `guardian.toml`. Mutation testing builds most mutants into one program and runs each in the tests that reach it; `check` tries only the functions you changed. A test MUST pass in a copy of the workspace with no `.git`. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. The edit hook checks each file as you save it; a file that can't be parsed yet gets a note, not a block.
+- A test MUST pass in a copy of the workspace with no `.git`, where mutants are tried. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`.
+- The edit hook checks each file as you save it. One that can't be parsed yet gets a note, not a block.
+
+`guardian callgraph`, which `check` runs too, finds recursion across the files of a crate (R1) and large stack arrays (R3, S14), in every library, binary and test target. It can't see recursion through another crate. It builds in `.guardian/rust/ir-target`. It also builds each binary, or each library's tests where there is no binary, whole with fat LTO in `.guardian/rust/stack-target`, and says how much stack `main`, each thread and each exported function can use. `check` does that only with `stack = true` under `[callgraph.rust]` in `guardian.toml`. Mutation testing builds most mutants into one program and runs each in the tests that reach it; `check` tries only the functions you changed. Clippy with guardian's levels builds in `.guardian/rust/target`, and with no `Cargo.lock`, runs everything in a copy in `.guardian/rust/copy`, so nothing of the project's changes. <!-- detail -->
 
 ## Rust notes
 
@@ -241,31 +232,3 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 - **Test code** is code under `tests/`, in a `#[cfg(test)]` module, in a `#[test]` function, or in a file named `tests.rs` or `*_tests.rs`. Test code may allocate, may `expect` and `unreachable!` without a proof, and doesn't count toward assertion density. A file named `*_tests.rs` MUST be a `#[cfg(test)]` module.
 - **Edition 2024:** `let` chains (`if let Some(x) = a && x > 0`) are stable; use them instead of nesting.
 - **`cargo test --profile release-safe` ignores `panic = "abort"`:** the test harness needs to unwind. `#[should_panic]` tests still work.
-
-## Before you finish
-
-<!-- replace -->
-
-For the code you changed:
-
-- [ ] No recursion. Every loop, queue and buffer has a named limit. Only setup allocates.
-- [ ] Every function is {{function_lines_max}} lines or fewer, with real, split assertions.
-- [ ] Outside input is checked with errors; every error is handled; every proof says what was checked.
-- [ ] Every resource has one owner; a failure partway leaves nothing behind.
-- [ ] Tests cover valid input, invalid input, each limit and each failure path.
-- [ ] `{{check}}` passes, run by you after your last change.
-- [ ] No new baseline counts, dependencies, TODOs or stubs; no skipped hooks.
-
-### Summary format
-
-<!-- replace -->
-
-```markdown
-**Changed:** <what and why, one line per file or area>
-**Verified:** <commands you ran and their result>
-**Check report:** <the result of `{{check}}`, and each step that failed and what you did>
-**Exceptions added:** <ID, file:line, reason>, or "none"
-**Suggestions left:** <ID, file:line, why>, or "none"
-**Existing rule breaks left alone:** <ID, file:line>, or "none"
-**Not done / needs a decision:** <anything left>, or "none"
-```

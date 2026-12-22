@@ -5,6 +5,8 @@
 //! - S29: an encoder and its decoder that no test in the file uses together. Tests in another
 //!   file can't be seen from here, so a file with none says nothing.
 //!
+//! - R5: `let a = 1; assert_eq!(a, 1);`, which checks nothing but the line above it.
+//!
 //! R5 exception: each function reads a syntax tree and gives an answer; the fixtures pin them.
 //!
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
@@ -17,7 +19,7 @@ use quote::ToTokens;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use syn::spanned::Spanned;
-use syn::{Attribute, Item, Visibility};
+use syn::{Attribute, Expr, Item, Pat, Stmt, Visibility};
 
 /// Words in the names of what fails a test: `assert_eq!`, `.unwrap()`, `check_round_trip(...)`,
 /// or a `wait_until(...)` that gives up.
@@ -48,6 +50,75 @@ const ROUND_TRIPS: [(&str, &str); 8] = [
     ("pack", "unpack"),
     ("to_bytes", "from_bytes"),
 ];
+
+/// The name and the literal of `let name = 1;`.
+fn literal_let(statement: &Stmt) -> Option<(String, String)> {
+    let Stmt::Local(local) = statement else {
+        return None;
+    };
+    let mut pattern = &local.pat;
+    if let Pat::Type(typed) = pattern {
+        pattern = &typed.pat;
+    }
+    let (Pat::Ident(name), Some(value)) = (pattern, &local.init) else {
+        return None;
+    };
+    let is_literal = matches!(value.expr.as_ref(), Expr::Lit(_));
+    is_literal.then(|| {
+        (
+            name.ident.to_string(),
+            value.expr.to_token_stream().to_string(),
+        )
+    })
+}
+
+/// Whether the statement asserts that `name` is `value`.
+fn asserts(statement: &Stmt, name: &str, value: &str) -> bool {
+    let Stmt::Macro(found) = statement else {
+        return false;
+    };
+    let Some(arguments) = super::expressions::macro_arguments(&found.mac) else {
+        return false;
+    };
+    let is = |macro_name: &str| found.mac.path.is_ident(macro_name);
+    let printed = |argument: &Expr| argument.to_token_stream().to_string();
+    let sides = if is("assert_eq") || is("debug_assert_eq") {
+        arguments
+            .first()
+            .map(&printed)
+            .zip(arguments.get(1).map(&printed))
+    } else if is("assert") || is("debug_assert") {
+        match arguments.first() {
+            Some(Expr::Binary(binary)) if matches!(binary.op, syn::BinOp::Eq(_)) => {
+                Some((printed(&binary.left), printed(&binary.right)))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    sides.is_some_and(|(left, right)| {
+        left == name && right == value || left == value && right == name
+    })
+}
+
+/// R5: the assertions in a block that a variable is the literal the line above set it to.
+pub fn just_set(block: &syn::Block) -> Vec<Finding> {
+    let mut found = Vec::new();
+    for pair in block.stmts.windows(2) {
+        if let [set, checked] = pair
+            && let Some((name, value)) = literal_let(set)
+            && asserts(checked, &name, &value)
+        {
+            found.push(Finding {
+                place: place_of(checked.span()),
+                check: Check::R5,
+                message: format!("assertion checks nothing: `{name}` was just set to that"),
+            });
+        }
+    }
+    found
+}
 
 /// A function anywhere in the file.
 struct Function<'a> {
@@ -301,5 +372,24 @@ fn check_round_trips(functions: &Functions<'_>, found: &mut Vec<Finding>) {
                 });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_assertion_of_the_line_above_checks_nothing() {
+        let count = |body: &str| {
+            let block: syn::Block = syn::parse_str(body).expect("it parses");
+            just_set(&block).len()
+        };
+        assert_eq!(count("{ let b = 1; assert_eq!(b, 1); }"), 1);
+        assert_eq!(count("{ let b: u8 = 1; assert!(1 == b); }"), 1);
+        assert_eq!(count("{ let b = 1; assert_eq!(a, 1); }"), 0);
+        assert_eq!(count("{ let b = 1; assert_eq!(b, 2); }"), 0);
+        assert_eq!(count("{ let b = 1; assert!(b < 2); }"), 0);
+        assert_eq!(count("{ let b = f(); assert_eq!(b, 1); }"), 0);
     }
 }

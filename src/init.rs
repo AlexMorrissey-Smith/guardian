@@ -31,6 +31,9 @@ const RUST_GITIGNORE: &str = include_str!("../templates/rust/gitignore");
 /// One hook for every language, with its formatter on the `FORMAT` line.
 const PRE_COMMIT: &str = include_str!("../templates/githooks/pre-commit");
 const CLAUDE: &str = include_str!("../templates/CLAUDE.md");
+const EXCEPTIONS_FILE: &str = crate::approved::FILE_DEFAULT;
+const EXCEPTIONS: &str = include_str!("../templates/exceptions.md");
+const RUST_EXCEPTIONS: &str = include_str!("../templates/rust/exceptions.md");
 const ZIG_FORMAT: &str = "zig fmt --check src build.zig build.zig.zon";
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -52,10 +55,20 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     let directory = Path::new(options.directory.as_deref().unwrap_or("."));
     std::fs::create_dir_all(directory)
         .map_err(|error| format!("{}: {error}", directory.display()))?;
+    let has_code = ["src", "build.zig", "Cargo.toml"]
+        .iter()
+        .any(|path| directory.join(path).exists());
     let name = match language {
         Language::Zig => scaffold_zig(registry, directory)?,
         Language::Rust => scaffold_rust(registry, directory)?,
     };
+    if has_code {
+        eprintln!(
+            "guardian: to approve each rule exception by hand, list them in {EXCEPTIONS_FILE}"
+        );
+    } else {
+        write(directory, EXCEPTIONS_FILE, exceptions_list(language), false)?;
+    }
     if options.git {
         set_up_git(language, directory)?;
     }
@@ -85,6 +98,14 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The list of approved exceptions that a new project starts with: its template's own.
+fn exceptions_list(language: Language) -> &'static str {
+    match language {
+        Language::Zig => EXCEPTIONS,
+        Language::Rust => RUST_EXCEPTIONS,
+    }
 }
 
 fn parse(arguments: &[String]) -> Option<Options> {
@@ -186,6 +207,8 @@ fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String
             .replace("LINTS\n", &clippy::cargo_lints(lints));
         write(directory, "Cargo.toml", &manifest, false)?;
         write(directory, "tests/no_alloc.rs", RUST_NO_ALLOC, false)?;
+        // Only here: in a project with code, another layout would fail every file it has.
+        write(directory, "rustfmt.toml", RUST_FMT, false)?;
         (name, false)
     };
     // A project that already has a crate root, or is a workspace, keeps its code as it is.
@@ -202,7 +225,6 @@ fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String
         &clippy::config_text(lints)?,
         false,
     )?;
-    write(directory, "rustfmt.toml", RUST_FMT, false)?;
     let format = if is_workspace {
         "cargo fmt --all --check"
     } else {

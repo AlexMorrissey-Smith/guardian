@@ -13,28 +13,27 @@
 - **New dependencies are agreed first.**
 - **Exceptions to guardian's own rules.** `src/process.rs` has the only `unsafe` code: the system calls `signal` and `kill`, which Rust's standard library has no safe form of. `src/process.rs` and `src/progress.rs` each hold global state, the last signal and the progress so far, since a signal can come at any point. Two functions recurse, against R1: lowering a Zig function to steps (`src/languages/zig/flow.rs`) and reading LLVM types (`src/callgraph/ir.rs`) follow the nesting of their input, and each stops at a fixed depth. Rust's checks recurse too (R1): `syn`'s parser and its `Visit` walk, in `src/languages/rust/visitor.rs` and `errors.rs`, follow the nesting of the source. `lexer::nesting` refuses a file nested more than 512 deep before it is parsed, and the parse runs on a thread with a 64 MiB stack. `visitor.rs` has many small visitor functions with no assertions of their own (R5); the fixtures pin each check.
 
-
 ### Approved exceptions
 
 guardian checks its own source, and `guardian.toml` names this list, so each `<ID> exception:` in guardian's code must have a row here. A folder approves every file in it.
 
-| ID  | Where | Why |
-| --- | ----- | --- |
-| R1  | `src/languages/zig/flow.rs`, `src/callgraph/ir.rs` | Lowering a Zig function and reading LLVM types follow the nesting of their input, and each stops at a fixed depth |
-| R1  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs` | `syn`'s `Visit` walk recurses; `lexer::nesting` refuses a file nested more than 512 deep, and the parse has a 64 MiB stack |
-| R2  | `src/process.rs`, `src/progress.rs`, `src/mutate/zig/direct.rs`, `src/mutate/zig/session.rs` | Loops that wait on a child, a deadline or the end of the command; each says what ends it |
-| R2  | `examples/dump.rs` | A walk of a finite syntax tree |
-| R3  | `src/`, `examples/`, `fuzz/fuzz_targets/`, `tests/` | guardian is a short-lived tool: it allocates what each file and command needs, and the system takes it back at exit. One file-wide comment in each file |
-| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs`, `src/languages/rust/loops.rs`, `src/languages/rust/tested.rs` | Small visitor hooks with no assertions of their own; the fixtures and tests pin what each finds |
-| R6  | `src/process.rs`, `src/progress.rs` | The last signal, the groups to stop and the progress so far: a signal can come at any point |
-| R6  | `src/testing.rs`, `tests/cli.rs` | A counter, so each parallel test gets a directory of its own |
-| R6  | `fuzz/fuzz_targets/` | libFuzzer calls the target with no state, so the registry is read once into a global |
-| R6  | `templates/rust/tests/no_alloc.rs` | What `init rust` writes: a counting global allocator |
-| R9  | `src/process.rs` | `unsafe` for `signal` and `kill`, and a handler's address for `signal` |
-| R9  | `templates/rust/tests/no_alloc.rs` | `GlobalAlloc` works in raw pointers; it only forwards to `System` |
-| R10 | `src/languages/zig/checks.rs` | Clippy's `similar_names`: caller and callee are the two ends of a call |
-| R15 | `src/languages/zig/syntax.rs` | Clippy's `struct_excessive_bools`: each flag is a separate fact about a signature |
-| R16 | `src/process.rs` | An `as` cast is the only way to a handler's address |
+| ID  | Where                                                                                                                                                           | Why                                                                                                                                                     |
+| --- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| R1  | `src/languages/zig/flow.rs`, `src/callgraph/ir.rs`                                                                                                              | Lowering a Zig function and reading LLVM types follow the nesting of their input, and each stops at a fixed depth                                       |
+| R1  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs`                                                                | `syn`'s `Visit` walk recurses; `lexer::nesting` refuses a file nested more than 512 deep, and the parse has a 64 MiB stack                              |
+| R2  | `src/process.rs`, `src/progress.rs`, `src/mutate/zig/direct.rs`, `src/mutate/zig/session.rs`                                                                    | Loops that wait on a child, a deadline or the end of the command; each says what ends it                                                                |
+| R2  | `examples/dump.rs`                                                                                                                                              | A walk of a finite syntax tree                                                                                                                          |
+| R3  | `src/`, `examples/`, `fuzz/fuzz_targets/`, `tests/`                                                                                                             | guardian is a short-lived tool: it allocates what each file and command needs, and the system takes it back at exit. One file-wide comment in each file |
+| R5  | `src/languages/rust/visitor.rs`, `src/languages/rust/errors.rs`, `src/languages/rust/mutants.rs`, `src/languages/rust/loops.rs`, `src/languages/rust/tested.rs` | Small visitor hooks with no assertions of their own; the fixtures and tests pin what each finds                                                         |
+| R6  | `src/process.rs`, `src/progress.rs`                                                                                                                             | The last signal, the groups to stop and the progress so far: a signal can come at any point                                                             |
+| R6  | `src/testing.rs`, `tests/common/mod.rs`                                                                                                                         | A counter, so each parallel test gets a directory of its own                                                                                            |
+| R6  | `fuzz/fuzz_targets/`                                                                                                                                            | libFuzzer calls the target with no state, so the registry is read once into a global                                                                    |
+| R6  | `templates/rust/tests/no_alloc.rs`                                                                                                                              | What `init rust` writes: a counting global allocator                                                                                                    |
+| R9  | `src/process.rs`                                                                                                                                                | `unsafe` for `signal` and `kill`, and a handler's address for `signal`                                                                                  |
+| R9  | `templates/rust/tests/no_alloc.rs`                                                                                                                              | `GlobalAlloc` works in raw pointers; it only forwards to `System`                                                                                       |
+| R10 | `src/languages/zig/checks.rs`                                                                                                                                   | Clippy's `similar_names`: caller and callee are the two ends of a call                                                                                  |
+| R15 | `src/languages/zig/syntax.rs`                                                                                                                                   | Clippy's `struct_excessive_bools`: each flag is a separate fact about a signature                                                                       |
+| R16 | `src/process.rs`                                                                                                                                                | An `as` cast is the only way to a handler's address                                                                                                     |
 
 R4 (functions over 60 lines) and R5 (assertion density) are in `guardian-baseline.txt` instead: splitting 29 functions and adding assertions to 64 is work of its own, and the baseline only lets their count fall.
 
@@ -72,16 +71,21 @@ The details are in the git history.
 - **Section 5, ownership:** a symbol table (S30), and a bounded walk over each function's paths with a summary per function, across files (S20, S31, S32). Summaries aren't cached: they add 2 to 4 ms to a file in gui.
 - **Section 6, stack bounds:** for `main`, each thread and each exported function, with real frame sizes and calls through pointers. For Rust, from a second build with fat LTO, which `check` makes only with `stack = true` under `[callgraph.rust]` in `guardian.toml`.
 
+- **From the review of 22 December 2026 (`docs/review-2026-12-22.md`):** survivors carried from one check to the next, and a minimum share of mutants caught; exceptions that need a real reason; the ways round R2, R3, R5 and R7 that can be seen without types; a shorter AGENTS.md, with `guardian explain` for the rest; and quick command-line tests apart from those that build.
+- **The end of the ideas list:** `guardian reduce`, and a few checks by tokens alone where the grammar can't read Zig.
+- **`zig fmt --check` in `check`,** on changed files, and one `auto` item in the report for a formatter that failed.
+- **Suggestions in the report:** parsers with no fuzz test, setup with no allocation test, and code written twice. They are guesses from the text, so nothing counts them.
+
 ## Next
 
-- **The rest of the ideas list:** `guardian reduce` (7); a token-level fallback in unparsed regions (8).
-- **Report suggestions:** fuzz tests for parsers, heap tests, repeated patterns.
-- **A format step in `check`:** `zig fmt --check`, so R11 layout findings come back as one `auto` item, as the report already supports.
+- **A profile for ordinary programs,** with R3 and R5 as advice, for short-lived commands such as guardian. Not decided: it would weaken two rules.
+- **`tree-sitter-zig`:** fix the grammar, upstream or vendored. `guardian reduce <file> unparsed` gives the cases.
 
 ## Known gaps
 
-- **tree-sitter-zig 1.1.2** can't parse Zig 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). guardian drops findings in unparsed regions. The grammar needs fixing, upstream or vendored.
+- **tree-sitter-zig 1.1.2** can't parse Zig 0.17's new `asm` clobber syntax, `async` as a name, or `error{…}` as a field type (73 of std's 600 files). In those regions guardian checks only what a few tokens show (`src/languages/zig/fallback.rs`).
 - **The call graph** covers only functions that the tests' programs compile. It says how many that is, and which programs failed to build. For Rust, a cycle that crosses crates isn't seen, and an array inside a struct isn't counted. Rust's stack bounds count a turn of recursion in another crate once and then say "at least", leave out C code, and match a call through a pointer by its type, so one that recurses anywhere can make most entry points unbounded, as in guardian itself.
 - **Mutation testing on Rust** runs only the tests of the mutant's own package, and has fewer kinds than Zig's.
 - **Kept passes and results on Rust** go by a package's own files, its member dependencies' and the shared ones. A test that reads another package's files without depending on it, or a folder that git ignores, isn't seen: `guardian check --all` runs every test, but `mutate` has no such option.
+- **Without types,** lint can't see an allocation behind `.into()` or `.clone()`, an error dropped with `.unwrap_or_default()` or `drop(variable)`, or that the comment over a `catch unreachable` is beside the point.
 - **Ownership** has no types, so it can't follow which union field is active, division by zero or `.?`, and it skips functions with a labelled `switch`.

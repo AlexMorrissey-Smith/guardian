@@ -24,6 +24,7 @@ mod accepted;
 mod rust;
 mod saved;
 mod shard;
+pub mod unresolved;
 mod zig;
 
 pub use saved::replace;

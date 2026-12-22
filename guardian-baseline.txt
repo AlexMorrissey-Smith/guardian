@@ -73,4 +73,3 @@
 1 R5 src/report.rs
 2 R5 src/testing.rs
 1 R5 src/triage.rs
-1 R4 tests/cli.rs

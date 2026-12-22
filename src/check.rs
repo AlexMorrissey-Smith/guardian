@@ -20,8 +20,10 @@
 //! needs, and the operating system takes it all back when it exits.
 
 mod kept;
+mod mutants;
 mod rust;
 mod space;
+mod zig;
 
 use crate::base::Base;
 use crate::fuzz::{Fuzzed, RUNS_DEFAULT};
@@ -29,12 +31,14 @@ use crate::git::{self, Fingerprint};
 use crate::languages;
 use crate::languages::rust::cargo;
 use crate::lint;
+use crate::mutate::unresolved;
 use crate::progress::{self, Step};
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
 use crate::scope::BuildKeys;
 use kept::Kept;
+use mutants::Mutated;
 use rust::Known;
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -91,12 +95,15 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         rust: None,
         reruns_all: options.reruns_all,
     };
+    // A check that was stopped may have left one.
+    unresolved::settle(&project.root, false)?;
     let (main_passed, mut steps) = checked.with_rust().run()?;
     let others = other_builds(&checked, &wanted, &mut steps)?;
 
     let passed = main_passed && others && is_built(&project, &build_root, &wanted, &mut steps)?;
     space::keep_to_limit(&project.root, &build_root)?;
     report.passed = passed;
+    unresolved::settle(&project.root, passed)?;
     // The commit and fingerprint stay those of the start: an edit made since isn't checked.
     if passed {
         report.last_pass = Some(report.commit.clone());
@@ -222,7 +229,7 @@ impl Checked<'_> {
                 fuzzing,
             };
             let linted = linting.join().expect("the lint steps don't panic");
-            if matches!(mutated, (Ok(false), _)) && tested.passed {
+            if mutated.0 == Ok(Mutated::Failed) && tested.passed {
                 // Its first test run is in the same folder as the others, and can get in their
                 // way.
                 eprintln!(
@@ -238,7 +245,10 @@ impl Checked<'_> {
         assert!(!code.is_empty(), "every step says how it went");
         let passed = tested.passed && tested.fuzzed == Ok(Fuzzed::Passed);
         let steps = tested.tests + &lints + &code + &mutants + &tested.fuzzing;
-        Ok((passed && linted && code_passed && mutated, steps))
+        Ok((
+            passed && linted && code_passed && mutated == Mutated::Passed,
+            steps,
+        ))
     }
 
     fn test(&self) -> (bool, String) {
@@ -284,8 +294,13 @@ impl Checked<'_> {
             // The tests said why there is no build.
             Some(Err(_)) | None => true,
         };
+        let formatted = zig::format(self.project, self.base, &mut lints);
+        let is_formatted = formatted.unwrap_or_else(|reason| {
+            append(&mut lints, format_args!("zig-fmt: fail: {reason}\n"));
+            false
+        });
         progress::finished(1, &lints);
-        (passed, lints)
+        (passed && is_formatted, lints)
     }
 
     /// guardian's rules on the changed lines, then the call graph.
@@ -304,10 +319,10 @@ impl Checked<'_> {
         Ok((linted? && graphed, steps))
     }
 
-    fn mutate(&self) -> (Result<bool, String>, String) {
+    fn mutate(&self) -> (Result<Mutated, String>, String) {
         let _step = Step::start("mutate");
         let mut steps = String::new();
-        let mutated = mutate_changed(
+        let mutated = mutants::run(
             self.registry,
             self.project,
             self.build_root,
@@ -589,8 +604,45 @@ fn lint_changed(
         ),
     );
     steps.push_str(&rendered.text);
-    eprint!("{}", rendered.text);
+    let new = new_file_wide(project, base)?;
+    steps.push_str(&new);
+    eprint!("{}{new}", rendered.text);
     Ok(passed)
+}
+
+/// A line for each file-wide exception written since `base`: one waives a rule for all the code
+/// that the file will ever have, so whoever reads the report should see it.
+fn new_file_wide(project: &Project, base: &str) -> Result<String, String> {
+    let mut lines = String::new();
+    for (path, changed) in git::changed(&project.root, base, &[".".to_owned()])? {
+        if languages::detect(&path).is_none() || project.is_ignored(&path)? {
+            continue;
+        }
+        let text = std::fs::read_to_string(project.root.join(&path)).unwrap_or_default();
+        let header = text.lines().take(crate::finding::header_len(&text));
+        for (index, line) in header.enumerate() {
+            let number = index + 1;
+            let in_range = |&(first, last): &(usize, usize)| (first..=last).contains(&number);
+            let is_new = changed.new_file || changed.ranges.iter().any(in_range);
+            let comment = line.trim_start().strip_prefix("//!").map(str::trim);
+            let comment = comment.filter(|comment| is_new && names_an_exception(comment));
+            if let Some(comment) = comment {
+                append(
+                    &mut lines,
+                    format_args!("new file-wide exception: {path}:{number}: {comment}\n"),
+                );
+            }
+        }
+    }
+    assert!(lines.is_empty() || lines.ends_with('\n'));
+    Ok(lines)
+}
+
+/// Whether a comment starts with `<ID> exception:`.
+fn names_an_exception(comment: &str) -> bool {
+    assert!(!comment.contains('\n'), "it is one line");
+    let id = comment.split_once(" exception:").map(|(id, _)| id);
+    id.is_some_and(|id| crate::registry::id_kind(id).is_some())
 }
 
 /// Recursion across files and stack arrays, from the IR of the test build. Every finding in
@@ -648,68 +700,6 @@ fn why_no_tests(
         Language::Zig => "no src/root.zig, src/main.zig or build.zig, so there are no tests to run",
         Language::Rust => "there are no tests to run",
     }))
-}
-
-/// Mutation-tests the functions changed since `base`. Survivors don't fail the check: some
-/// are equivalent mutants. They go in the report, for the summary to account for. Tests that
-/// fail before any change do fail it.
-fn mutate_changed(
-    registry: &Registry,
-    project: &Project,
-    build_root: &Path,
-    base: &str,
-    steps: &mut String,
-) -> Result<bool, String> {
-    let language =
-        match crate::languages::language_for(project, build_root, crate::languages::Step::Mutation)
-        {
-            Ok(language) => language,
-            Err(reason) => {
-                append(steps, format_args!("mutate: skipped: {reason}\n"));
-                eprintln!("guardian: mutate skipped: {reason}");
-                return Ok(true);
-            }
-        };
-    let changed = crate::git::changed(&project.root, base, &[".".to_owned()])?;
-    let paths = crate::mutate::changed_paths(project, &changed)?;
-    let targets = crate::mutate::targets(project, build_root, language, &paths, Some(&changed))?;
-    if targets.iter().all(|target| target.mutants.is_empty()) {
-        steps.push_str("mutate: nothing changed to mutate\n");
-        return Ok(true);
-    }
-    if let Some(reason) = why_no_tests(language, build_root, &targets)? {
-        append(steps, format_args!("mutate: skipped: {reason}\n"));
-        eprintln!("guardian: mutate skipped: {reason}");
-        return Ok(true);
-    }
-    let workers = crate::mutate::default_workers();
-    let tallies = match crate::mutate::run(language, build_root, &targets, workers, false, None) {
-        Ok(tallies) => tallies,
-        Err(reason) => {
-            append(steps, format_args!("mutate: fail: {reason}\n"));
-            eprintln!("guardian: mutate: {reason}");
-            return Ok(false);
-        }
-    };
-    let (summary, reported) =
-        match crate::mutate::summarize(project, build_root, &targets, &tallies) {
-            Ok(summarized) => summarized,
-            Err(reason) => {
-                append(steps, format_args!("mutate: fail: {reason}\n"));
-                eprintln!("guardian: mutate: {reason}");
-                return Ok(false);
-            }
-        };
-    let rendered = report::render(registry, &reported, Show::Suggestions, None);
-    // Survivors are suggestions: they inform, and the step passes.
-    append(
-        steps,
-        format_args!("mutate: pass ({} survivor(s))\n", rendered.suggestions),
-    );
-    steps.push_str(&summary);
-    steps.push_str(&rendered.text);
-    eprint!("{summary}{}", rendered.text);
-    Ok(true)
 }
 
 /// The last lines of a step's output.

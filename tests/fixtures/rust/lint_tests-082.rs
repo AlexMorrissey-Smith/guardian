@@ -1,1 +1,1 @@
-fn f() { loop {} } // R12 exception: no.
+fn f() { loop {} } // R12 exception: names a different rule here.

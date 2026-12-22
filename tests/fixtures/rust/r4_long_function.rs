@@ -1,6 +1,6 @@
 pub fn long() -> u32 {
     let mut total = 0;
-    assert!(total == 0);
+    assert!(total < 1);
     total += 0;
     total += 1;
     total += 2;

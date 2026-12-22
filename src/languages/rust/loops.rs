@@ -29,6 +29,33 @@ const STEPS: [&str; 8] = ["+=", "-=", "*=", "/=", ">>=", "<<=", "%=", "&="];
 /// More conditions joined by `&&`, or links in `a.b.c`, than any real loop has.
 const LINKS_MAX: usize = 1_000;
 
+/// A loop this long takes over a second even if each turn takes one instruction.
+const TURNS_MAX: u64 = 1 << 32;
+/// The integer types whose `MAX` is about that large, or larger.
+const LARGE_TYPES: [&str; 8] = ["u32", "u64", "u128", "usize", "i32", "i64", "i128", "isize"];
+
+/// Whether a `for` up to this never gets there.
+pub fn is_out_of_reach(end: &Expr) -> bool {
+    if let Expr::Lit(literal) = end
+        && let syn::Lit::Int(number) = &literal.lit
+    {
+        return number
+            .base10_parse()
+            .is_ok_and(|turns: u64| turns >= TURNS_MAX);
+    }
+    let mut largest = end;
+    if let Expr::Binary(binary) = end {
+        largest = &binary.left;
+    }
+    let Expr::Path(path) = largest else {
+        return false;
+    };
+    let names = path.path.segments.iter().map(|part| part.ident.to_string());
+    let names: Vec<String> = names.collect();
+    matches!(names.as_slice(), [.., owner, last]
+        if last == "MAX" && LARGE_TYPES.contains(&owner.as_str()))
+}
+
 /// Whether any one of the conditions joined by `&&` ends the loop: all must hold to go on.
 pub fn is_counted(node: &syn::ExprWhile) -> bool {
     let mut condition = node.cond.as_ref();
@@ -124,9 +151,15 @@ fn steps(condition: &Expr, body: &Block) -> bool {
         printed.split_whitespace().collect::<Vec<_>>().join(" ")
     );
     read.iter().any(|name| {
-        let is_stepped = STEPS
-            .iter()
-            .any(|step| text.contains(&format!(" {name} {step} ")));
+        let does_step = |step: &str| {
+            let stepped = text.replace(&format!(" {name} {step} 0 "), " ");
+            stepped.contains(&format!(" {name} {step} "))
+        };
+        // Up and then down again gets nowhere.
+        if does_step("+=") && does_step("-=") {
+            return false;
+        }
+        let is_stepped = STEPS.iter().any(|step| does_step(step));
         is_stepped || text.contains(&format!(" {name} = {name} "))
     })
 }
@@ -138,6 +171,25 @@ mod tests {
     fn counted(source: &str) -> bool {
         let parsed: syn::ExprWhile = syn::parse_str(source).expect("it parses");
         is_counted(&parsed)
+    }
+
+    #[test]
+    fn a_for_loop_needs_an_end_it_can_reach() {
+        let is_far = |end: &str| {
+            let end: Expr = syn::parse_str(end).expect("it parses");
+            is_out_of_reach(&end)
+        };
+        for end in [
+            "u64::MAX",
+            "std::usize::MAX",
+            "4_294_967_296",
+            "u64::MAX - 1",
+        ] {
+            assert!(is_far(end), "{end}");
+        }
+        for end in ["u8::MAX", "Self::MAX", "4_294_967_295", "items.len()"] {
+            assert!(!is_far(end), "{end}");
+        }
     }
 
     /// Each shape that shows its end, and beside it one that differs only in what ends it.
@@ -164,6 +216,8 @@ mod tests {
             "while at < end { step(); }",
             "while at < end { other_at += 1; }",
             "while is_open { at += 1; }",
+            "while at < end { at += 0; }",
+            "while at < end { at += 1; at -= 1; }",
             "while is_open || at < end { at += 1; }",
             "while queue.len() > KEPT { queue.pop_front(); queue.push(1); }",
             "while let Some(item) = stream.next().await { use_it(item); }",

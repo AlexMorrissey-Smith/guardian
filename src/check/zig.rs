@@ -1,0 +1,43 @@
+//! `zig fmt --check` as a step of `check`.
+//!
+//! R3 exception: guardian is a short-lived tool. It allocates what each file and command
+//! needs, and the operating system takes it all back when it exits.
+
+use super::run_checked;
+use crate::languages;
+use crate::project::Project;
+use crate::registry::Language;
+use crate::report::append;
+
+const NAME: &str = "zig-fmt";
+
+/// Whether `zig fmt` would leave the Zig files changed since `base` as they are. Like the
+/// rules, it is asked only of what changed: a project that never ran it isn't held to it at
+/// once. A project with no such file has no such step.
+pub fn format(project: &Project, base: &str, steps: &mut String) -> Result<bool, String> {
+    if !project.languages()?.contains(&Language::Zig) {
+        return Ok(true);
+    }
+    let mut files = Vec::new();
+    for path in crate::git::changed(&project.root, base, &[".".to_owned()])?.into_keys() {
+        let is_zig = languages::detect(&path) == Some(Language::Zig);
+        if is_zig && project.root.join(&path).is_file() && !project.is_ignored(&path)? {
+            files.push(path);
+        }
+    }
+    if files.is_empty() {
+        return Ok(true);
+    }
+    files.sort();
+    let mut argv = vec!["zig".to_owned(), "fmt".to_owned(), "--check".to_owned()];
+    argv.extend(files.iter().cloned());
+    assert!(argv.len() > 3, "without a file, it would read stdin");
+    let is_clean = |status| status == Some(0);
+    let passed = run_checked(Language::Zig, &project.root, NAME, &argv, is_clean, steps);
+    if !passed {
+        let shown = files.join(" ");
+        append(steps, format_args!("    `zig fmt {shown}` fixes layout\n"));
+    }
+    assert!(steps.ends_with('\n'), "each step says how it went");
+    Ok(passed)
+}

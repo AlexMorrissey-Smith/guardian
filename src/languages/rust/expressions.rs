@@ -104,7 +104,7 @@ pub fn expect_names_a_rule(attribute: &Attribute) -> bool {
 }
 
 pub fn is_proof(text: Option<String>, words_min: usize) -> bool {
-    text.is_some_and(|text| text.split_whitespace().count() >= words_min)
+    text.is_some_and(|text| crate::finding::distinct_words(&text) >= words_min)
 }
 
 /// The first argument of a macro call, when it is a string literal: `unreachable!("why")`.
@@ -121,24 +121,25 @@ pub fn first_string_literal(arguments: &Arguments) -> Option<String> {
 /// `words_min` words or more.
 pub fn has_proof_comment(lines: &[&str], line: u32, words_min: usize) -> bool {
     let index = usize::try_from(line).expect("u32 fits in usize on supported targets") - 1;
-    let comment_words = |text: &str| {
-        text.find("//")
-            .map_or(0, |start| text[start + 2..].split_whitespace().count())
+    let comment = |text: &str| {
+        let start = text.find("//");
+        start.map(|start| text[start + 2..].to_owned())
     };
     if lines
         .get(index)
-        .is_some_and(|text| comment_words(text) >= words_min)
+        .is_some_and(|text| is_proof(comment(text), words_min))
     {
         return true;
     }
-    let mut word_count = 0;
+    let mut block = String::new();
     for text in lines.iter().take(index).rev() {
         if !text.trim_start().starts_with("//") {
             break;
         }
-        word_count += comment_words(text);
+        block.push(' ');
+        block.push_str(text.trim_start().trim_start_matches('/'));
     }
-    word_count >= words_min
+    is_proof(Some(block), words_min)
 }
 
 /// R5: why an assertion can't fail, or `None`. Catches the obvious cases only: `true`,
@@ -158,6 +159,10 @@ pub fn tautology(name: &str, arguments: &Arguments) -> Option<&'static str> {
     let Expr::Binary(binary) = condition else {
         return None;
     };
+    let is_literal = |side: &Expr| matches!(side, Expr::Lit(_));
+    if is_literal(&binary.left) && is_literal(&binary.right) {
+        return Some("it compares two literals");
+    }
     let is_or = matches!(binary.op, syn::BinOp::Or(_));
     let is_reflexive = matches!(
         binary.op,

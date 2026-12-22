@@ -118,7 +118,7 @@ impl<'s, 'a> Context<'s, 'a> {
         let block = above
             .map(|text| text.trim_start())
             .take_while(|text| text.starts_with("//"));
-        block.map(word_count).sum::<usize>() >= minimum
+        word_count(&block.collect::<Vec<_>>().join(" ")) >= minimum
     }
 
     /// A comment on the line, or on the line directly above.
@@ -132,15 +132,31 @@ impl<'s, 'a> Context<'s, 'a> {
     }
 }
 
+/// A loop this long takes over a second even if each turn takes one instruction.
+const TURNS_MAX: u64 = 1 << 32;
+/// The integer types whose largest number is that large.
+const HUGE_TYPES: [&str; 6] = ["u32", "u64", "u128", "usize", "i64", "i128"];
+/// What `catch` can put in an error's place without saying there was one.
+const PLAIN_VALUES: [&str; 7] = [
+    "integer",
+    "float",
+    "string",
+    "true",
+    "false",
+    "null",
+    "undefined",
+];
+
 pub fn limit(value: u32) -> usize {
     usize::try_from(value).expect("a u32 limit fits in usize on every supported target")
 }
 
-/// Words with a letter in them: `//` and `!` don't count, nor do bare numbers.
+/// Different words with a letter in them: `//` and `!` don't count, nor do bare numbers.
 fn word_count(text: &str) -> usize {
-    text.split([' ', '\t', '/', '!'])
-        .filter(|word| word.chars().any(char::is_alphabetic))
-        .count()
+    let words = text.split([' ', '\t', '/', '!']);
+    let words = words.filter(|word| word.chars().any(char::is_alphabetic));
+    let words: std::collections::BTreeSet<&str> = words.collect();
+    words.len()
 }
 
 pub fn check(context: &mut Context<'_, '_>) {
@@ -225,6 +241,7 @@ fn check_tokens(context: &mut Context<'_, '_>) -> usize {
         match token.kind {
             "while" => check_while(context, index),
             "catch" => check_catch(context, index),
+            "else" => check_empty_else(context, index),
             "builtin_identifier" => check_builtin(context, index),
             "!" if syntax.is(index + 1, "(") => {
                 context.at_token(
@@ -267,6 +284,11 @@ fn check_while(context: &mut Context<'_, '_>, index: usize) {
     if !syntax.is(index + 1, "(") || syntax.in_test(index) || in_comptime(syntax, index) {
         return;
     }
+    if has_huge_bound(syntax, index) {
+        let message = "this `while` can't get to its bound; give it one it could reach";
+        context.at_token("R2", index, message.to_owned());
+        return;
+    }
     let line = syntax.tokens[index].line;
     let is_asserted = line
         .checked_sub(2)
@@ -300,7 +322,25 @@ fn is_counted(syntax: &Syntax<'_>, index: usize) -> bool {
         return false;
     }
     (close + 3..closing_paren(syntax, close + 2))
-        .any(|at| matches!(syntax.tokens[at].kind, "+=" | "-="))
+        .any(|at| matches!(syntax.tokens[at].kind, "+=" | "-=") && !syntax.text_is(at + 1, "0"))
+}
+
+/// Whether the `while` goes on up to a number too large to count to: one written out, or
+/// `std.math.maxInt(u64)`.
+fn has_huge_bound(syntax: &Syntax<'_>, index: usize) -> bool {
+    let close = closing_paren(syntax, index + 1);
+    assert!(close > index, "a condition has its parentheses");
+    let mut after = (index + 2..close).filter(|&at| matches!(syntax.tokens[at].kind, "<" | "<="));
+    after.any(|at| {
+        let next = &syntax.tokens[at + 1..close];
+        let written = next.first().and_then(|token| {
+            let digits = token.text.replace('_', "");
+            digits.parse::<u64>().ok()
+        });
+        let is_max = next.iter().take(6).any(|token| token.text == "maxInt")
+            && next.iter().any(|token| HUGE_TYPES.contains(&token.text));
+        is_max || written.is_some_and(|number| number >= TURNS_MAX)
+    })
 }
 
 fn in_comptime(syntax: &Syntax<'_>, index: usize) -> bool {
@@ -386,6 +426,15 @@ fn check_catch(context: &mut Context<'_, '_>, index: usize) {
             "`catch {}` silently drops the error".to_owned(),
         );
     }
+    let is_plain = syntax
+        .tokens
+        .get(index + 1)
+        .is_some_and(|value| PLAIN_VALUES.contains(&value.kind));
+    if is_plain && !syntax.in_test(index) && !context.has_comment(line) {
+        let message = "this `catch` puts a plain value in the error's place; handle it, or say \
+                       why the value is right";
+        context.at_token("R7", index, message.to_owned());
+    }
     if syntax.is(index + 1, "unreachable") {
         let unreachable_line = syntax.tokens[index + 1].line;
         if !context.has_proof(line) && !context.has_proof(unreachable_line) {
@@ -411,6 +460,25 @@ fn check_catch(context: &mut Context<'_, '_>, index: usize) {
             index,
             "`catch |e| return e` is `try`; handle it or use `try`".to_owned(),
         );
+    }
+}
+
+/// R7: `if (f()) |_| {} else |_| {}`, with no comment saying why. Where the value is what isn't
+/// wanted, as in `if (f()) |_| return error.TooEasy else |_| {}`, the error is no loss.
+fn check_empty_else(context: &mut Context<'_, '_>, index: usize) {
+    let syntax = context.syntax;
+    let shape = ["|", "identifier", "|", "{", "}"];
+    let mut pairs = shape.iter().zip(index + 1..);
+    let is_empty = pairs.all(|(kind, at)| syntax.is(at, kind));
+    if !is_empty || !syntax.text_is(index + 2, "_") {
+        return;
+    }
+    let bar = (0..index).rev().find(|&at| syntax.is(at, "|"));
+    let wants_error = bar.is_some_and(|bar| syntax.is(bar + 1, "return"));
+    if !wants_error && !context.has_comment(syntax.tokens[index].line) {
+        assert_eq!(syntax.tokens[index].kind, "else");
+        let message = "`else |_| {}` silently drops the error";
+        context.at_token("R7", index, message.to_owned());
     }
 }
 
@@ -583,6 +651,83 @@ fn check_tautology(context: &mut Context<'_, '_>, index: usize) -> bool {
     true
 }
 
+/// Whether the token before `>= 0` is all of its side and an unsigned parameter of the function
+/// it is in.
+fn is_unsigned(syntax: &Syntax<'_>, range: Range) -> bool {
+    if range.first != range.last {
+        return false;
+    }
+    let holding = syntax.functions.iter();
+    let holding = holding.filter(|function| function.body.holds(range.first));
+    let Some(function) = holding.max_by_key(|function| function.body.first) else {
+        return false;
+    };
+    let name = syntax.tokens[range.first].text;
+    let mut parameters = function.parameters.iter();
+    let parameter = parameters.find(|parameter| parameter.name == Some(name));
+    parameter
+        .and_then(|parameter| parameter.type_text)
+        .and_then(|text| text.strip_prefix('u'))
+        .is_some_and(|bits| bits == "size" || bits.parse::<u16>().is_ok())
+}
+
+/// Whether `a < b or a >= b`: one side is always true.
+fn is_either_way(syntax: &Syntax<'_>, range: Range, or: usize) -> bool {
+    assert!(range.holds(or), "it joins the two sides");
+    let compared = |side: Range| {
+        let mut found = (side.first..=side.last).filter(|&at| {
+            matches!(
+                syntax.tokens[at].kind,
+                "<" | "<=" | ">" | ">=" | "==" | "!="
+            )
+        });
+        let at = found
+            .next()
+            .filter(|&at| at > side.first && at < side.last)?;
+        let parts = (side.first, at - 1, at + 1, side.last);
+        found
+            .next()
+            .is_none()
+            .then_some((syntax.tokens[at].kind, parts))
+    };
+    let sides = [(range.first, or - 1), (or + 1, range.last)];
+    let [left, right] = sides.map(|(first, last)| compared(Range { first, last }));
+    let (Some((one, a)), Some((other, b))) = (left, right) else {
+        return false;
+    };
+    let opposite = match one {
+        "<" => ">=",
+        ">=" => "<",
+        ">" => "<=",
+        "<=" => ">",
+        "==" => "!=",
+        _ => "==",
+    };
+    let side = |first, last| Range { first, last };
+    other == opposite
+        && same_tokens(syntax, side(a.0, a.1), side(b.0, b.1))
+        && same_tokens(syntax, side(a.2, a.3), side(b.2, b.3))
+}
+
+/// Why two sides of a comparison can't differ from what was meant to be checked, or None.
+fn comparison_says(syntax: &Syntax<'_>, kind: &str, sides: [Range; 2]) -> Option<&'static str> {
+    let [left, right] = sides;
+    let text = |index: usize| syntax.tokens[index].text;
+    let is_number = |side: Range| side.first == side.last && syntax.is(side.first, "integer");
+    if is_number(left) && is_number(right) {
+        return Some("it compares two literals");
+    }
+    if matches!(kind, "==" | "<=" | ">=") && same_tokens(syntax, left, right) {
+        return Some("both sides are the same expression");
+    }
+    let is_at_least_zero = kind == ">=" && right.first == right.last && text(right.first) == "0";
+    if is_at_least_zero && text(left.last) == "len" {
+        return Some("a length is never negative");
+    }
+    assert!(left.last < right.first, "the operator is between them");
+    (is_at_least_zero && is_unsigned(syntax, left)).then_some("an unsigned value is never negative")
+}
+
 /// Why the expression in `range` can't be false, or None.
 fn tautology(syntax: &Syntax<'_>, range: Range) -> Option<&'static str> {
     let text = |index: usize| syntax.tokens[index].text;
@@ -599,24 +744,16 @@ fn tautology(syntax: &Syntax<'_>, range: Range) -> Option<&'static str> {
             {
                 return Some("`or true` is always true");
             }
-            kind @ ("==" | "<=" | ">=")
+            "or" if depth == 0 && is_either_way(syntax, range, index) => {
+                return Some("one side or the other is always true");
+            }
+            kind @ ("==" | "<=" | ">=" | "<" | ">" | "!=")
                 if depth == 0 && index != range.first && index != range.last =>
             {
-                let left = Range {
-                    first: range.first,
-                    last: index - 1,
-                };
-                let right = Range {
-                    first: index + 1,
-                    last: range.last,
-                };
-                if same_tokens(syntax, left, right) {
-                    return Some("both sides are the same expression");
-                }
-                let at_least_zero =
-                    kind == ">=" && index + 1 == range.last && text(range.last) == "0";
-                if at_least_zero && text(index - 1) == "len" {
-                    return Some("a length is never negative");
+                let side = |first, last| Range { first, last };
+                let sides = [side(range.first, index - 1), side(index + 1, range.last)];
+                if let Some(reason) = comparison_says(syntax, kind, sides) {
+                    return Some(reason);
                 }
             }
             _ => {}
@@ -708,11 +845,7 @@ fn own_lines(syntax: &Syntax<'_>, function: &Function<'_>) -> usize {
 }
 
 pub fn has_setup_name(context: &Context<'_, '_>, name: &str) -> bool {
-    name == "main"
-        || context
-            .setup_prefixes
-            .iter()
-            .any(|prefix| name.starts_with(prefix.as_str()))
+    crate::languages::is_setup_name(context.setup_prefixes, name)
 }
 
 /// R3 allocator parameters, R7 inferred error sets, and the S7, S9, S11 parameter advice.

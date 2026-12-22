@@ -9,16 +9,23 @@
 //! language section with no counterpart in `core.md` travels with the one above it. A rule
 //! section's heading is written from the registry, so a rule's title lives in one place.
 //!
+//! A line that ends with `<!-- detail -->`, and the code examples of a rule, are left out of
+//! AGENTS.md, which is loaded in every session. `guardian explain <ID>` prints them.
+//!
 //! R3 exception: a generator; it allocates its output and exits.
 
+use crate::project::Project;
 use crate::registry::{self, Kind, Language, Registry};
+use crate::report::append;
 use std::fmt;
+use std::process::ExitCode;
 
 const CORE: &str = include_str!("../rules/core.md");
 const ZIG: &str = include_str!("../rules/zig.md");
 const RUST: &str = include_str!("../rules/rust.md");
 const FIRST_MARKER: &str = "<!-- first -->";
 const REPLACE_MARKER: &str = "<!-- replace -->";
+const DETAIL_MARKER: &str = " <!-- detail -->";
 /// More placeholders than this in one file means a runaway substitution.
 const PLACEHOLDERS_MAX: usize = 1_000;
 
@@ -76,9 +83,114 @@ fn language_text(language: Language) -> &'static str {
     }
 }
 
+/// How much of the rules to give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    /// What AGENTS.md has.
+    Short,
+    /// With the detail and the examples.
+    Full,
+}
+
+/// The language's AGENTS.md.
 pub fn render(registry: &Registry, language: Language) -> Result<String, AgentsError> {
-    let core = substitute(registry, CORE, language)?;
-    let own = substitute(registry, language_text(language), language)?;
+    compose(registry, language, Extent::Short)
+}
+
+/// `guardian explain [<ID or section>]`: one rule in full, or all of them, for the languages of
+/// the project it is run in.
+pub fn explain_command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, String> {
+    let wanted = match arguments {
+        [] => None,
+        [wanted] if !wanted.starts_with('-') => Some(wanted.as_str()),
+        _ => return Err("usage: guardian explain [<ID or section>]".to_owned()),
+    };
+    let cwd = std::env::current_dir().map_err(|error| format!("working directory: {error}"))?;
+    let languages = Project::containing(&cwd).languages()?;
+    let mut output = String::new();
+    for language in languages {
+        output.push_str(&explain(registry, language, wanted)?);
+    }
+    if output.is_empty() {
+        let wanted = wanted.unwrap_or("the rules");
+        return Err(format!(
+            "nothing here is called `{wanted}`: try `guardian explain R7`"
+        ));
+    }
+    print!("{output}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What the full text says about `wanted`, in one language; nothing if it has no such section.
+fn explain(
+    registry: &Registry,
+    language: Language,
+    wanted: Option<&str>,
+) -> Result<String, String> {
+    let text = compose(registry, language, Extent::Full).map_err(|error| error.to_string())?;
+    assert!(!text.contains(DETAIL_MARKER), "the marks are for this file");
+    let Some(wanted) = wanted else {
+        return Ok(text);
+    };
+    let name = &registry.language(language).name;
+    let mut output = String::new();
+    let id = wanted.to_uppercase();
+    if let Some(entry) = registry.find(&id)
+        && entry.kind == Kind::Suggestion
+        && entry.checked_by(language).is_some()
+    {
+        let (title, hint) = (&entry.title, entry.hint_for(Some(language)));
+        let rules = entry.protects.join(", ");
+        append(
+            &mut output,
+            format_args!("### {id}: {title} ({name})\n\n{hint} It protects {rules}.\n\n"),
+        );
+    }
+    let document = split(&text);
+    let sections = document.sections.iter();
+    for section in sections.filter(|section| section.key.eq_ignore_ascii_case(wanted)) {
+        let (heading, body) = (section.heading, section.body.trim());
+        append(
+            &mut output,
+            format_args!("{heading} ({name})\n\n{body}\n\n"),
+        );
+    }
+    assert!(output.is_empty() || output.ends_with("\n\n"));
+    Ok(output)
+}
+
+/// The source with its details, or without them and the rules' examples.
+fn cut_to(source: &str, extent: Extent) -> String {
+    if extent == Extent::Full {
+        return source.replace(DETAIL_MARKER, "");
+    }
+    let mut output = String::with_capacity(source.len());
+    let mut in_code = false;
+    let mut in_rule = false;
+    for line in source.lines() {
+        let is_fence = line.starts_with("```");
+        let is_example = in_code || is_fence;
+        in_code ^= is_fence;
+        if !is_example && (line.starts_with("## ") || line.starts_with("### ")) {
+            in_rule = registry::id_kind(section_key(line)).is_some();
+        }
+        let is_left_out = line.ends_with(DETAIL_MARKER) || is_example && in_rule;
+        // What stood around a part that is left out has one blank line between it, not two.
+        let is_extra = !is_example && line.is_empty() && output.ends_with("\n\n");
+        if !is_left_out && !is_extra {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    assert!(!in_code, "each example in the rules is closed");
+    assert!(output.len() <= source.len() + 1);
+    output
+}
+
+fn compose(registry: &Registry, language: Language, extent: Extent) -> Result<String, AgentsError> {
+    let core = substitute(registry, &cut_to(CORE, extent), language)?;
+    let own = cut_to(language_text(language), extent);
+    let own = substitute(registry, &own, language)?;
     let core_document = split(&core);
     let own_document = split(&own);
     if !own_document.preamble.trim().is_empty() {
@@ -220,32 +332,18 @@ fn table(registry: &Registry, kind: Kind, language: Language) -> String {
         row.push(checked_by.to_owned());
         rows.push(row.iter().map(|cell| cell.replace('|', "\\|")).collect());
     }
-    padded_table(&rows)
+    markdown_table(&rows)
 }
 
-/// A Markdown table with its columns lined up. The first row is the header.
-fn padded_table(rows: &[Vec<String>]) -> String {
+/// A Markdown table, unpadded: spaces that only line columns up would be read in every session.
+/// The first row is the header.
+fn markdown_table(rows: &[Vec<String>]) -> String {
     let columns = rows[0].len();
     assert!(rows.iter().all(|row| row.len() == columns));
-    let widths: Vec<usize> = (0..columns)
-        .map(|column| {
-            rows.iter()
-                .map(|row| row[column].chars().count())
-                .max()
-                .unwrap_or(0)
-        })
-        .collect();
-    let line = |cells: &[String]| {
-        let padded: Vec<String> = cells
-            .iter()
-            .zip(&widths)
-            .map(|(cell, &width)| format!("{cell}{}", " ".repeat(width - cell.chars().count())))
-            .collect();
-        format!("| {} |", padded.join(" | "))
-    };
-    let rule: Vec<String> = widths.iter().map(|&width| "-".repeat(width)).collect();
-    let mut lines = vec![line(&rows[0]), line(&rule)];
+    let line = |cells: &[String]| format!("| {} |", cells.join(" | "));
+    let mut lines = vec![line(&rows[0]), format!("|{}", " --- |".repeat(columns))];
     lines.extend(rows[1..].iter().map(|row| line(row)));
+    assert_eq!(lines.len(), rows.len() + 1);
     lines.join("\n")
 }
 
@@ -546,6 +644,11 @@ mod tests {
         assert!(text.starts_with("# AGENTS.md: Rust engineering rules (guardian)"));
         assert!(text.contains("### R9: "));
         assert!(text.contains("#[expect(clippy::cast_possible_truncation"));
+        assert!(
+            !text.contains("detail"),
+            "the marks and what they mark are out"
+        );
+        assert!(!text.contains("enum Operation"), "so are the examples");
         assert!(text.contains("### R21: "));
         assert!(!text.contains("| S11"));
         assert!(text.contains("| S23"));
@@ -560,13 +663,39 @@ mod tests {
         assert!(toolchain < read);
     }
 
+    /// What AGENTS.md leaves out is there when asked for, a rule or a section at a time.
+    #[test]
+    fn rules_are_explained_in_full() {
+        let registry = registry::load().expect("the shipped registry is valid");
+        let of = |wanted| explain(&registry, Language::Rust, Some(wanted));
+        let rule = of("r9").expect("it is a rule");
+        assert!(rule.starts_with("### R9: "), "{rule}");
+        assert!(rule.contains("enum Operation"), "{rule}");
+        assert!(!rule.contains("### R10"), "{rule}");
+        let suggestion = of("S7").expect("it is a suggestion");
+        assert!(suggestion.contains("It protects R15."), "{suggestion}");
+        assert!(of("tools").is_ok_and(|text| text.contains("callgraph")));
+        assert_eq!(of("R99"), Ok(String::new()));
+        let all = explain(&registry, Language::Rust, None).expect("it renders");
+        assert!(all.len() > rust().len());
+    }
+
+    /// The text as it was before an editor lined its tables up.
+    fn unpadded(text: &str) -> String {
+        let mut squeezed = text.to_owned();
+        for _ in 0..10 {
+            squeezed = squeezed.replace("  ", " ").replace("----", "---");
+        }
+        squeezed
+    }
+
     /// `docs/AGENTS.rust.md` is current. If this fails, regenerate it with
     /// `cargo run -- agents rust > docs/AGENTS.rust.md`.
     #[test]
     fn generated_rust_agents_is_current() {
         let committed = include_str!("../docs/AGENTS.rust.md");
         assert!(
-            committed == rust(),
+            unpadded(committed) == unpadded(&rust()),
             "docs/AGENTS.rust.md is stale: regenerate it"
         );
     }
@@ -577,7 +706,7 @@ mod tests {
     fn generated_zig_agents_is_current() {
         let committed = include_str!("../docs/AGENTS.zig.md");
         assert!(
-            committed == zig(),
+            unpadded(committed) == unpadded(&zig()),
             "docs/AGENTS.zig.md is stale: regenerate it"
         );
     }

@@ -296,7 +296,7 @@ The old checks on today's source (`src`, `examples`, `fuzz/fuzz_targets` and `te
 | R4  | 27    | Baseline. Splitting 27 functions is work of its own.                                                              |
 | R7  | 13    | Fix: longer proofs, and two dropped errors                                                                        |
 | R2  | 8     | Fix: bound each `loop`, or name why it ends                                                                       |
-| R9  | 6     | Fix five `&&T`; an exception for the raw pointer for `signal`. Phase 1 removed the one `dyn`                       |
+| R9  | 6     | Fix five `&&T`; an exception for the raw pointer for `signal`. Phase 1 removed the one `dyn`                      |
 | R6  | 6     | Exceptions. `process.rs` and `progress.rs` are in PLAN.md; the counters in tests and the fuzz registry are not.   |
 | R10 | 4     | Fix: add the ID to four `#[expect]` reasons                                                                       |
 | R20 | 3     | Fix: one comment that names the markers, which the check should read past                                         |
@@ -476,6 +476,7 @@ The rest is Alter's own suite: `cargo test --workspace` took 15 min 29 s to comp
 - **A commit made the last pass look stale,** so the Stop hook asked for a whole new check of the same source. The fingerprint is now of the source alone.
 
 Tried and left out: tests without debug information build no faster on guardian.
+
 - **Mutation testing's copies were on the USB drive** wherever the builds went: 189 s on guardian, and 32 s with them on the internal disk, where `GUARDIAN_BUILD_DIR` now puts them too.
 - **cargo-fuzz compiles each crate on one core** by default. With 16 codegen units guardian's targets build in 14 s and not 49 s, and fuzz at nearly the same speed.
 

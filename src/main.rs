@@ -7,7 +7,7 @@
 //! needs, and the operating system takes it all back when it exits.
 
 use guardian::registry::{self, Language};
-use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, scope, triage};
+use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, reduce, scope, triage};
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -50,7 +50,13 @@ usage: guardian <command> [options]
            in .guardian/mutants.txt to this project's.
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
+  reduce <file> <ID|unparsed|crash>
+           The smallest part of a file that still gives that finding, that guardian still
+           can't parse, or that still crashes it: for a bug report.
   hook     Claude Code's PostToolUse and Stop hook; reads the event on stdin.
+  explain [<ID or section>]
+           A rule in full, with its reason and examples: `guardian explain R7`. AGENTS.md has
+           them in short. Without an ID, all of them.
   agents zig|rust [--verify <path>]
            Print the language's AGENTS.md. With --verify, check that <path> matches it.";
 
@@ -80,10 +86,12 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "callgraph" => callgraph::command(&registry, rest),
         Some((command, rest)) if command == "mutate" => mutate::command(&registry, rest),
         Some((command, rest)) if command == "fuzz" => fuzz::command(rest),
+        Some((command, rest)) if command == "reduce" => reduce::command(&registry, rest),
         Some((command, _)) if command == "hook" => hook::command(&registry),
         Some((command, rest)) if command == "hooks" => hook::hooks_command(rest),
         Some((command, rest)) if command == "init" => init::command(&registry, rest),
         Some((command, rest)) if command == "agents" => agents_command(&registry, rest),
+        Some((command, rest)) if command == "explain" => agents::explain_command(&registry, rest),
         Some((command, _)) if !matches!(command.as_str(), "help" | "--help" | "-h") => {
             Err(format!("unknown command `{command}`\n{USAGE}"))
         }

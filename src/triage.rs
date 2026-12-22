@@ -20,8 +20,9 @@ use crate::history;
 use crate::languages;
 use crate::lint;
 use crate::project::Project;
-use crate::registry::{Effort, Kind, Registry, Tier};
+use crate::registry::{Effort, Kind, Language, Registry, Tier};
 use crate::report::FileFindings;
+use crate::worth::{self, Worth};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::ExitCode;
@@ -39,7 +40,7 @@ const HEADER_FIELDS: [&str; 5] = ["commit", "fingerprint", "base", "last pass", 
 const LINT_CHANGED_STEP: &str = "lint-changed";
 const LINT_SOURCE: &str = "lint";
 /// The steps that run a formatter.
-const FORMAT_STEPS: [&str; 2] = ["format", "fmt"];
+const FORMAT_STEPS: [&str; 2] = ["zig-fmt", "rust-fmt"];
 /// A mutant no test noticed.
 const SURVIVOR: &str = "S15";
 /// Hotspots the report lists, and the summary.
@@ -160,6 +161,7 @@ fn gather_report(registry: &Registry, project: &Project) -> Result<Report, Strin
         lint,
         hotspots: audit::hotspots(&weighed, &audit::churn(&project.root), HOTSPOTS_MAX),
         exceptions,
+        worth_adding: worth::adding(project)?,
         since: None,
     })
 }
@@ -216,6 +218,8 @@ struct Report {
     lint: Lint,
     hotspots: Vec<audit::Hotspot>,
     exceptions: Vec<audit::Exception>,
+    /// Tests and clean-ups that no finding asks for.
+    worth_adding: Vec<Worth>,
     /// What changed since the last report that found something different.
     since: Option<history::Since>,
 }
@@ -733,6 +737,19 @@ fn render_summary(report: &Report) -> String {
     text
 }
 
+/// The section on what is worth adding, if anything is.
+fn render_worth(text: &mut String, suggestions: &[Worth]) {
+    if suggestions.is_empty() {
+        return;
+    }
+    text.push_str("\n## Worth adding\n\nGuesses from the text, which nothing above counts.\n\n");
+    for Worth { what, places } in suggestions {
+        assert!(!places.is_empty(), "each says where");
+        line(text, format_args!("- {what}: {}.", places.join("; ")));
+    }
+    assert!(text.ends_with('\n'));
+}
+
 /// The summary's lines on hotspots and exceptions.
 fn summarize_audits(text: &mut String, report: &Report) {
     let hot: Vec<String> = report
@@ -751,6 +768,13 @@ fn summarize_audits(text: &mut String, report: &Report) {
         text,
         format_args!("exceptions: {}", exception_counts(&report.exceptions)),
     );
+    if !report.worth_adding.is_empty() {
+        let count = report.worth_adding.len();
+        line(
+            text,
+            format_args!("worth adding: {count} suggestion(s), at the end of the plan"),
+        );
+    }
 }
 
 /// A pattern cut to fit a terminal line.
@@ -765,10 +789,11 @@ fn shorten(pattern: &str) -> String {
 
 /// What to do about an item: the formatter's command, or the registry's hint.
 fn fix(registry: &Registry, item: &Item) -> String {
-    let language = item
-        .sites
-        .first()
-        .and_then(|found| languages::detect(&found.path));
+    let of_site = item.sites.first();
+    let of_site = of_site.and_then(|found| languages::detect(&found.path));
+    // A formatter that failed has no sites, but its step is named for its language.
+    let of_step = || item.source.split_once("-fmt").map(|(name, _)| name);
+    let language = of_site.or_else(|| of_step().and_then(Language::from_name));
     if item.effort == Effort::Auto
         && let Some(language) = language
     {
@@ -817,6 +842,7 @@ fn render_markdown(registry: &Registry, report: &Report) -> String {
         render_item(registry, &mut text, index + 1, item);
     }
     render_exceptions(&mut text, &report.exceptions);
+    render_worth(&mut text, &report.worth_adding);
     if let Some(since) = &report.since {
         render_since(&mut text, since);
     }
@@ -1094,7 +1120,7 @@ commit: 2e250e081f6a28efe35cac1641bb79f768192244
 fingerprint: 3c9e270a8d15b1b1
 base: 2e250e081f6a28efe35cac1641bb79f768192244
 result: fail
-format: fail (1 rule violation(s))
+zig-fmt: fail (1 rule violation(s))
 src/a.zig:4:1: R11 line is 107 columns; the limit is 100
   R11 Lines are 100 columns or fewer: Wrap with a trailing comma, or name a long expression.
 test-debug: fail
@@ -1127,7 +1153,7 @@ fuzz 100000 runs: pass
         assert_eq!(
             steps,
             [
-                ("format", "fail", 1),
+                ("zig-fmt", "fail", 1),
                 ("test-debug", "fail", 0),
                 ("lint-changed", "fail", 1),
                 ("callgraph", "pass", 0),
@@ -1226,12 +1252,15 @@ fuzz 100000 runs: pass
                 ("R10", "test-debug", Effort::Design, 0),
                 ("R4", "lint", Effort::Design, 1),
                 ("R6", "lint", Effort::Design, 1),
-                ("R11", "format", Effort::Auto, 1),
+                ("R11", "zig-fmt", Effort::Auto, 1),
             ],
             "the lint-changed R6 is the fresh lint's, found twice"
         );
         assert_eq!(items[0].tier, Tier::Breaks);
         assert!(fix(&registry, &items[3]).contains("zig fmt"));
+        let step = parse_check("rust-fmt: fail\n").steps.remove(0);
+        let unformatted = failed_item(&registry, &step);
+        assert_eq!(fix(&registry, &unformatted), "run `cargo fmt`.");
     }
 
     /// Random edits of a report never panic the reader, and every finding it keeps has a
