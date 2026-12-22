@@ -87,6 +87,7 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
     if !jobs.is_empty() {
         let engine = Engine {
             build_root,
+            home: cargo::mutation_home(build_root)?,
             inner: build_root
                 .strip_prefix(&workspace.root)
                 .unwrap_or(Path::new("")),
@@ -95,7 +96,7 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
             configured,
             rechecks_all: !super::zig::skips_proven(build_root)?,
         };
-        keep_cache_of(build_root, &compiler);
+        keep_cache_of(&engine.home, &compiler);
         for (index, verdict) in engine.run(&targets, &jobs, request.workers, &recorder)? {
             let (file, mutant) = jobs[index];
             results[file][mutant] = Some(verdict);
@@ -246,13 +247,13 @@ fn compiler_version(build_root: &Path) -> String {
 }
 
 /// Removes the cache that another compiler built.
-fn keep_cache_of(build_root: &Path, compiler: &str) {
-    let path = build_root.join(CACHE_COMPILER);
-    assert!(!path.starts_with(build_root.join(CACHE)), "the cache goes");
+fn keep_cache_of(home: &Path, compiler: &str) {
+    let path = home.join(CACHE_COMPILER);
+    assert!(!path.starts_with(home.join(CACHE)), "the cache goes");
     if std::fs::read_to_string(&path).is_ok_and(|built| built == compiler) {
         return;
     }
-    remove_directory(&build_root.join(CACHE));
+    remove_directory(&home.join(CACHE));
     if let Err(error) = replace(&path, compiler) {
         eprintln!("guardian: {}: {error}", path.display());
     }
@@ -270,6 +271,8 @@ struct Tests {
 
 struct Engine<'a> {
     build_root: &'a Path,
+    /// Whose `.guardian` holds the cache and the copies.
+    home: PathBuf,
     /// The build root, from the workspace's root.
     inner: &'a Path,
     workspace: &'a Workspace,
@@ -294,7 +297,7 @@ impl Engine<'_> {
         assert_eq!(targets.len(), self.packages.len());
         let workers = workers.clamp(1, jobs.len());
         progress::phase("running the unchanged tests in a copy", 0.0);
-        let cache = self.build_root.join(CACHE);
+        let cache = self.home.join(CACHE);
         let first = self.copies(0..1)?;
         let mut tests: BTreeMap<&str, Tests> = BTreeMap::new();
         for &(file, _) in jobs {
@@ -395,10 +398,10 @@ impl Engine<'_> {
 
     /// Copies of the workspace with these names, each with a clone of the cache if `cached`.
     fn copies_named(&self, names: &[&str], cached: bool) -> Result<Vec<PathBuf>, String> {
-        let cache = self.build_root.join(CACHE);
+        let cache = self.home.join(CACHE);
         let source = CopySource {
             root: &self.workspace.root,
-            work: &self.build_root.join(super::WORK_ROOT),
+            work: &self.home.join(super::WORK_ROOT),
             cache: cached.then_some(cache.as_path()),
             skipped: std::slice::from_ref(&self.workspace.target_directory),
         };
@@ -418,7 +421,7 @@ impl Engine<'_> {
         let manifests = self.workspace.packages.iter();
         let mut manifests: BTreeSet<&Path> = manifests.map(|p| p.manifest.as_path()).collect();
         manifests.insert(Path::new(BUILD_FILE));
-        assert!(copy.starts_with(self.build_root), "only copies are changed");
+        assert!(copy.starts_with(&self.home), "only copies are changed");
         assert_ne!(copy, root, "only copies are changed");
         for manifest in manifests {
             let (from, to) = (root.join(manifest), copy.join(manifest));
@@ -501,7 +504,7 @@ impl Engine<'_> {
     /// the project's own is told by variables, as it can be anything.
     fn command(&self, copy: &Path, target: &Path, argv: &[String]) -> Command {
         assert_ne!(argv.len(), 0, "a command names a program");
-        assert!(target.starts_with(self.build_root));
+        assert!(target.starts_with(&self.home));
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]).current_dir(copy.join(self.inner));
         if self.configured.is_none() {

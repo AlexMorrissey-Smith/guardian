@@ -114,9 +114,8 @@ pub fn run(
     Ok(worst)
 }
 
-/// Runs the commands in order, but those between two builds side by side: each fuzzer uses
-/// one core, and before its time starts it tries every input it found before, which takes
-/// minutes once there are thousands. A build that fails stops the rest. Returns the worst end.
+/// Runs the commands before the first build beside it and what follows it: each of those
+/// builds what it runs. The worst end of both.
 fn run_all(
     language: Language,
     root: &Path,
@@ -125,6 +124,38 @@ fn run_all(
     report: &mut String,
 ) -> Result<Fuzzed, String> {
     assert!(!commands.is_empty(), "there is something to run");
+    let first = commands.iter().position(|command| command.is_build);
+    let (alone, built) = commands.split_at(first.unwrap_or(commands.len()));
+    assert_eq!(alone.len() + built.len(), commands.len());
+    let run = |some: &[languages::FuzzCommand]| {
+        let mut own = String::new();
+        let ended = run_groups(language, root, some, runs, &mut own)?;
+        Ok::<_, String>((ended, own))
+    };
+    let both = std::thread::scope(|scope| {
+        let beside = scope.spawn(|| run(alone));
+        let after = run(built);
+        [beside.join().expect("a fuzz run doesn't panic"), after]
+    });
+    let mut worst = Fuzzed::Passed;
+    for ran in both {
+        let (ended, own) = ran?;
+        report.push_str(&own);
+        worst = worst.max(ended);
+    }
+    Ok(worst)
+}
+
+/// Runs the commands in order, but those between two builds side by side: each fuzzer uses
+/// one core, and before its time starts it tries every input it found before, which takes
+/// minutes once there are thousands. A build that fails stops the rest. Returns the worst end.
+fn run_groups(
+    language: Language,
+    root: &Path,
+    commands: &[languages::FuzzCommand],
+    runs: u64,
+    report: &mut String,
+) -> Result<Fuzzed, String> {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let mut worst = Fuzzed::Passed;
     for group in commands.chunk_by(|a, b| !a.is_build && !b.is_build) {

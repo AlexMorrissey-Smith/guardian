@@ -3,12 +3,16 @@
 //! gives them to one target only, and cargo locks the folder it builds in, so a command for each
 //! target runs one at a time, however many are started.
 //!
+//! Nothing runs the programs, so they get no object code and aren't linked: an empty file
+//! stands for each, which cargo looks for.
+//!
 //! What the call graph reads is taken out of a crate's IR as soon as the crate is compiled, and
 //! the IR goes: that of a large workspace, all there at once, was 25 GB.
 //!
 //! R3 exception: a short-lived tool, which allocates what the compiler is given.
 
 use super::digest;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -17,6 +21,7 @@ use std::process::{Command, ExitCode};
 const VARIABLE: &str = "GUARDIAN_RUSTC_ARGUMENTS";
 /// Between the arguments: one can hold a space, and none holds this.
 const SEPARATOR: char = '\u{1f}';
+const EMIT: &str = "--emit=";
 
 /// Has `command`, a cargo command, call guardian for the compiler, to add `arguments`.
 pub fn wrap(command: &mut Command, arguments: &[&str]) -> Result<(), String> {
@@ -43,10 +48,18 @@ pub fn run() -> Option<ExitCode> {
         return None;
     }
     let mut command = Command::new(&compiler);
-    command.args(&given);
     let executable = is_test(&words).then(|| output(&words)).flatten();
+    assert!(executable.as_ref().is_none_or(|path| path.is_absolute()));
     if is_test(&words) {
+        // Without a known name there can be no file in the program's place.
+        let given = given.iter().zip(&words);
+        command.args(given.map(|(given, word)| match &executable {
+            Some(_) => unlinked(word).map_or_else(|| given.clone(), OsString::from),
+            None => given.clone(),
+        }));
         command.args(added.split(SEPARATOR));
+    } else {
+        command.args(&given);
     }
     let cleared = executable.as_deref().map_or(Ok(()), digest::clear);
     if let Err(error) = cleared {
@@ -62,13 +75,26 @@ pub fn run() -> Option<ExitCode> {
     };
     if status.success()
         && let Some(executable) = executable
-        && let Err(error) = digest::current(&executable)
     {
-        // The call graph reads it again, and says so if it can't.
-        eprintln!("guardian: {error}");
+        if let Err(error) = std::fs::write(&executable, "") {
+            eprintln!("guardian: {}: {error}", executable.display());
+            return Some(ExitCode::FAILURE);
+        }
+        if let Err(error) = digest::current(&executable) {
+            // The call graph reads it again, and says so if it can't.
+            eprintln!("guardian: {error}");
+        }
     }
     let code = status.code().and_then(|code| u8::try_from(code).ok());
     Some(code.map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+/// cargo's `--emit=dep-info,link` without the program. None for any other argument.
+fn unlinked(word: &str) -> Option<String> {
+    let kinds = word.strip_prefix(EMIT)?.split(',');
+    let kept: Vec<&str> = kinds.filter(|kind| *kind != "link").collect();
+    assert!(!kept.is_empty(), "cargo asks for the files a crate reads");
+    Some(format!("{EMIT}{}", kept.join(",")))
 }
 
 /// The executable that the compiler is to write: cargo gives its folder, the crate's name and
@@ -115,6 +141,13 @@ mod tests {
         assert!(!is_test(&["--crate-name", "test", "--crate-type", "lib"]));
         assert!(!is_test(&["--cfg", "feature=\"test\"", "test"]));
         assert!(!is_test(&["-vV"]));
+    }
+
+    #[test]
+    fn the_program_is_left_out() {
+        let without = unlinked("--emit=dep-info,link");
+        assert_eq!(without.as_deref(), Some("--emit=dep-info"));
+        assert_eq!(unlinked("--error-format=json"), None);
     }
 
     #[test]

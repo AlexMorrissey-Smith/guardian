@@ -470,7 +470,16 @@ The rest is Alter's own suite: `cargo test --workspace` took 15 min 29 s to comp
 - **The IR filled the disk.** The call graph's build came to 49 GB before it was stopped, 24.6 GB of it IR and 16.3 GB copies of that for incremental builds. Each crate's IR is now digested and deleted as soon as the crate is compiled, and that build isn't incremental. On guardian, a first build takes the same 27 s, one after an edit 21.7 s and not 16.7 s, and the folder is 1.0 GB and not 1.8 GB.
 - **`CARGO_INCREMENTAL=0`** gave no call graph at all: rustc then names its IR files another way, and `digest.rs` took each for a build of its own (`units_with_no_run_are_read_together`).
 
-Not done: mutation testing's copies still go in the project, and the steps don't share a limit on compile jobs.
+- **The call graph compiled and linked every test program,** and read only their IR. It now stops at the IR: the same 39,342 functions on guardian for about 15% less processor time, and none of the 12 GB of programs `Alter`'s build wrote.
+- **Fuzzing waited for the tests,** and its two builds for each other. Each now has its own line and folder.
+- **Four cargo commands at once each started a compiler per core.** They now share one jobserver, a named pipe (`jobs.rs`).
+- **A commit made the last pass look stale,** so the Stop hook asked for a whole new check of the same source. The fingerprint is now of the source alone.
+
+Tried and left out: tests without debug information build no faster on guardian.
+- **Mutation testing's copies were on the USB drive** wherever the builds went: 189 s on guardian, and 32 s with them on the internal disk, where `GUARDIAN_BUILD_DIR` now puts them too.
+- **cargo-fuzz compiles each crate on one core** by default. With 16 codegen units guardian's targets build in 14 s and not 49 s, and fuzz at nearly the same speed.
+
+With all but the last two, a check of guardian on the internal disk took 127 s and not 168 s, each after an edit.
 
 Phases 1 to 4 are the useful core. Phases 5, 6, 8 and 9 don't depend on each other; 7 needs 6. Budgets for `check` on Rust (30 s for one function) aren't promised: phase 6's timings are above, and phase 7 changes them.
 

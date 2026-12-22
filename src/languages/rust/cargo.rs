@@ -24,6 +24,8 @@ const TARGET: &str = "target";
 const IR_TARGET: &str = "ir-target";
 /// Those for stack bounds: with LTO, every dependency is built differently.
 const STACK_TARGET: &str = "stack-target";
+/// Where mutation testing goes, when the builds go elsewhere.
+const MUTATION_HOME: &str = "mutation";
 /// Where a workspace with no `Cargo.lock` is copied to.
 const COPIES: &str = ".guardian/rust/copy";
 /// More files than this in one workspace is more than guardian copies.
@@ -163,8 +165,28 @@ pub fn building_in(target: &Path) -> [String; 4] {
 
 /// The folder of guardian's own that the builds called `name` go in.
 pub fn own_target(project_root: &Path, name: &str) -> Result<PathBuf, String> {
+    own_target_in(builds_elsewhere(), project_root, name)
+}
+
+fn builds_elsewhere() -> Option<PathBuf> {
     let elsewhere = std::env::var_os(BUILDS_VARIABLE).filter(|path| !path.is_empty());
-    own_target_in(elsewhere.map(PathBuf::from), project_root, name)
+    elsewhere.map(PathBuf::from)
+}
+
+/// The folder whose `.guardian` holds mutation testing's cache and copies: the build root, or
+/// a folder of its own among the builds that go elsewhere.
+pub fn mutation_home(build_root: &Path) -> Result<PathBuf, String> {
+    mutation_home_in(builds_elsewhere(), build_root)
+}
+
+fn mutation_home_in(elsewhere: Option<PathBuf>, build_root: &Path) -> Result<PathBuf, String> {
+    assert!(build_root.is_absolute(), "cargo runs in other folders");
+    let home = match elsewhere {
+        None => build_root.to_path_buf(),
+        Some(_) => own_target_in(elsewhere, build_root, MUTATION_HOME)?,
+    };
+    assert!(home.is_absolute());
+    Ok(home)
 }
 
 /// Elsewhere, each project has a folder: its name, for people, and a hash of where it is.

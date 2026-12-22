@@ -6,21 +6,24 @@
 //! - cargo-fuzz targets, in `fuzz/`: coverage-guided. They are built once, with the nightly
 //!   toolchain that cargo-fuzz needs, and then each is run by itself.
 //!
-//! Every build goes in `.guardian/rust/fuzz-target`, and what cargo-fuzz's targets find, in
-//! `.guardian/rust/fuzz`. The project's own corpus and seeds are read, and nothing is added.
+//! The tests build in `.guardian/rust/fuzz-target` and the targets in
+//! `.guardian/rust/guided-target`, so neither waits for cargo's lock on the other's. What
+//! cargo-fuzz's targets find goes in `.guardian/rust/fuzz`. The project's own corpus and seeds
+//! are read, and nothing is added.
 //!
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
 use super::super::{FuzzCommand, Fuzzing};
-use super::cargo::{self, Package, RELEASE_SAFE};
+use super::cargo::{self, Package, RELEASE_SAFE, TargetKind};
 use super::visitor::is_test_code;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The name of the folder these build in.
+/// The names of the folders that the tests and cargo-fuzz's targets build in.
 const TARGET: &str = "fuzz-target";
+const GUIDED_TARGET: &str = "guided-target";
 /// What each cargo-fuzz target found: inputs that reach new code, and ones that fail.
 const FOUND: &str = ".guardian/rust/fuzz";
 /// Where cargo-fuzz keeps a project's targets.
@@ -55,7 +58,11 @@ pub fn runs(
         let argv = match configured {
             Some(argv) => Some((argv, variables(&target))),
             None if packages.is_empty() => None, // They are another build's.
-            None => Some((seeded(&build.workspace, &packages, &target), Vec::new())),
+            None => {
+                let mut argv = seeded(&build.workspace, &packages, &target);
+                argv.extend(holders(&build.workspace, &tests));
+                Some((argv, Vec::new()))
+            }
         };
         fuzzing
             .commands
@@ -104,6 +111,46 @@ fn seeded(workspace: &cargo::Workspace, packages: &BTreeSet<&str>, target: &Path
     argv.into_iter().map(str::to_owned).collect()
 }
 
+/// What selects the targets that hold these files, so no other is built. Nothing, for all of
+/// them, where a file's place doesn't say which it is in.
+fn holders(workspace: &cargo::Workspace, files: &[&Path]) -> Vec<String> {
+    assert!(!files.is_empty(), "there are fuzz tests");
+    let mut chosen = BTreeSet::new();
+    for path in files {
+        let Some(package) = workspace.owner(path) else {
+            continue; // Another build's.
+        };
+        let manifest = workspace.root.join(&package.manifest);
+        let folder = manifest.parent().unwrap_or(&workspace.root);
+        let source = folder.join("src");
+        let before = chosen.len();
+        let mut is_known = false;
+        for target in &package.targets {
+            let near = target.root.parent().unwrap_or(folder);
+            let holds = match target.kind {
+                TargetKind::Library => path.starts_with(&source),
+                TargetKind::Binary => path.starts_with(&source) && target.root.starts_with(&source),
+                // `tests/it/main.rs` has its modules beside it; `tests/it.rs`, all of `tests`.
+                TargetKind::Test => path.starts_with(near),
+            };
+            if holds {
+                is_known = true;
+                let name = (target.kind != TargetKind::Library).then_some(&target.name);
+                chosen.insert((target.kind.flag(), name));
+            }
+        }
+        assert!(chosen.len() >= before);
+        if !is_known {
+            return Vec::new();
+        }
+    }
+    let words = chosen.into_iter();
+    words
+        .flat_map(|(flag, name)| [Some(flag.to_owned()), name.cloned()])
+        .flatten()
+        .collect()
+}
+
 /// The same for a command that may not be cargo's own.
 fn variables(target: &Path) -> Vec<(String, String)> {
     assert!(target.is_absolute(), "cargo runs in other folders");
@@ -123,11 +170,14 @@ fn guided(
 ) -> Result<Vec<FuzzCommand>, String> {
     assert_ne!(names.len(), 0, "there is something to run");
     assert!(root.starts_with(project_root));
-    let target = cargo::own_target(project_root, TARGET)?;
+    let target = cargo::own_target(project_root, GUIDED_TARGET)?;
     let mut build: Vec<String> = ["cargo", "+nightly", "fuzz", "build", "--target-dir"]
         .map(str::to_owned)
         .to_vec();
     build.push(target.to_string_lossy().into_owned());
+    // cargo-fuzz's default is 1, which compiles each crate on one core. guardian's own took
+    // 49 s, and takes 14 s like this; the fuzzers try inputs at nearly the same speed.
+    build.extend(["--codegen-units", "16"].map(str::to_owned));
     let mut commands = vec![FuzzCommand {
         name: "build".to_owned(),
         seconds_max: None,
@@ -301,6 +351,42 @@ mod tests {
         assert_eq!(cargo_fuzz_targets(dir.path()), Ok(Vec::new()));
         dir.write("fuzz/Cargo.toml", "package = 3 4");
         assert!(cargo_fuzz_targets(dir.path()).is_err());
+    }
+
+    /// Only the targets that can hold a fuzz test are built, or all where that isn't clear.
+    #[test]
+    fn fuzz_tests_choose_their_targets() {
+        let dir = crate::testing::TempDir::new("fuzz-targets");
+        dir.write("Cargo.toml", "[package]\nname = \"a\"\n");
+        let target = |kind, name: &str, root: &str| cargo::Target {
+            kind,
+            name: name.to_owned(),
+            root: dir.path().join(root),
+        };
+        let workspace = cargo::Workspace {
+            root: dir.path().to_path_buf(),
+            packages: vec![Package {
+                name: "a".to_owned(),
+                manifest: PathBuf::from("Cargo.toml"),
+                has_own_lints: false,
+                targets: vec![
+                    target(TargetKind::Library, "a", "src/lib.rs"),
+                    target(TargetKind::Test, "it", "tests/it/main.rs"),
+                    target(TargetKind::Test, "ui", "tests/ui/main.rs"),
+                ],
+            }],
+            is_workspace: false,
+            has_release_safe: false,
+            has_lock: false,
+            target_directory: dir.path().join("target"),
+            outside: Vec::new(),
+        };
+        let chosen = |file: &str| holders(&workspace, &[&dir.path().join(file)]);
+        dir.write("src/lib.rs", "");
+        dir.write("tests/it/fuzz.rs", "");
+        assert_eq!(chosen("src/parse.rs"), ["--lib"]);
+        assert_eq!(chosen("tests/it/fuzz.rs"), ["--test", "it"]);
+        assert_eq!(chosen("other/fuzz.rs"), Vec::<String>::new());
     }
 
     #[test]

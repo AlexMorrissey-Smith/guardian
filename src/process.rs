@@ -129,6 +129,8 @@ struct Groups {
     /// Set once guardian is being stopped: nothing more starts, and no result counts.
     is_stopping: bool,
     token: Option<String>,
+    /// The pipe with the jobs that cargo commands share ([`crate::jobs`]).
+    jobs: Option<PathBuf>,
 }
 
 // R6 exception: a signal can come at any point, so the groups to stop are global.
@@ -136,6 +138,7 @@ static GROUPS: Mutex<Groups> = Mutex::new(Groups {
     live: BTreeSet::new(),
     is_stopping: false,
     token: None,
+    jobs: None,
 });
 
 /// The groups, unless guardian is being stopped: then this never returns. What a command did
@@ -164,9 +167,20 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
     if let Some(token) = &groups.token {
         command.env(RUN_VARIABLE, token);
     }
+    if let Some(jobs) = &groups.jobs
+        && command.get_program() == "cargo"
+    {
+        command.env(crate::jobs::VARIABLE, crate::jobs::flags(jobs));
+    }
     let child = command.spawn()?;
     groups.live.insert(child.id());
     Ok(child)
+}
+
+/// Has the cargo commands started from here on share these jobs, or none.
+pub fn share_jobs(pipe: Option<PathBuf>) {
+    assert!(pipe.as_ref().is_none_or(|pipe| pipe.is_absolute()));
+    groups().jobs = pipe;
 }
 
 /// The status of a command from [`spawn`], if it has ended.
@@ -366,6 +380,9 @@ pub fn forget_run(root: &Path) {
     let groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(token) = &groups.token {
         forget(&root.join(RUNS).join(token));
+    }
+    if let Some(pipe) = &groups.jobs {
+        crate::jobs::remove(pipe);
     }
 }
 

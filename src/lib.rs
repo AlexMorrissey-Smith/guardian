@@ -16,6 +16,7 @@ pub mod graph;
 pub mod history;
 pub mod hook;
 pub mod init;
+pub mod jobs;
 pub mod languages;
 pub mod lint;
 pub mod mutate;

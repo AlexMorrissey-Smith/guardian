@@ -131,17 +131,26 @@ struct Tested {
 }
 
 impl Checked<'_> {
-    /// Runs every step, and gives whether all passed, and their lines of the report. Three lines
+    /// Runs every step, and gives whether all passed, and their lines of the report. Four lines
     /// of steps go on beside each other: each is mostly one wait after another. Clippy has one
     /// to itself, since it can build in the same folder as the tests, and then waits for cargo's
-    /// lock on it until they are built.
+    /// lock on it until they are built; so has fuzzing, whose builds are the longest.
     fn run(&self) -> Result<(bool, String), String> {
+        let _jobs = crate::jobs::Jobs::begin(self.build_root);
         let (mut tested, (linted, lints), changes, mutated) = std::thread::scope(|scope| {
-            let testing = scope.spawn(|| self.test_and_fuzz());
+            let testing = scope.spawn(|| self.test());
+            let fuzzing = scope.spawn(|| self.fuzz());
             let linting = scope.spawn(|| self.lint_build());
             let changes = self.check_code();
             let mut mutated = self.mutate();
-            let tested = testing.join().expect("the test steps don't panic");
+            let (passed, tests) = testing.join().expect("the test steps don't panic");
+            let (fuzzed, fuzzing) = fuzzing.join().expect("the fuzz step doesn't panic");
+            let tested = Tested {
+                passed,
+                fuzzed,
+                tests,
+                fuzzing,
+            };
             let linted = linting.join().expect("the lint steps don't panic");
             if matches!(mutated, (Ok(false), _)) && tested.passed {
                 // Its first test run is in the same folder as the others, and can get in their
@@ -162,24 +171,23 @@ impl Checked<'_> {
         Ok((passed && linted && code_passed && mutated, steps))
     }
 
-    fn test_and_fuzz(&self) -> Tested {
+    fn test(&self) -> (bool, String) {
         let (project, root) = (self.project, self.build_root);
         let mut tests = String::new();
         let passed = run_tests(self.language, project, root, self.rust.as_ref(), &mut tests);
         assert!(!tests.is_empty(), "every step says how it went");
         progress::finished(0, &tests);
+        (passed, tests)
+    }
+
+    fn fuzz(&self) -> (Result<Fuzzed, String>, String) {
         let mut fuzzing = String::new();
         let fuzzed = {
             let _step = Step::start("fuzz");
-            crate::fuzz::run(project, root, RUNS_DEFAULT, &mut fuzzing)
+            crate::fuzz::run(self.project, self.build_root, RUNS_DEFAULT, &mut fuzzing)
         };
-        progress::finished(0, &format!("{tests}{fuzzing}"));
-        Tested {
-            passed,
-            fuzzed,
-            tests,
-            fuzzing,
-        }
+        progress::finished(3, &fuzzing);
+        (fuzzed, fuzzing)
     }
 
     /// The language's own formatter and linter, where they are steps.
@@ -758,27 +766,20 @@ fn parse_report(text: &str) -> Option<Report> {
     })
 }
 
-/// A hash of the commit, the diff from it, and every untracked source file in these languages:
-/// equal fingerprints mean the source is exactly what was checked.
+/// A hash of every source file in these languages that git tracks or would: equal fingerprints
+/// mean the source is exactly what was checked. Committing it changes nothing.
 pub fn fingerprint(root: &Path, wanted: &[Language]) -> String {
     let mut fingerprint = Fingerprint::new();
-    let head = git::head(root);
-    fingerprint.update(head.as_deref().unwrap_or("none").as_bytes());
-    if head.is_some() {
-        let mut arguments = vec![
-            "diff",
-            "HEAD",
-            "--binary",
-            "--no-color",
-            "--no-ext-diff",
-            "--",
-        ];
-        arguments.extend(languages::pathspecs(wanted));
-        fingerprint.update(git::run(root, &arguments).unwrap_or_default().as_bytes());
-    }
-    for path in untracked_sources(root, wanted) {
-        fingerprint.update(path.as_bytes());
-        fingerprint.update(&std::fs::read(root.join(&path)).unwrap_or_default());
+    let listing = ["--cached", "--others", "--exclude-standard"];
+    let mut paths = listed_sources(root, wanted, &listing);
+    paths.sort();
+    paths.dedup(); // One with a conflict is listed for each side.
+    for path in paths {
+        // A file that is deleted is still listed until that is committed.
+        if let Ok(text) = std::fs::read(root.join(&path)) {
+            fingerprint.update(path.as_bytes());
+            fingerprint.update(&text);
+        }
     }
     fingerprint.hex()
 }
@@ -789,15 +790,23 @@ pub fn changed_sources(root: &Path, since: &str, wanted: &[Language]) -> Vec<Str
     arguments.extend(languages::pathspecs(wanted));
     let diff = git::run(root, &arguments).unwrap_or_default();
     let mut paths: Vec<String> = diff.lines().map(str::to_owned).collect();
-    paths.extend(untracked_sources(root, wanted));
+    paths.extend(listed_sources(
+        root,
+        wanted,
+        &["--others", "--exclude-standard"],
+    ));
     paths.retain(|path| languages::detect(path).is_some() && root.join(path).is_file());
     paths.sort();
     paths.dedup();
     paths
 }
 
-fn untracked_sources(root: &Path, wanted: &[Language]) -> Vec<String> {
-    let mut arguments = vec!["ls-files", "-z", "--others", "--exclude-standard", "--"];
+/// The source files in these languages that `git ls-files` lists with these flags.
+fn listed_sources(root: &Path, wanted: &[Language], flags: &[&str]) -> Vec<String> {
+    assert!(!flags.is_empty(), "or it lists what is tracked alone");
+    let mut arguments = vec!["ls-files", "-z"];
+    arguments.extend(flags);
+    arguments.push("--");
     arguments.extend(languages::pathspecs(wanted));
     let listed = git::run(root, &arguments).unwrap_or_default();
     listed
@@ -855,6 +864,9 @@ mod tests {
         dir.write("a.zig", "const a = 2;\n");
         let edited = fingerprint(dir.path(), &[Language::Zig]);
         assert_ne!(edited, clean);
+        dir.git(&["commit", "-qam", "same source"]);
+        assert_eq!(fingerprint(dir.path(), &[Language::Zig]), edited);
+        dir.git(&["reset", "-q", "--soft", "HEAD~1"]);
         dir.write("b.zig", "const b = 1;\n");
         assert_ne!(fingerprint(dir.path(), &[Language::Zig]), edited);
         assert_eq!(

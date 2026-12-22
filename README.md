@@ -122,7 +122,7 @@ The report, the score, accepted mutants and kept results are the same as Zig's. 
 - **One build for each mutant.** Each is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included. The time is about that of one such build and test run for each mutant, over up to 8 workers.
 - **Only its own package's tests** run, not those of packages that use it.
 - **The copies have no `.git`.** The unchanged tests run in one first, so a test that needs the project's own folder stops the run with a message, instead of seeming to catch every mutant.
-- **Nothing of the project's changes.** The copies start as clones of `.guardian/rust/mutate-target`, which holds one build of the tests. A path in a manifest that leaves the workspace is written out in full in the copy.
+- **Nothing of the project's changes.** The copies start as clones of `.guardian/rust/mutate-target`, which holds one build of the tests; `GUARDIAN_BUILD_DIR` moves both. A path in a manifest that leaves the workspace is written out in full in the copy.
 - **Hangs.** Tests that take 10 times as long as unchanged, and at least 10 seconds, count as hung. The build isn't counted.
 - **Kinds.** `<` and `<=`, `>` and `>=`, `==` and `!=`, `&&` and `||`, `+` and `-`, `0` and `1`, and the whole body of a function that returns `bool` or nothing. Zig has more.
 - **Left out:** test code, `const` and `static` items, the arguments of macros, build scripts, examples, benchmarks, and modules that only a `#[cfg(test)] mod` declares.
@@ -142,7 +142,7 @@ The report, the score, accepted mutants and kept results are the same as Zig's. 
 
 Ctrl-C, SIGTERM and SIGHUP stop everything guardian started, remove its copies, and leave a report marked `INCOMPLETE`, which never counts as a pass. After a SIGKILL the next run stops what was left, but only processes that carry guardian's own mark. A signal that was ignored when guardian started, as under `nohup`, stays ignored.
 
-The tests and fuzzing run beside the other steps of `check`. One that fails there runs again by itself before it counts. A project whose `zig build test` does more than run tests can name a step with only its fuzz tests, since `--fuzz` runs the whole step again:
+The tests, fuzzing and lints run beside the other steps of `check`. Its cargo commands share one limit on compile jobs, `build.jobs` in cargo's configuration or else one per core, so they don't start several times as many compilers. One that fails there runs again by itself before it counts. A project whose `zig build test` does more than run tests can name a step with only its fuzz tests, since `--fuzz` runs the whole step again:
 
 ```toml
 [fuzz]
@@ -153,7 +153,7 @@ test = ["zig", "build", "fuzz"]
 
 `zig build test --fuzz` ends with success even when an input fails, so guardian reads its output. Each failing input is kept in `.guardian/fuzz/`. Zig can't be told to try one first, so put it beside its test and in the test's options, `.corpus = &.{@embedFile("<name>")}`. Every test run then tries it.
 
-On Rust, `fuzz` runs two kinds. `#[test] fn fuzz_<name>()` functions read how many inputs to try from `FUZZ_RUNS`, and run in `release-safe` if the project defines it, else in `release`; `[fuzz.rust] test` names another command. The cargo-fuzz targets that `fuzz/Cargo.toml` declares are built once and then each run, for 30 seconds unless `--runs` gives a count; a target that is still loading its saved inputs then runs on until they are loaded. They need a nightly toolchain, cargo-fuzz and an up-to-date `fuzz/Cargo.lock`; without those they are skipped, with the reason. They start from `fuzz/corpus` and `fuzz/seeds`, and what they add goes in `.guardian/rust/fuzz`, not the project. Everything builds in `.guardian/rust/fuzz-target`.
+On Rust, `fuzz` runs two kinds. `#[test] fn fuzz_<name>()` functions read how many inputs to try from `FUZZ_RUNS`, and run in `release-safe` if the project defines it, else in `release`; `[fuzz.rust] test` names another command. The cargo-fuzz targets that `fuzz/Cargo.toml` declares are built once and then each run, for 30 seconds unless `--runs` gives a count; a target that is still loading its saved inputs then runs on until they are loaded. They need a nightly toolchain, cargo-fuzz and an up-to-date `fuzz/Cargo.lock`; without those they are skipped, with the reason. They start from `fuzz/corpus` and `fuzz/seeds`, and what they add goes in `.guardian/rust/fuzz`, not the project. The tests build in `.guardian/rust/fuzz-target`, only the targets that hold a fuzz test, and the cargo-fuzz targets beside them in `.guardian/rust/guided-target`.
 
 ### Starting a project
 
@@ -175,7 +175,7 @@ The tests run with `cargo test --no-fail-fast`, doctests included, in `dev` and 
 
 Nothing of the project's changes. With a `Cargo.lock`, every command passes `--locked`, and the tests use the project's own target. So does Clippy at the project's own levels, since that is the project's own `cargo clippy`; with guardian's flags, which would rebuild that output, it builds in `.guardian/rust/target`. The call graph builds every library, binary and test target with one cargo command, in `.guardian/rust/ir-target`, which starts as a copy-on-write clone of the dependencies in the project's debug build. Clippy's findings in a path dependency that isn't a workspace member, such as a vendored crate, don't count. With no `Cargo.lock`, everything runs in a copy in `.guardian/rust/copy/`, so the project gets no `Cargo.lock`.
 
-guardian's own builds are gigabytes, so on a slow disk, such as a USB drive, `check` mostly waits for it. `GUARDIAN_BUILD_DIR=/a/folder/elsewhere` puts them there, in a folder for each project; mutation testing's stay in the project. `CARGO_TARGET_DIR` does the same for the project's own builds.
+guardian's own builds are gigabytes, so on a slow disk, such as a USB drive, `check` mostly waits for it. `GUARDIAN_BUILD_DIR=/a/folder/elsewhere` puts them there, in a folder for each project, with mutation testing's copies: on guardian's own code that step took 189 s on a USB drive and 32 s like this. `CARGO_TARGET_DIR` does the same for the project's own builds.
 
 In a repository with both languages, `check` runs the build at the working directory, then each other build that holds changed files: its tests, and for Rust its lints too. Those steps carry the build's folder, as in `rust-test-dev (tools/demo)`. The call graph, mutation testing and fuzzing are for the main build.
 

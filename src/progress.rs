@@ -54,9 +54,9 @@ struct Mutation {
 pub struct Partial {
     pub path: PathBuf,
     pub header: String,
-    /// The steps that have finished, as the whole report would have them, in its order. Three
+    /// The steps that have finished, as the whole report would have them, in its order. Four
     /// lines of steps go on beside each other.
-    pub steps: [String; 3],
+    pub steps: [String; 4],
 }
 
 #[derive(Debug)]
@@ -354,7 +354,7 @@ pub fn report_to(path: &Path, header: String) {
         state.partial = Some(Partial {
             path: path.to_path_buf(),
             header,
-            steps: [String::new(), String::new(), String::new()],
+            steps: std::array::from_fn(|_| String::new()),
         });
     });
 }
@@ -500,6 +500,7 @@ mod tests {
             header: "commit: a\nfingerprint: b\nbase: c\n".to_owned(),
             steps: [
                 "test-debug: pass\n".to_owned(),
+                String::new(),
                 String::new(),
                 String::new(),
             ],

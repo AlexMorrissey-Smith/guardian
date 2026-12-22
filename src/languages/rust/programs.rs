@@ -294,14 +294,8 @@ pub fn programs(project_root: &Path, build_root: &Path) -> Result<Vec<Program>, 
     let packages = build.workspace.packages.iter();
     let members: Vec<&str> = packages.map(|package| package.name.as_str()).collect();
     let own_target = &build.workspace.target_directory;
-    // A copy to another disk costs about what building there does.
-    if place.ir_target.starts_with(project_root) {
-        seed(
-            place.test_target.as_ref().unwrap_or(own_target),
-            &place.ir_target,
-            &members,
-        )?;
-    }
+    let source = place.test_target.as_ref().unwrap_or(own_target);
+    seed(source, &place.ir_target, &members)?;
     let mut programs = Vec::new();
     for package in &build.workspace.packages {
         assert!(!package.name.is_empty(), "cargo selects a package by name");
@@ -330,6 +324,24 @@ pub fn programs(project_root: &Path, build_root: &Path) -> Result<Vec<Program>, 
     Ok(programs)
 }
 
+/// Whether two folders are on one disk, where a copy can share its space. One that isn't made
+/// yet is where the nearest folder above it is.
+fn on_one_disk(one: &Path, other: &Path) -> bool {
+    assert!(one.is_absolute());
+    assert!(other.is_absolute());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let disk = |path: &Path| {
+            let made = path.ancestors().find_map(|path| path.metadata().ok());
+            made.map(|folder| folder.dev())
+        };
+        disk(one).is_some() && disk(one) == disk(other)
+    }
+    #[cfg(not(unix))]
+    false
+}
+
 /// Those of `programs` that a stack bound is of: what is shipped as a program. A workspace of
 /// libraries has none, and the tests of each show how deep its own functions go.
 pub fn started(programs: Vec<Program>) -> Vec<Program> {
@@ -354,7 +366,8 @@ pub fn seed(source: &Path, guardians: &Path, members: &[&str]) -> Result<(), Str
     assert_ne!(source, guardians, "guardian builds apart");
     assert!(guardians.is_absolute());
     let (source, seeded) = (source.join(DEBUG), guardians.join(DEBUG));
-    if seeded.is_dir() {
+    // A copy to another disk costs about what building there does.
+    if seeded.is_dir() || !on_one_disk(&source, &seeded) {
         return Ok(());
     }
     let make = |folder: &Path| {
@@ -389,6 +402,13 @@ pub fn seed(source: &Path, guardians: &Path, members: &[&str]) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_that_is_not_made_yet_has_a_disk() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(on_one_disk(here, &here.join("none/yet")), cfg!(unix));
+        assert!(!on_one_disk(here, Path::new("/dev")));
+    }
 
     #[test]
     fn the_programs_own_executable_is_found() {

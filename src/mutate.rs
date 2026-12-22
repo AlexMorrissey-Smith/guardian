@@ -483,11 +483,12 @@ pub fn run(
     }
     let lock = lock(build_root)?
         .ok_or_else(|| format!("another mutation run is using {}", build_root.display()))?;
-    if build_root.join(WORK_ROOT).is_dir() {
-        stop_in_copies(build_root);
+    let home = home(language, build_root)?;
+    if home.join(WORK_ROOT).is_dir() {
+        stop_in_copies(&home);
     }
-    remove_copies(build_root);
-    progress::copies_in(Some(build_root.join(WORK_ROOT)));
+    remove_copies(&home);
+    progress::copies_in(Some(home.join(WORK_ROOT)));
     let request = Request {
         build_root,
         targets: given,
@@ -501,7 +502,7 @@ pub fn run(
     };
     assert_eq!(tested.results.len(), given.len());
     count(&mut tallies, &tested);
-    remove_copies(build_root);
+    remove_copies(&home);
     progress::copies_in(None);
     drop(lock);
     Ok(tallies)
@@ -601,6 +602,15 @@ impl Recorder<'_> {
     }
 }
 
+/// The folder whose `WORK_ROOT` this language's copies go in: Rust's can be on another disk.
+fn home(language: Language, build_root: &Path) -> Result<PathBuf, String> {
+    assert!(build_root.is_absolute(), "copies are named in full");
+    match language {
+        Language::Zig => Ok(build_root.to_path_buf()),
+        Language::Rust => languages::rust::cargo::mutation_home(build_root),
+    }
+}
+
 /// The lock on `WORK_ROOT`, or None when another run holds it.
 fn lock(build_root: &Path) -> Result<Option<std::fs::File>, String> {
     let path = build_root.join(LOCK);
@@ -620,13 +630,16 @@ fn lock(build_root: &Path) -> Result<Option<std::fs::File>, String> {
 /// the hooks call it.
 pub fn remove_leftovers(build_root: &Path) {
     crate::process::stop_leftovers(&Project::containing(build_root).root);
-    if !build_root.join(WORK_ROOT).is_dir() {
-        return;
-    }
-    // Without the lock, a run may be using them; the next call tries again.
-    if let Ok(Some(_lock)) = lock(build_root) {
-        stop_in_copies(build_root);
-        remove_copies(build_root);
+    let homes = Language::ALL.map(|language| home(language, build_root));
+    for home in homes.into_iter().flatten() {
+        if !home.join(WORK_ROOT).is_dir() {
+            continue;
+        }
+        // Without the lock, a run may be using them; the next call tries again.
+        if let Ok(Some(_lock)) = lock(build_root) {
+            stop_in_copies(&home);
+            remove_copies(&home);
+        }
     }
 }
 
