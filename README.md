@@ -25,8 +25,10 @@ The rules are Gerard Holzmann's [Power of Ten](https://spinroot.com/gerard/pdf/P
 ## Use
 
 ```bash
-cargo install --path .
+cargo install --git https://github.com/zmscode/guardian guardian --locked
 ```
+
+From a checkout, `cargo install --path . --locked`. guardian needs git, and the compiler of each language it checks.
 
 | Command                                                                | What it does                                                                                                                                                                                                                                                                                                                                                                                      |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
