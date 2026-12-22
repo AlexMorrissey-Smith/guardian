@@ -77,7 +77,8 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
 }
 
 /// Compiles each program the project's tests are made from, from `build_root`, and analyses it.
-/// The programs share most of their code, so what several of them find is reported once.
+/// The programs share most of their code, so what several of them find is reported once, and
+/// what is in the folders in `ignore` isn't reported.
 pub fn run(
     registry: &Registry,
     project: &Project,
@@ -102,6 +103,7 @@ pub fn run(
             project,
         )
     });
+    let ignored = crate::config::ignored(&project.root)?;
     let mut findings = Findings::new();
     let mut bounds = Bounds::default();
     let mut failures = Vec::new();
@@ -133,7 +135,7 @@ pub fn run(
         }
     };
     Ok(Outcome {
-        files: tidy(language, project, findings),
+        files: tidy(language, project, &ignored, findings),
         chain: summary(&failures, bounds, compiled, whole),
     })
 }
@@ -511,9 +513,15 @@ fn analyse(graph: &Graph<'_>, limits: &Limits, project: &Project) -> (Findings, 
 }
 
 /// Each finding once, without those an exception comment waives.
-fn tidy(language: Language, project: &Project, findings: Findings) -> Vec<FileFindings> {
+fn tidy(
+    language: Language,
+    project: &Project,
+    ignored: &[String],
+    findings: Findings,
+) -> Vec<FileFindings> {
     findings
         .into_iter()
+        .filter(|(path, _)| !crate::config::is_in(ignored, path))
         .map(|(path, mut findings)| {
             // A generic function's instances share its line and message, and so do a function's
             // copies in several programs. The compiler numbers both differently each time.

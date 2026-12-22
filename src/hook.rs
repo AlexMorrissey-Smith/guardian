@@ -309,11 +309,7 @@ fn stop(cwd: &Path) -> ExitCode {
         |report| report.commit,
     );
     let mut changed = check::changed_sources(&project.root, &since, &wanted);
-    changed.retain(|path| {
-        !ignored
-            .iter()
-            .any(|folder| path.starts_with(folder.as_str()))
-    });
+    changed.retain(|path| !crate::config::is_in(&ignored, path));
     if changed.is_empty() && !failed {
         return ExitCode::SUCCESS;
     }

@@ -197,9 +197,7 @@ pub fn changed(
             languages::detect(path)
                 .is_some_and(|language| wanted.contains(&language) || pathspecs.contains(path))
                 && project.root.join(path).is_file()
-                && !ignored
-                    .iter()
-                    .any(|folder| path.starts_with(folder.as_str()))
+                && !crate::config::is_in(&ignored, path)
         })
         .cloned()
         .collect();

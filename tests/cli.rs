@@ -1662,6 +1662,70 @@ fn check_passes_when_only_ignored_folders_changed() {
     );
 }
 
+/// A recursive function, a call to `unwrap` and bad formatting, each in a function whose name
+/// starts with `name`.
+fn careless(name: &str) -> String {
+    format!(
+        "pub fn {name}_turn(n: u32) -> u32 {{\n    if n == 0 {{ 0 }} else {{ \
+         {name}_turn(n - 1) }}\n}}\n\n\
+         pub fn {name}_first(x: Option<u32>) -> u32 {{\n    x.unwrap( )\n}}\n"
+    )
+}
+
+/// The call graph, Clippy and `cargo fmt` cover a whole build, and leave out what they find in
+/// the folders in `ignore`. A lint that such a package denies, which stops cargo before what
+/// depends on it, hides nothing there.
+#[test]
+fn whole_build_steps_leave_ignored_folders_out() {
+    if !has("cargo") {
+        return;
+    }
+    let library = "pub fn two() -> u32 {\n    made::made_turn(2)\n}\n";
+    let repo = cargo_repo("rust-ignore", library);
+    repo.write(
+        "guardian.toml",
+        "languages = [\"rust\"]\nignore = [\"made\"]\n",
+    );
+    let package = "version = \"0.1.0\"\nedition = \"2024\"\n";
+    repo.write(
+        "Cargo.toml",
+        &format!(
+            "[package]\nname = \"demo\"\n{package}\n[workspace]\nmembers = [\"made\"]\n\n\
+             [dependencies]\nmade = {{ path = \"made\" }}\n\n\
+             [lints.clippy]\nunwrap_used = \"deny\"\n"
+        ),
+    );
+    repo.write(
+        "made/Cargo.toml",
+        &format!("[package]\nname = \"made\"\n{package}\n[lints.clippy]\nunwrap_used = \"deny\"\n"),
+    );
+    repo.write("made/src/lib.rs", &careless("made"));
+    repo.commit();
+    let check = repo.guardian(&["check"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    for step in ["rust-fmt", "rust-clippy", "callgraph"] {
+        assert!(
+            report.contains(&format!("{step}: pass")),
+            "{step}\n{report}"
+        );
+    }
+    assert!(!report.contains("made/src"), "{report}");
+
+    repo.write("src/lib.rs", &format!("{library}\n{}", careless("own")));
+    let failing = repo.guardian(&["check"]);
+    let failed = check_report(&repo);
+    assert_eq!(failing.status.code(), Some(1), "{failed}");
+    for found in [
+        "rust-fmt: fail",
+        "src/lib.rs:10:5: R7 used `unwrap()`",
+        "src/lib.rs:5:1: R1 ",
+    ] {
+        assert!(failed.contains(found), "{found}\n{failed}");
+    }
+    assert!(!failed.contains("made/src"), "{failed}");
+}
+
 /// `mutate --changed` leaves out the folders in `ignore`, but a file in one that is named is
 /// still mutated.
 #[test]

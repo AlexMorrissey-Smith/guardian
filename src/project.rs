@@ -116,9 +116,7 @@ impl Project {
     /// Whether the root-relative `path` is in a folder `guardian.toml` leaves out.
     pub fn is_ignored(&self, path: &str) -> Result<bool, String> {
         let ignored = crate::config::ignored(&self.root)?;
-        Ok(ignored
-            .iter()
-            .any(|folder| path.starts_with(folder.as_str())))
+        Ok(crate::config::is_in(&ignored, path))
     }
 
     /// The source files under each root-relative pathspec, in the project's languages and not in
@@ -155,9 +153,7 @@ impl Project {
                 && self.root.join(path).is_file()
                 && (pathspecs.contains(path)
                     || !languages::is_in_cargo_output(&self.root, path)
-                        && !ignored
-                            .iter()
-                            .any(|folder| path.starts_with(folder.as_str())))
+                        && !crate::config::is_in(&ignored, path))
         });
         paths.sort();
         paths.dedup();

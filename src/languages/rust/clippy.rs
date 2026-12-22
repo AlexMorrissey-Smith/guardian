@@ -5,6 +5,9 @@
 //! Either way each diagnostic becomes a finding with the ID the registry gives its lint; a lint
 //! with none counts as R10, as every check is clean.
 //!
+//! Findings in the folders in `ignore` are left out. A lint denied in one stops cargo before the
+//! packages that depend on it, so Clippy then runs again with no lint above a warning.
+//!
 //! Clippy honours `#[expect]` itself, so `// <ID> exception:` comments don't apply here.
 //!
 //! R3 exception: a short-lived tool, which allocates what each run needs.
@@ -48,14 +51,20 @@ pub fn run(
         (false, true) => "the project's own levels",
         (false, false) => "the project's own levels where it has `[lints]`, guardian's elsewhere",
     };
+    let ignored = crate::config::ignored(&project.root)?;
     let mut found = Vec::new();
     for (number, (group, is_ours)) in [(&ours, true), (&own, false)].into_iter().enumerate() {
         if group.is_empty() {
             continue;
         }
-        let whole = group.len() == packages.len();
-        let stdout = clippy(project, build, lints, group, whole, is_ours, &log(number))?;
-        found.extend(parse(&stdout, lints, |manifest| is_member(build, manifest)));
+        let run = Run {
+            project,
+            build,
+            lints,
+            packages: group,
+            is_ours,
+        };
+        found.extend(run.findings(&ignored, &log(number))?);
     }
     let files = crate::report::group(project, &build.workspace.root, dedup(found))
         .into_iter()
@@ -64,66 +73,122 @@ pub fn run(
     Ok(Linted { files, levels })
 }
 
-/// One run over these packages, or the whole build. Returns its output.
-fn clippy(
-    project: &Project,
-    build: &Build,
-    lints: &LintSettings,
-    packages: &[&Package],
-    whole: bool,
+/// Clippy over some of a build's packages, or all of them.
+struct Run<'a> {
+    project: &'a Project,
+    build: &'a Build,
+    lints: &'a LintSettings,
+    packages: &'a [&'a Package],
+    /// At guardian's levels, not the project's own.
     is_ours: bool,
-    log: &Path,
-) -> Result<String, String> {
-    let workspace = &build.workspace;
-    let mut arguments: Vec<String> = ["clippy", "--all-targets", "--message-format=json"]
-        .into_iter()
-        .chain(workspace.locking().iter().copied())
-        .map(str::to_owned)
-        .collect();
-    if whole {
-        arguments.extend(workspace.scope().iter().map(|&scope| scope.to_owned()));
-    } else {
-        for package in packages {
-            arguments.extend(["-p".to_owned(), package.name.clone()]);
+}
+
+/// What Clippy printed, and whether it succeeded.
+struct Ran {
+    stdout: String,
+    ok: bool,
+}
+
+impl Run<'_> {
+    /// What it finds outside the folders in `ignore`. What stops cargo in one of those hides
+    /// what depends on it, so then it runs again with no lint above a warning.
+    fn findings(&self, ignored: &[String], log: &Path) -> Result<Vec<Located>, String> {
+        let is_left_out = |file: &str| {
+            let path = self.build.workspace.root.join(file);
+            let path = self.project.relative(&path);
+            path.is_some_and(|path| crate::config::is_in(ignored, &path))
+        };
+        let attempt = |is_capped: bool| {
+            let ran = self.clippy(is_capped, log)?;
+            let all = parse(&ran.stdout, self.lints, |manifest| {
+                is_member(self.build, manifest)
+            });
+            let count = all.len();
+            let mut kept = all;
+            kept.retain(|(file, _)| !is_left_out(file));
+            let is_cut_short = !ran.ok && kept.len() < count;
+            Ok::<_, String>((kept, is_cut_short))
+        };
+        let (kept, is_cut_short) = attempt(false)?;
+        if !is_cut_short {
+            return Ok(kept);
         }
-    }
-    if is_ours {
-        arguments.push("--".to_owned());
-        arguments.extend(flags(lints));
-    }
-    let shown: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    // With no flags of guardian's, this is the project's own `cargo clippy`, so it builds where
-    // the project's tests do, and its Clippy output is already there. guardian's flags would
-    // rebuild that output, so those runs build in `.guardian/`.
-    let target = if is_ours {
-        Some(build.place.lint_target.as_path())
-    } else {
-        build.place.test_target.as_deref()
-    };
-    let mut command = build.command(target, &shown);
-    if is_ours && !has_own_config(&workspace.root) {
-        let directory = project.root.join(CONFIG_DIRECTORY);
-        write_config(&directory, lints)?;
-        command.env("CLIPPY_CONF_DIR", &directory);
-    }
-    let ended = crate::process::run_logged(&mut command, log, crate::process::idle_limit());
-    let output = std::fs::read_to_string(log).unwrap_or_default();
-    let ok = match ended {
-        crate::process::Ended::Exited(status) => status.success(),
-        crate::process::Ended::Silent(idle) => {
+        let (kept_again, is_still_cut_short) = attempt(true)?;
+        if is_still_cut_short && kept_again.is_empty() {
             return Err(format!(
-                "cargo clippy printed nothing for {} minute(s), and was stopped",
-                idle.as_secs() / 60
+                "code in a folder in `ignore` doesn't compile, so Clippy can't check what depends \
+                 on it; see {}",
+                log.display()
             ));
         }
-        crate::process::Ended::NotRun(error) => return Err(format!("cargo clippy: {error}")),
-    };
-    if !ok && parse(&output, lints, |_| true).is_empty() {
-        let tail: Vec<&str> = output.lines().rev().take(20).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        return Err(format!("cargo clippy failed:\n{}", tail.join("\n")));
+        Ok(kept_again)
     }
-    Ok(output)
+
+    fn arguments(&self, is_capped: bool) -> Vec<String> {
+        assert!(!self.packages.is_empty(), "there is something to lint");
+        let workspace = &self.build.workspace;
+        let mut arguments: Vec<String> = ["clippy", "--all-targets", "--message-format=json"]
+            .into_iter()
+            .chain(workspace.locking().iter().copied())
+            .map(str::to_owned)
+            .collect();
+        if self.packages.len() == workspace.packages.len() {
+            arguments.extend(workspace.scope().iter().map(|&scope| scope.to_owned()));
+        } else {
+            for package in self.packages {
+                arguments.extend(["-p".to_owned(), package.name.clone()]);
+            }
+        }
+        if self.is_ours || is_capped {
+            arguments.push("--".to_owned());
+        }
+        if self.is_ours {
+            arguments.extend(flags(self.lints));
+        }
+        if is_capped {
+            arguments.extend(["--cap-lints".to_owned(), "warn".to_owned()]);
+        }
+        arguments
+    }
+
+    /// One run, whose whole output goes to `log`. An error means Clippy itself couldn't run.
+    fn clippy(&self, is_capped: bool, log: &Path) -> Result<Ran, String> {
+        let place = &self.build.place;
+        let arguments = self.arguments(is_capped);
+        let shown: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        // With no flags of guardian's, this is the project's own `cargo clippy`, so it builds
+        // where the project's tests do, and its Clippy output is already there. guardian's flags
+        // would rebuild that output, so those runs build in `.guardian/`.
+        let target = if self.is_ours || is_capped {
+            Some(place.lint_target.as_path())
+        } else {
+            place.test_target.as_deref()
+        };
+        let mut command = self.build.command(target, &shown);
+        if self.is_ours && !has_own_config(&self.build.workspace.root) {
+            let directory = self.project.root.join(CONFIG_DIRECTORY);
+            write_config(&directory, self.lints)?;
+            command.env("CLIPPY_CONF_DIR", &directory);
+        }
+        let ended = crate::process::run_logged(&mut command, log, crate::process::idle_limit());
+        let stdout = std::fs::read_to_string(log).unwrap_or_default();
+        let ok = match ended {
+            crate::process::Ended::Exited(status) => status.success(),
+            crate::process::Ended::Silent(idle) => {
+                return Err(format!(
+                    "cargo clippy printed nothing for {} minute(s), and was stopped",
+                    idle.as_secs() / 60
+                ));
+            }
+            crate::process::Ended::NotRun(error) => return Err(format!("cargo clippy: {error}")),
+        };
+        if !ok && parse(&stdout, self.lints, |_| true).is_empty() {
+            let tail: Vec<&str> = stdout.lines().rev().take(20).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            return Err(format!("cargo clippy failed:\n{}", tail.join("\n")));
+        }
+        Ok(Ran { stdout, ok })
+    }
 }
 
 /// Whether `manifest`, an absolute path from Clippy's output, is one of the workspace's own

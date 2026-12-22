@@ -64,6 +64,13 @@ pub fn ignored(directory: &Path) -> Result<Vec<String>, String> {
     })
 }
 
+/// Whether the root-relative `path` is in one of these folders, as `ignored` gives them.
+pub fn is_in(folders: &[String], path: &str) -> bool {
+    folders
+        .iter()
+        .any(|folder| path.starts_with(folder.as_str()))
+}
+
 /// What the nearest `guardian.toml` at or above `build_root` has under `[section]` with this name.
 pub fn nearest(
     build_root: &Path,
