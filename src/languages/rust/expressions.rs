@@ -143,11 +143,15 @@ pub fn has_proof_comment(lines: &[&str], line: u32, words_min: usize) -> bool {
 }
 
 /// R5: why an assertion can't fail, or `None`. Catches the obvious cases only: `true`,
-/// both sides the same, `|| true`, and a length compared `>= 0`.
+/// both sides the same, only literals, `|| true`, and a length compared `>= 0`.
 pub fn tautology(name: &str, arguments: &Arguments) -> Option<&'static str> {
-    if name.ends_with("_eq") {
+    if name.ends_with("_eq") || name.ends_with("_ne") {
         let (left, right) = (arguments.first()?, arguments.get(1)?);
-        return same_tokens(left, right).then_some("both sides are the same expression");
+        if is_fixed(left) && is_fixed(right) {
+            return Some("it compares only literals");
+        }
+        let is_same = name.ends_with("_eq") && same_tokens(left, right);
+        return is_same.then_some("both sides are the same expression");
     }
     let mut condition = arguments.first()?;
     if let Expr::Paren(inner) = condition {
@@ -159,9 +163,8 @@ pub fn tautology(name: &str, arguments: &Arguments) -> Option<&'static str> {
     let Expr::Binary(binary) = condition else {
         return None;
     };
-    let is_literal = |side: &Expr| matches!(side, Expr::Lit(_));
-    if is_literal(&binary.left) && is_literal(&binary.right) {
-        return Some("it compares two literals");
+    if is_fixed(&binary.left) && is_fixed(&binary.right) {
+        return Some("it compares only literals");
     }
     let is_or = matches!(binary.op, syn::BinOp::Or(_));
     let is_reflexive = matches!(
@@ -178,6 +181,33 @@ pub fn tautology(name: &str, arguments: &Arguments) -> Option<&'static str> {
     let is_length_at_least_zero = is_zero(&binary.right) && is_len_call(&binary.left);
     (is_at_least && is_length_at_least_zero).then_some("a length is never negative")
 }
+
+/// Whether an expression is made of literals only, as `1 + 1` is.
+fn is_fixed(expr: &Expr) -> bool {
+    let mut pending = vec![expr];
+    for _ in 0..FIXED_PARTS_MAX {
+        let Some(part) = pending.pop() else {
+            return true;
+        };
+        if let Expr::Binary(both) = part {
+            pending.extend([both.left.as_ref(), both.right.as_ref()]);
+        } else if let Expr::Paren(inner) = part {
+            pending.push(&inner.expr);
+        } else if let Expr::Unary(inner) = part {
+            pending.push(&inner.expr);
+        } else if !matches!(part, Expr::Lit(_)) {
+            return false;
+        }
+    }
+    assert!(
+        pending.len() <= FIXED_PARTS_MAX + 1,
+        "each adds one at most"
+    );
+    false // Longer than any real expression: something in it may vary.
+}
+
+/// More parts than any real sum of literals has.
+const FIXED_PARTS_MAX: usize = 10_000;
 
 /// A macro's arguments, as an expression list.
 pub type Arguments = Punctuated<Expr, syn::Token![,]>;

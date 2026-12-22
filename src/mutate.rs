@@ -162,6 +162,9 @@ impl Target {
     }
 }
 
+/// Why there is nothing to say of the mutants when the unchanged tests ran none.
+pub const NO_TESTS: &str = "no test ran, so nothing can notice a change; write a test first";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Caught,
@@ -273,8 +276,10 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     };
     let (mut paths, names_a_file) = named_paths(&project, &cwd, &options.paths)?;
     if options.paths.is_empty() {
-        let changed = changed.as_ref().ok_or(USAGE)?;
-        paths = changed_paths(&project, changed)?;
+        paths = match &changed {
+            Some(changed) => changed_paths(&project, changed)?,
+            None => project.sources(&[".".to_owned()])?,
+        };
     }
     let language = languages::language_for(&project, &build_root, languages::Step::Mutation)?;
     let mut targets = targets(&project, &build_root, language, &paths, changed.as_ref())?;

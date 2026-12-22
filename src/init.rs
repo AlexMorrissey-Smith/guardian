@@ -17,7 +17,7 @@ use crate::languages::rust::clippy;
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const ZIG_BUILD: &str = include_str!("../templates/zig/build.zig");
 const ZIG_MAIN: &str = include_str!("../templates/zig/src/main.zig");
@@ -28,13 +28,14 @@ const RUST_LIB: &str = include_str!("../templates/rust/src/lib.rs");
 const RUST_NO_ALLOC: &str = include_str!("../templates/rust/tests/no_alloc.rs");
 const RUST_FMT: &str = include_str!("../templates/rust/rustfmt.toml");
 const RUST_GITIGNORE: &str = include_str!("../templates/rust/gitignore");
-/// One hook for every language, with its formatter on the `FORMAT` line.
+/// One hook for every language.
 const PRE_COMMIT: &str = include_str!("../templates/githooks/pre-commit");
 const CLAUDE: &str = include_str!("../templates/CLAUDE.md");
 const EXCEPTIONS_FILE: &str = crate::approved::FILE_DEFAULT;
 const EXCEPTIONS: &str = include_str!("../templates/exceptions.md");
 const RUST_EXCEPTIONS: &str = include_str!("../templates/rust/exceptions.md");
-const ZIG_FORMAT: &str = "zig fmt --check src build.zig build.zig.zon";
+/// What an existing hook needs for the formatting; one from an earlier guardian has the last two.
+const FORMAT_COMMANDS: [&str; 3] = ["guardian format", "zig fmt --check", "cargo fmt"];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Options {
@@ -72,10 +73,6 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
     if options.git {
         set_up_git(language, directory)?;
     }
-    eprintln!(
-        "guardian: project `{name}` ready in {}",
-        directory.display()
-    );
     if !crate::hook::installed() {
         eprintln!(
             "guardian: the Claude Code hooks aren't installed for you yet: run `guardian hooks \
@@ -83,21 +80,47 @@ pub fn command(registry: &Registry, arguments: &[String]) -> Result<ExitCode, St
         );
     }
     if options.check {
-        let argv: Vec<&str> = match language {
-            Language::Zig => vec!["zig", "build", "test"],
-            Language::Rust => vec!["cargo", "test", "--quiet"],
-        };
-        let shown = argv.join(" ");
-        eprintln!("guardian: {shown}");
-        let passed = Command::new(argv[0])
-            .args(&argv[1..])
-            .current_dir(directory)
-            .status();
-        if !passed.is_ok_and(|status| status.success()) {
-            return Err(format!("{shown} failed; see above"));
-        }
+        run_tests(language, directory)?;
     }
+    eprintln!(
+        "guardian: project `{name}` set up in {}",
+        directory.display()
+    );
     Ok(ExitCode::SUCCESS)
+}
+
+/// Runs the project's tests as it stands, and says so if there are none.
+fn run_tests(language: Language, directory: &Path) -> Result<(), String> {
+    let argv: Vec<&str> = match language {
+        Language::Zig => vec!["zig", "build", "test"],
+        Language::Rust => vec!["cargo", "test", "--quiet"],
+    };
+    let shown = argv.join(" ");
+    eprintln!("guardian: {shown}");
+    let mut command = Command::new(argv[0]);
+    command.args(&argv[1..]).current_dir(directory);
+    let ran = command.stderr(Stdio::inherit()).output();
+    let ran = ran.map_err(|error| format!("{shown}: {error}"))?;
+    let printed = String::from_utf8_lossy(&ran.stdout);
+    eprint!("{printed}");
+    if !ran.status.success() {
+        return Err(format!("{shown} failed; see above"));
+    }
+    if has_no_tests(&printed) {
+        eprintln!(
+            "guardian: no test ran. `guardian check` fails until one does, or {} says \
+             `no_tests = true`",
+            crate::config::FILE
+        );
+    }
+    Ok(())
+}
+
+/// Whether `cargo test` printed that each of its programs has no test. Zig prints no count.
+fn has_no_tests(printed: &str) -> bool {
+    let counts = printed.lines().filter(|line| line.starts_with("running "));
+    let counts: Vec<&str> = counts.collect();
+    !counts.is_empty() && counts.iter().all(|&line| line == "running 0 tests")
 }
 
 /// The list of approved exceptions that a new project starts with: its template's own.
@@ -161,13 +184,7 @@ fn scaffold_zig(registry: &Registry, directory: &Path) -> Result<String, String>
     if !had_root && !had_main {
         write(directory, "src/main.zig", ZIG_MAIN, false)?;
     }
-    write_shared(
-        registry,
-        Language::Zig,
-        directory,
-        ZIG_GITIGNORE,
-        ZIG_FORMAT,
-    )?;
+    write_shared(registry, Language::Zig, directory, ZIG_GITIGNORE)?;
     Ok(name)
 }
 
@@ -225,12 +242,7 @@ fn scaffold_rust(registry: &Registry, directory: &Path) -> Result<String, String
         &clippy::config_text(lints)?,
         false,
     )?;
-    let format = if is_workspace {
-        "cargo fmt --all --check"
-    } else {
-        "cargo fmt --check"
-    };
-    write_shared(registry, Language::Rust, directory, RUST_GITIGNORE, format)?;
+    write_shared(registry, Language::Rust, directory, RUST_GITIGNORE)?;
     Ok(name)
 }
 
@@ -268,22 +280,20 @@ fn opt_in(language: Language, directory: &Path) -> Result<(), String> {
     );
     write(directory, crate::config::FILE, &text, false)?;
     eprintln!(
-        "guardian: wrote {} so guardian checks {name}{}",
+        "guardian: {} has guardian check {name}{}",
         crate::config::FILE,
         if chosen.is_empty() { "" } else { " too" }
     );
     Ok(())
 }
 
-/// The files every project gets: the rules, CLAUDE.md, .gitignore and the pre-commit hook,
-/// which runs `format`. A hook that is there already is kept; if it lacks `format`, guardian
-/// says to add it.
+/// The files every project gets: the rules, CLAUDE.md, .gitignore and the pre-commit hook. A
+/// hook that is there already is kept; if it checks no formatting, guardian says to add that.
 fn write_shared(
     registry: &Registry,
     language: Language,
     directory: &Path,
     gitignore: &str,
-    format: &str,
 ) -> Result<(), String> {
     let rules = agents::render(registry, language).map_err(|error| error.to_string())?;
     write(directory, "AGENTS.md", &rules, false)?;
@@ -292,12 +302,14 @@ fn write_shared(
     add_ignores(directory, gitignore)?;
     let hook = directory.join(".githooks/pre-commit");
     if let Ok(existing) = std::fs::read_to_string(&hook)
-        && !existing.contains(format)
+        && !FORMAT_COMMANDS
+            .iter()
+            .any(|format| existing.contains(format))
     {
+        let format = FORMAT_COMMANDS[0];
         eprintln!("guardian: add `{format}` to your .githooks/pre-commit");
     }
-    let pre_commit = PRE_COMMIT.replace("FORMAT\n", &format!("{format}\n"));
-    write(directory, ".githooks/pre-commit", &pre_commit, false)?;
+    write(directory, ".githooks/pre-commit", PRE_COMMIT, false)?;
     make_executable(&hook)
 }
 
@@ -388,7 +400,9 @@ fn write(directory: &Path, relative: &str, contents: &str, replace: bool) -> Res
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("{}: {error}", parent.display()))?;
     }
-    std::fs::write(&path, contents).map_err(|error| format!("{}: {error}", path.display()))
+    std::fs::write(&path, contents).map_err(|error| format!("{}: {error}", path.display()))?;
+    eprintln!("guardian: wrote {relative}");
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -510,14 +524,17 @@ mod tests {
         assert_eq!(width, Some(i64::from(registry.limits.tab_columns)));
     }
 
-    /// Zig's hook is what it was before the template was shared.
     #[test]
-    fn the_zig_hook_formats_with_zig() {
-        let hook = PRE_COMMIT.replace("FORMAT\n", &format!("{ZIG_FORMAT}\n"));
-        assert!(hook.ends_with(
-            "zig fmt --check src build.zig build.zig.zon\nguardian lint --changed=HEAD\n"
-        ));
-        assert!(!PRE_COMMIT.replace("FORMAT\n", "").contains("FORMAT"));
+    fn the_hook_checks_formatting_then_the_rules() {
+        assert!(PRE_COMMIT.ends_with("\nguardian format\nguardian lint --changed=HEAD\n"));
+        assert!(PRE_COMMIT.contains(FORMAT_COMMANDS[0]));
+    }
+
+    #[test]
+    fn a_run_of_no_tests_is_told_from_one_of_some() {
+        assert!(has_no_tests("\nrunning 0 tests\n\nrunning 0 tests\n"));
+        assert!(!has_no_tests("\nrunning 0 tests\n\nrunning 1 test\n"));
+        assert!(!has_no_tests(""), "Zig says nothing");
     }
 
     #[test]

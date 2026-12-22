@@ -108,6 +108,36 @@ pub fn is_test_code(attrs: &[Attribute]) -> bool {
     })
 }
 
+/// Whether these attributes make a function a benchmark, `#[bench]` or another crate's.
+/// Only a harness runs it, so it is no more product code than a test is.
+pub fn is_benchmark(attrs: &[Attribute]) -> bool {
+    let mut names = attrs.iter().filter_map(|attr| attr.path().segments.last());
+    names.any(|last| last.ident == "bench")
+}
+
+/// The fields of each struct whose type holds memory of its own, as `(struct, field)`. A clone
+/// of one allocates (R3). A clone of an `Rc` or `Arc` only counts.
+#[derive(Debug, Default)]
+struct Owned {
+    fields: BTreeSet<(String, String)>,
+}
+
+impl<'ast> Visit<'ast> for Owned {
+    fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+        for field in &node.fields {
+            let (Some(name), Type::Path(path)) = (&field.ident, &field.ty) else {
+                continue;
+            };
+            let last = path.path.segments.last().map(|last| last.ident.to_string());
+            let last = last.unwrap_or_default();
+            if ALLOCATING_TYPES.contains(&last.as_str()) && last != "Rc" && last != "Arc" {
+                self.fields
+                    .insert((node.ident.to_string(), name.to_string()));
+            }
+        }
+    }
+}
+
 /// A function being visited. Functions nest, so the visitor keeps a stack of these.
 #[derive(Debug, Default)]
 struct Frame {
@@ -153,6 +183,8 @@ pub struct Visitor {
     module_path: Vec<String>,
     /// The types of the `impl` blocks around the current item, innermost last.
     impl_types: Vec<String>,
+    /// What this file's structs own, found before the walk: a struct can follow its `impl`.
+    owned: Owned,
     /// `unreachable!` calls outside tests whose message is too short to be a proof.
     /// A comment on the line or above may still give the proof; `checks::check` looks.
     unproven_unreachable: Vec<Place>,
@@ -179,10 +211,13 @@ pub struct Seen {
 }
 
 impl Visitor {
-    pub fn new(is_test_file: bool, settings: Settings) -> Visitor {
+    pub fn new(file: &syn::File, is_test_file: bool, settings: Settings) -> Visitor {
+        let mut owned = Owned::default();
+        owned.visit_file(file);
         Visitor {
             is_test_file,
             settings,
+            owned,
             ..Visitor::default()
         }
     }
@@ -237,7 +272,7 @@ impl Visitor {
     ) {
         let place = place_of(signature.fn_token.span);
         let name = signature.ident.to_string();
-        let is_test = self.in_test() || is_test_code(attrs);
+        let is_test = self.in_test() || is_test_code(attrs) || is_benchmark(attrs);
         for attr in attrs {
             let attr_words = words(attr.path());
             if attr_words.iter().any(|word| word.starts_with("proc_macro")) {
@@ -480,6 +515,30 @@ impl Visitor {
         }
         let message = format!("`{what}` allocates outside new/init; reserve it in setup");
         self.report(place, Check::R3, message);
+    }
+
+    /// R3 for `self.cells.clone()`, where the struct is in this file and its field a `Vec`, say.
+    /// A type's own `clone` is what its callers answer for.
+    fn check_clone(&mut self, node: &syn::ExprMethodCall) {
+        let Expr::Field(field) = node.receiver.as_ref() else {
+            return;
+        };
+        let syn::Member::Named(name) = &field.member else {
+            return;
+        };
+        let is_self = matches!(field.base.as_ref(), Expr::Path(base) if base.path.is_ident("self"));
+        let is_own = self
+            .frames
+            .last()
+            .is_some_and(|frame| frame.name == "clone");
+        let Some(impl_type) = self.impl_types.last().filter(|_| is_self && !is_own) else {
+            return;
+        };
+        let key = (impl_type.clone(), name.to_string());
+        if node.method == "clone" && self.owned.fields.contains(&key) {
+            let what = format!("self.{name}.clone()");
+            self.check_allocation(place_of(node.method.span()), &what);
+        }
     }
 
     /// R2 and R3 for a call like `Vec::with_capacity(n)` or `mpsc::channel()`.
@@ -800,6 +859,7 @@ impl<'ast> Visit<'ast> for Visitor {
         if ALLOCATING_METHODS.contains(&method.as_str()) {
             self.check_allocation(place_of(node.method.span()), &format!(".{method}()"));
         }
+        self.check_clone(node);
         if method == "expect"
             && !self.in_test()
             && let Some(Expr::Lit(literal)) = node.args.first()

@@ -104,9 +104,63 @@ pub fn failures(output: &str) -> Option<String> {
     Some(filter)
 }
 
+/// Whether the output of a passing `cargo nextest run` or `cargo test` shows that no test ran.
+/// A target with `harness = false` prints no count, but cargo names it, so it counts as one.
+pub fn ran_nothing(output: &str) -> bool {
+    let mut count_named = 0;
+    let mut count_counted = 0;
+    for line in output.lines() {
+        let line = line.trim();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // Nextest: `Summary [   0.000s] 0 tests run: 0 passed, 5 skipped`.
+        if words.first() == Some(&"Summary") {
+            let run = words.iter().position(|&word| word == "run:");
+            let count = run.and_then(|at| words.get(at.checked_sub(2)?));
+            return count == Some(&"0");
+        }
+        count_named += usize::from(words.len() > 1 && matches!(words[0], "Running" | "Doc-tests"));
+        match words[..] {
+            ["running", "0", "tests"] => count_counted += 1,
+            ["running", _, "test" | "tests"] => return false,
+            _ => {}
+        }
+    }
+    let line_count = output.lines().count();
+    assert!(count_named <= line_count);
+    assert!(count_counted <= line_count);
+    // Nextest without its summary says nothing either way.
+    count_named <= count_counted && !output.contains("Nextest run ID")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zero tests are told from some in what cargo and nextest print, and a target with a harness
+    /// of its own counts as one.
+    #[test]
+    fn no_tests_are_told_from_some() {
+        let nextest = |count: &str| {
+            format!(" Nextest run ID a\n  Summary [ 0.000s] {count} run: 0 passed, 5 skipped\n")
+        };
+        assert!(ran_nothing(&nextest("0 tests")));
+        assert!(!ran_nothing(&nextest("1 test")));
+        assert!(!ran_nothing(&nextest("10 tests")));
+        assert!(!ran_nothing(" Nextest run ID a\n"), "it doesn't say");
+        let none = "     Running unittests src/lib.rs (a)\n\nrunning 0 tests\n\n";
+        let doctests = "   Doc-tests a\n\nrunning 0 tests\n\n";
+        assert!(ran_nothing(&[none, doctests].concat()));
+        assert!(!ran_nothing(
+            &[none, "   Doc-tests a\n\nrunning 1 test\n"].concat()
+        ));
+        assert!(!ran_nothing(
+            &[none, "     Running tests/own.rs (b)\n"].concat()
+        ));
+        assert!(
+            ran_nothing("    Finished `test` profile\n"),
+            "no target has any"
+        );
+    }
 
     #[test]
     fn versions_and_packages_are_written_as_nextest_does() {

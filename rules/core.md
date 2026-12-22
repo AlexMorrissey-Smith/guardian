@@ -94,8 +94,8 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 **Why:** an assertion turns a hidden bug into a crash where things first went wrong.
 
-- **Each function over {{function_lines_trivial}} lines asserts something that could be false** about its arguments, result or state. Each file averages {{assertions_per_function_min}} or more per non-test function.
-- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
+- **Each function over {{function_lines_trivial}} lines of code, without comments and blank lines, asserts something that could be false** about its arguments, result or state. Each file averages {{assertions_per_function_min}} or more per non-test function.
+- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, or sums of them, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
 - Assert what must be true and what must never happen. Check important properties twice: before writing a record and after reading it back.
 - Write implications as one-line ifs: `if (is_leader) assert(term > 0);`. Assert relationships between constants at compile time. <!-- detail -->
 - No side effects in assertions.

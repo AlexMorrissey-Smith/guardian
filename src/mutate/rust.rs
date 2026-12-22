@@ -22,7 +22,7 @@ use super::{
 };
 use crate::languages;
 use crate::languages::rust::cargo::{self, Package, Workspace};
-use crate::languages::rust::{BUILD_FILE, inputs, mutants, programs};
+use crate::languages::rust::{BUILD_FILE, inputs, mutants, nextest, programs};
 use crate::process::Ended;
 use crate::progress;
 use crate::project::Project;
@@ -267,6 +267,8 @@ struct Tests {
     run: Vec<String>,
     /// How long `run` may take.
     limit: Duration,
+    /// There is no test in it, so no mutant of the package can be caught.
+    is_empty: bool,
 }
 
 struct Engine<'a> {
@@ -308,7 +310,38 @@ impl Engine<'_> {
         }
         // Only now does the first copy get its own build: the cache holds no mutant's.
         clone_cache(&cache, &languages::copy_cache(LANGUAGE, &first[0]));
-        let decided = combined::run(self, targets, jobs, &tests, workers, recorder);
+        let is_tested = |place: &usize| !tests[self.packages[jobs[*place].0].as_str()].is_empty;
+        let (tested, untested): (Vec<usize>, Vec<usize>) = (0..jobs.len()).partition(is_tested);
+        if tested.is_empty() {
+            return Err(super::NO_TESTS.to_owned());
+        }
+        let left: Vec<(usize, usize)> = tested.iter().map(|&place| jobs[place]).collect();
+        let found = self.run_tested(targets, &left, &tests, first, workers, recorder)?;
+        let found = found.into_iter().map(|(at, verdict)| (tested[at], verdict));
+        let mut verdicts: Vec<(usize, Verdict)> = found.collect();
+        for place in untested {
+            let (file, mutant) = jobs[place];
+            let verdict = Verdict::of(Outcome::NoCoverage);
+            recorder.found(&targets[file], &targets[file].mutants[mutant], &verdict);
+            verdicts.push((place, verdict));
+        }
+        assert_eq!(verdicts.len(), jobs.len());
+        Ok(verdicts)
+    }
+
+    /// Tests each job of a package that has tests. The `first` copy has its own build.
+    fn run_tested(
+        &self,
+        targets: &[Target],
+        jobs: &[(usize, usize)],
+        tests: &BTreeMap<&str, Tests>,
+        first: Vec<PathBuf>,
+        workers: usize,
+        recorder: &Recorder<'_>,
+    ) -> Result<Vec<(usize, Verdict)>, String> {
+        assert_ne!(jobs, []);
+        let workers = workers.clamp(1, jobs.len());
+        let decided = combined::run(self, targets, jobs, tests, workers, recorder);
         assert_eq!(decided.len(), jobs.len());
         // Each job left to build by itself, by its place in `jobs`.
         let places: Vec<usize> = (0..jobs.len())
@@ -328,8 +361,7 @@ impl Engine<'_> {
         copies.extend(self.copies(1..workers)?);
         self.share_lock_file(&copies)?;
         assert_eq!(copies.len(), workers);
-        assert!(tests.len() <= jobs.len());
-        let alone = self.test_each(targets, &left, &tests, &copies, recorder);
+        let alone = self.test_each(targets, &left, tests, &copies, recorder);
         verdicts.extend(
             alone
                 .into_iter()
@@ -462,6 +494,7 @@ impl Engine<'_> {
                 build: None,
                 run: command.clone(),
                 limit: COMMAND_MIN,
+                is_empty: false,
             };
         }
         let mut run: Vec<String> = ["cargo", "test", "-p", package].map(str::to_owned).to_vec();
@@ -472,6 +505,7 @@ impl Engine<'_> {
             build: Some(build),
             run,
             limit: TESTS_MIN,
+            is_empty: false,
         }
     }
 
@@ -496,6 +530,10 @@ impl Engine<'_> {
         } else {
             (took * COMMAND_FACTOR).max(COMMAND_MIN)
         };
+        if tests.build.is_some() {
+            let output = std::fs::read_to_string(self.build_root.join(BASELINE_LOG));
+            tests.is_empty = output.is_ok_and(|output| nextest::ran_nothing(&output));
+        }
         assert!(tests.limit >= TESTS_MIN);
         Ok(tests)
     }

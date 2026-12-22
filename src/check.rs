@@ -19,6 +19,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
+pub mod format;
 mod kept;
 mod mutants;
 mod rust;
@@ -290,7 +291,10 @@ impl Checked<'_> {
     fn lint_build(&self) -> (bool, String) {
         let mut lints = String::new();
         let passed = match &self.rust {
-            Some(Ok((build, _))) => rust::lints(self.registry, self.project, build, "", &mut lints),
+            Some(Ok((build, _))) => {
+                let (registry, project) = (self.registry, self.project);
+                rust::lints(registry, project, build, self.base, "", &mut lints)
+            }
             // The tests said why there is no build.
             Some(Err(_)) | None => true,
         };
@@ -371,7 +375,10 @@ fn run_tests(
             steps.push_str("test: skipped: no build.zig, src/root.zig or src/main.zig\n");
             true
         }
-        (Some(Language::Zig), _) => run_zig_tests(root, "", steps),
+        (Some(Language::Zig), _) => {
+            let passed = run_zig_tests(root, "", steps);
+            passed && (zig::has_tests(project, root) || may_have_no_tests(project, "test", steps))
+        }
         (Some(Language::Rust), Some(Ok((build, kept)))) => {
             rust::tests(project, build, kept, "", steps)
         }
@@ -385,6 +392,26 @@ fn run_tests(
             false
         }
     }
+}
+
+/// Whether a project where no test ran says that this is meant. If not, that is a step that fails:
+/// a check that tested nothing is no pass.
+fn may_have_no_tests(project: &Project, name: &str, steps: &mut String) -> bool {
+    let is_meant = crate::config::expects_no_tests(&project.root);
+    if is_meant == Ok(true) {
+        return true;
+    }
+    let reason = is_meant.err().unwrap_or_else(|| {
+        format!(
+            "no test ran, so nothing was tested. A test for another target, such as wasm, doesn't \
+             run here. Write one that does, or put `no_tests = true` in {}",
+            crate::config::FILE
+        )
+    });
+    eprintln!("guardian: {reason}");
+    append(steps, format_args!("{name}: fail: {reason}\n"));
+    assert!(steps.ends_with('\n'));
+    false
 }
 
 fn run_zig_tests(root: &Path, label: &str, steps: &mut String) -> bool {
@@ -436,20 +463,16 @@ fn log_name(name: &str) -> String {
         .collect()
 }
 
-/// The builds other than the main one that hold files changed since `base`, in the
-/// project's languages, one after another. Each gets its tests, and Rust's its lints too; the
-/// call graph, mutation testing and fuzzing are for the main build only. Passes when all do.
-fn other_builds(
-    checked: &Checked<'_>,
+/// The builds other than `main` that hold files changed since `base`, in the project's languages.
+fn changed_builds(
+    project: &Project,
+    base: &str,
     wanted: &[Language],
-    steps: &mut String,
-) -> Result<bool, String> {
-    let project = checked.project;
-    let changed = git::changed(&project.root, checked.base, &[".".to_owned()])?;
+    main: Option<(&Path, Language)>,
+) -> Result<Vec<(std::path::PathBuf, Language)>, String> {
+    let changed = git::changed(&project.root, base, &[".".to_owned()])?;
     let mut keys = BuildKeys::default();
-    let main = checked
-        .language
-        .map(|language| keys.of(checked.build_root, language));
+    let main = main.map(|(root, language)| keys.of(root, language));
     let mut builds: Vec<(std::path::PathBuf, Language)> = Vec::new();
     for path in changed.keys() {
         let Some(language) = languages::detect(path).filter(|found| wanted.contains(found)) else {
@@ -471,6 +494,23 @@ fn other_builds(
             builds.push(key);
         }
     }
+    assert!(builds.len() <= changed.len(), "each holds a changed file");
+    assert!(main.is_none_or(|main| !builds.contains(&main)));
+    Ok(builds)
+}
+
+/// Each build other than the main one that holds changed files, one after another. Each gets
+/// its tests, and Rust's its lints too; the call graph, mutation testing and fuzzing are for the
+/// main build only. Passes when all do.
+fn other_builds(
+    checked: &Checked<'_>,
+    wanted: &[Language],
+    steps: &mut String,
+) -> Result<bool, String> {
+    let project = checked.project;
+    let main = checked.language;
+    let main = main.map(|language| (checked.build_root, language));
+    let builds = changed_builds(project, checked.base, wanted, main)?;
     let mut passed = true;
     for (root, language) in builds {
         let label = project
@@ -481,7 +521,8 @@ fn other_builds(
             Language::Rust => match checked.read_rust(&root) {
                 Ok((build, kept)) => {
                     let tested = rust::tests(project, &build, &kept, &label, steps);
-                    rust::lints(checked.registry, project, &build, &label, steps) && tested
+                    let (registry, base) = (checked.registry, checked.base);
+                    rust::lints(registry, project, &build, base, &label, steps) && tested
                 }
                 Err(reason) => {
                     append(

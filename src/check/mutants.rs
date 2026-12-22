@@ -67,11 +67,7 @@ pub fn run(
     });
     let (summary, files, score) = match judged {
         Ok(judged) => judged,
-        Err(reason) => {
-            append(steps, format_args!("mutate: fail: {reason}\n"));
-            eprintln!("guardian: mutate: {reason}");
-            return Ok(Mutated::Failed);
-        }
+        Err(reason) => return not_run(&reason, project, steps),
     };
     let rendered = report::render(registry, &files, Show::Suggestions, None);
     let (mutated, line) = verdict(score, config::mutation_score_min(build_root)?);
@@ -84,6 +80,19 @@ pub fn run(
     steps.push_str(&detail);
     eprint!("{detail}");
     Ok(mutated)
+}
+
+/// What a run that couldn't be made counts for: nothing, in a project that says it has no tests.
+fn not_run(reason: &str, project: &Project, steps: &mut String) -> Result<Mutated, String> {
+    assert_ne!(reason, "", "it says why");
+    if reason == mutate::NO_TESTS && crate::config::expects_no_tests(&project.root)? {
+        let is_meant = "guardian.toml says that there may be no tests";
+        return Ok(skipped(is_meant, steps));
+    }
+    append(steps, format_args!("mutate: fail: {reason}\n"));
+    eprintln!("guardian: mutate: {reason}");
+    assert!(steps.ends_with('\n'));
+    Ok(Mutated::Failed)
 }
 
 fn skipped(reason: &str, steps: &mut String) -> Mutated {

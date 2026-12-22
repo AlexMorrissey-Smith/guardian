@@ -21,6 +21,20 @@ use std::process::ExitCode;
 const ROWS_MAX: usize = 20;
 /// Folders are shown this deep, so that `crates/app/src/deep` counts under `crates/app`.
 const FOLDER_DEPTH: usize = 2;
+/// Languages a project can have beside those guardian checks, by their files' extensions.
+const OTHER_LANGUAGES: [(&str, &[&str]); 11] = [
+    ("C and C++", &["c", "h", "cc", "cpp", "cxx", "hpp"]),
+    ("C#", &["cs"]),
+    ("Go", &["go"]),
+    ("Java", &["java"]),
+    ("JavaScript", &["js", "jsx", "mjs", "cjs"]),
+    ("Kotlin", &["kt", "kts"]),
+    ("Objective-C", &["m", "mm"]),
+    ("Python", &["py"]),
+    ("Ruby", &["rb"]),
+    ("Swift", &["swift"]),
+    ("TypeScript", &["ts", "tsx", "mts", "cts"]),
+];
 
 /// Files of one kind that aren't checked, and why.
 #[derive(Debug, PartialEq, Eq)]
@@ -41,6 +55,10 @@ struct Scope {
     unreached: Vec<String>,
     checked: Vec<String>,
     left_out: Vec<LeftOut>,
+    /// Checked files that say when they are built, with their `#![cfg(..)]`.
+    conditional: Vec<String>,
+    /// How many files there are in each language that guardian has no rules for.
+    without_rules: Vec<String>,
     base: Option<(Base, usize)>,
     problems: Vec<String>,
 }
@@ -165,6 +183,8 @@ fn find(project: &Project, cwd: &Path) -> Result<Scope, String> {
         builds,
         unbuilt,
         unreached: unreached(project, &checked)?,
+        conditional: conditional(project, &checked),
+        without_rules: without_rules(project)?,
         base: project.git.then(|| {
             let base = check::default_base(&project.root);
             let changed = check::changed_sources(&project.root, &base.commit, &wanted);
@@ -179,6 +199,50 @@ fn find(project: &Project, cwd: &Path) -> Result<Scope, String> {
     scope.problems = problems(project, &main, &scope)?;
     assert!(scope.unreached.len() <= scope.checked.len());
     Ok(scope)
+}
+
+/// The checked Rust files that are built only under a condition of their own, such as another
+/// target: here they can compile to nothing, and then no test in them runs.
+fn conditional(project: &Project, checked: &[String]) -> Vec<String> {
+    assert!(project.root.is_absolute(), "each is read from there");
+    let condition = |path: &String| {
+        if languages::detect(path) != Some(Language::Rust) {
+            return None;
+        }
+        let text = std::fs::read_to_string(project.root.join(path)).ok()?;
+        // Attributes of the file come before its first item.
+        let mut head = text
+            .lines()
+            .take_while(|line| line.is_empty() || line.starts_with("//") || line.starts_with("#!"));
+        let found = head.find(|line| line.starts_with("#![cfg("))?;
+        Some(format!("{path}: {found}"))
+    };
+    let found: Vec<String> = checked.iter().filter_map(condition).collect();
+    assert!(found.len() <= checked.len());
+    found
+}
+
+/// How many files the project has in each language that guardian has no rules for.
+fn without_rules(project: &Project) -> Result<Vec<String>, String> {
+    let ignored = config::ignored(&project.root)?;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in project.files()? {
+        let extension = Path::new(&path)
+            .extension()
+            .and_then(|found| found.to_str());
+        let known = OTHER_LANGUAGES
+            .iter()
+            .find(|(_, extensions)| extension.is_some_and(|found| extensions.contains(&found)));
+        if let Some((name, _)) = known.filter(|_| !config::is_in(&ignored, &path)) {
+            *counts.entry(name).or_default() += 1;
+        }
+    }
+    assert!(counts.len() <= OTHER_LANGUAGES.len());
+    assert!(counts.values().all(|&count| count > 0));
+    let rows = counts.iter();
+    Ok(rows
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect())
 }
 
 fn chosen_by(project: &Project) -> Result<&'static str, String> {
@@ -395,6 +459,10 @@ fn render(root: &Path, scope: &Scope, shows_files: bool) -> String {
         let left_out = format!("left out: {} file(s), {}", group.paths.len(), group.why);
         list(&mut text, &left_out, &shown(&group.paths), rows_max);
     }
+    let conditional = "built only under a condition, so tests in these may not run here";
+    list(&mut text, conditional, &scope.conditional, rows_max);
+    let without = "not checked: guardian has no rules for these languages (files)";
+    list(&mut text, without, &scope.without_rules, rows_max);
     let unbuilt = "in no build, so only the per-file rules apply";
     list(&mut text, unbuilt, &scope.unbuilt, rows_max);
     let unreached = "never compiled: no build reaches these";
@@ -462,6 +530,41 @@ mod tests {
 
     fn scope_of(dir: &TempDir) -> Scope {
         find(&Project::containing(dir.path()), dir.path()).expect("the project reads")
+    }
+
+    /// A test for another target, and code in a language with no rules, are named: neither is
+    /// checked here.
+    #[test]
+    fn what_cannot_be_checked_here_is_named() {
+        let dir = TempDir::new("scope-unchecked");
+        dir.write(
+            "guardian.toml",
+            "languages = [\"rust\"]\nignore = [\"made\"]\n",
+        );
+        dir.write(
+            "Cargo.toml",
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        );
+        dir.write("src/lib.rs", "//! A.\n\npub mod b;\n#![cfg(late)]\n");
+        dir.write("src/b.rs", "");
+        let web = "//! Web.\n\n#![cfg(target_arch = \"wasm32\")]\n";
+        dir.write("tests/web.rs", web);
+        for path in [
+            "www/a.js",
+            "www/b.mjs",
+            "www/a.ts",
+            "made/a.js",
+            "README.md",
+        ] {
+            dir.write(path, "");
+        }
+        let scope = scope_of(&dir);
+        let named = "tests/web.rs: #![cfg(target_arch = \"wasm32\")]";
+        assert_eq!(scope.conditional, [named]);
+        assert_eq!(scope.without_rules, ["JavaScript 2", "TypeScript 1"]);
+        let text = render(dir.path(), &scope, false);
+        assert!(text.contains("no rules for these languages"), "{text}");
+        assert!(text.contains(named), "{text}");
     }
 
     /// A Zig project with a second build, an ignored folder, stray Rust and an unreached file:

@@ -109,7 +109,7 @@ const _: () = {
 ### R6
 
 - Mutable global state is `static mut`, a `static` holding a `Cell`, `RefCell`, `Mutex`, `RwLock`, `OnceLock`, `LazyLock` or atomic, or `thread_local!`.
-- Don't shadow a name with an unrelated value (Clippy: `shadow_unrelated`). Rebinding to refine the same value (`let input = input.trim();`) is fine.
+- Don't shadow a name with an unrelated value (Clippy: `shadow_unrelated`). Rebinding to refine the same value (`let input = input.trim();`) is fine, and so is a name that is never read (`_guard`).
 - Prefer `pub(crate)` to `pub`.
 
 ### R7
@@ -149,7 +149,7 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ### R10
 
-- `{{check}}` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. Any Clippy warning fails it, wherever it is. <!-- detail -->
+- `{{check}}` runs the tests, doctests included, in `dev`, and in `release-safe` if the project defines it: optimized, with overflow checks and debug assertions on. That profile is what ships. Then `cargo fmt --check` and Clippy, on every package of the workspace. A package with its own `[lints]` keeps its own levels; any other gets guardian's, the same that `guardian init rust` writes. At guardian's levels, a Clippy warning fails it on lines that changed, and `cargo fmt --check` for files that changed; at a package's own, a warning fails it wherever it is. So does code that doesn't compile. With no `rustfmt.toml` in the project, rustfmt's defaults count, not the user's own settings. <!-- detail -->
 - Dead code is a warning, so it fails: every public item is used by a test.
 - **Cargo compiles only the files a target reaches.** A new file needs its `mod`: without it, neither the code nor its tests are built, and the compiler says nothing.
 - Each test can fail for a wrong result: it asserts, unwraps or uses `?`, itself or in a helper. `#[ignore]` says why: `#[ignore = "runs for 20 minutes"]`.
@@ -209,17 +209,17 @@ fn apply(operation: Operation, a: u32, b: u32) -> u32 {
 
 ## Tools
 
-| Command                    | What it does                                                                                       |
-| -------------------------- | -------------------------------------------------------------------------------------------------- |
-| `guardian lint [path...]`  | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`           | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines, call graph, mutants, fuzzing |
-| `guardian mutate [--changed] [file...]` | Mutation testing, in copies of the workspace; `--changed` keeps only changed functions |
-| `guardian fuzz [--runs n]` | The `fuzz_*` tests and cargo-fuzz targets |
-| `guardian report`          | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
-| `guardian baseline`        | Records today's counts in `guardian-baseline.txt`                                                  |
-| `cargo test`               | The project's tests: the fast loop while you work                                                  |
-| `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
-| `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
+| Command                                 | What it does                                                                                                             |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `guardian lint [path...]`               | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines                       |
+| `guardian check`                        | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines, call graph, mutants, fuzzing |
+| `guardian mutate [--changed] [file...]` | Mutation testing, in copies of the workspace; `--changed` keeps only changed functions                                   |
+| `guardian fuzz [--runs n]`              | The `fuzz_*` tests and cargo-fuzz targets                                                                                |
+| `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                                                          |
+| `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                                        |
+| `cargo test`                            | The project's tests: the fast loop while you work                                                                        |
+| `cargo clippy`                          | The checks that need types. Run `cargo clippy --all-targets` as you go                                                   |
+| `cargo +nightly miri test`              | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                                              |
 
 - A test MUST pass in a copy of the workspace with no `.git`, where mutants are tried. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`.
 - The edit hook checks each file as you save it. One that can't be parsed yet gets a note, not a block.

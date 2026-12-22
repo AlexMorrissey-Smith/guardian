@@ -713,9 +713,14 @@ fn is_either_way(syntax: &Syntax<'_>, range: Range, or: usize) -> bool {
 fn comparison_says(syntax: &Syntax<'_>, kind: &str, sides: [Range; 2]) -> Option<&'static str> {
     let [left, right] = sides;
     let text = |index: usize| syntax.tokens[index].text;
-    let is_number = |side: Range| side.first == side.last && syntax.is(side.first, "integer");
+    // `1 + 1` is as fixed as `2`.
+    let is_part = |index: usize| {
+        let token = syntax.tokens[index].kind;
+        matches!(token, "integer" | "+" | "-" | "*" | "/" | "(" | ")")
+    };
+    let is_number = |side: Range| (side.first..=side.last).all(is_part);
     if is_number(left) && is_number(right) {
-        return Some("it compares two literals");
+        return Some("it compares only literals");
     }
     if matches!(kind, "==" | "<=" | ">=") && same_tokens(syntax, left, right) {
         return Some("both sides are the same expression");
@@ -778,8 +783,9 @@ fn check_functions(context: &mut Context<'_, '_>, assertions: usize) {
     for function in &syntax.functions {
         check_signature(context, function);
         let lines = own_lines(syntax, function);
+        let lines_of_code = lines.min(lines_with_code(syntax, function));
         // Test helpers check with `expect`; R5 is about the code under test.
-        if lines > trivial && !syntax.in_test(function.body.first) {
+        if lines_of_code > trivial && !syntax.in_test(function.body.first) {
             counted += 1;
             if !(function.body.first..=function.body.last)
                 .any(|index| syntax.is(index, "identifier") && is_assert_call(syntax, index))
@@ -842,6 +848,19 @@ fn own_lines(syntax: &Syntax<'_>, function: &Function<'_>) -> usize {
         .sum();
     // Functions that share a line would count it twice.
     function.lines().saturating_sub(theirs).max(1)
+}
+
+/// The lines of a function that aren't blank or only a comment: those don't make it long enough
+/// to need an assertion (R5).
+fn lines_with_code(syntax: &Syntax<'_>, function: &Function<'_>) -> usize {
+    let tokens = &syntax.tokens;
+    let start = tokens.partition_point(|token| token.line < function.line_first);
+    let end = tokens.partition_point(|token| token.line <= function.line_last);
+    assert!(start <= end, "the tokens are in order");
+    let lines = tokens[start..end].chunk_by(|a, b| a.line == b.line);
+    let count = lines.count();
+    assert!(count <= function.lines());
+    count
 }
 
 pub fn has_setup_name(context: &Context<'_, '_>, name: &str) -> bool {

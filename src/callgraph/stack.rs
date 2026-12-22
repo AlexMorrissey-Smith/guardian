@@ -178,8 +178,14 @@ impl Bounds {
 /// The bounds of one program. `locations` has the place of each function in the project's source.
 pub fn bounds(graph: &Graph<'_>, locations: &[Option<(String, usize)>]) -> Bounds {
     let functions = &graph.module.functions;
+    let is_harness = |function: &super::ir::Function<'_>| {
+        names::is_main(graph.language, function.name)
+            && (function.calls.iter()).any(|call| names::starts_tests(graph.language, call.name))
+    };
     let is_ours = |index: usize| {
-        locations[index].is_some() && !names::is_test(graph.language, functions[index].name)
+        locations[index].is_some()
+            && !names::is_test(graph.language, functions[index].name)
+            && !is_harness(&functions[index])
     };
     let depths = Depths::new(graph, locations);
     let mut bounds = Bounds {

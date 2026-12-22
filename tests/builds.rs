@@ -7,6 +7,9 @@ use common::{Repo, check_report, guardian_command, stderr, stdout};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// A `tests/one.rs` for a project that is about something else: `check` fails with no test.
+const ONE_TEST: &str = "#[test]\nfn one_is_read() {\n    assert_eq!(\"1\".parse(), Ok(1));\n}\n";
+
 /// Two packages, `far` on its own and `near` with a dependency on `base`, with a lock file.
 fn workspace_repo(name: &str) -> Repo {
     let repo = Repo::new(name);
@@ -912,6 +915,7 @@ fn rust_check_leaves_no_lock_file() {
         return;
     }
     let repo = cargo_repo("rust-unlocked", "pub fn one() -> u32 {\n    1\n}\n");
+    repo.write("tests/one.rs", ONE_TEST);
     repo.commit();
     let check = repo.guardian(&["check"]);
     let report = check_report(&repo);
@@ -1030,6 +1034,7 @@ fn a_cargo_project_needs_no_settings() {
         "pub fn double(x: u32) -> u32 {\n    x * 2\n}\n",
     );
     std::fs::remove_file(repo.file("guardian.toml")).expect("it was just written");
+    repo.write("tests/one.rs", ONE_TEST);
     repo.commit();
     repo.guardian(&["check"]);
     let report = check_report(&repo);
@@ -1179,6 +1184,9 @@ fn check_keeps_going_past_a_failing_package() {
     assert!(repo.file(".guardian/steps/rust-test-dev.log").is_file());
 }
 
+/// Compares with git's empty tree, so that every line counts as changed.
+const EVERY_LINE: &str = "--base=4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
 /// Clippy's findings fail `check` with the rule each lint maps to: `unwrap` is R7.
 #[test]
 fn check_fails_on_clippy_rule_findings() {
@@ -1190,7 +1198,7 @@ fn check_fails_on_clippy_rule_findings() {
         "pub fn parse(text: &str) -> u32 {\n    text.parse().unwrap()\n}\n",
     );
     repo.commit();
-    let check = repo.guardian(&["check"]);
+    let check = repo.guardian(&["check", EVERY_LINE]);
     let report = check_report(&repo);
     assert_eq!(check.status.code(), Some(1), "{report}");
     assert!(
@@ -1201,6 +1209,46 @@ fn check_fails_on_clippy_rule_findings() {
         report.contains("src/lib.rs:2:5: R7 used `unwrap()`"),
         "{report}"
     );
+}
+
+/// A project can take guardian up as it goes. What Clippy and rustfmt say of old code fails
+/// nothing until it changes, and with no `rustfmt.toml`, rustfmt's defaults count, not the
+/// settings of whoever runs it.
+#[test]
+fn old_rust_code_is_held_to_nothing_until_it_changes() {
+    if !has("cargo") {
+        return;
+    }
+    let old = "pub mod untidy;\n\npub fn parse(text: &str) -> u32 {\n    \
+               text.parse().unwrap()\n}\n";
+    let repo = cargo_repo("gradual", old);
+    std::fs::remove_file(repo.file("rustfmt.toml")).expect("it was written");
+    repo.write("src/untidy.rs", "pub fn one( ) -> u32 { 1 }\n");
+    repo.write("tests/one.rs", ONE_TEST);
+    repo.commit();
+    repo.write(
+        "src/lib.rs",
+        &format!("{old}\npub fn two() -> u32 {{\n    2\n}}\n"),
+    );
+    let check = repo.guardian(&["check", "--base=HEAD"]);
+    let report = check_report(&repo);
+    assert!(check.status.success(), "{report}");
+    let clippy = "rust-clippy: pass (0 rule violation(s); guardian's levels; 1 more on lines";
+    for step in [clippy, "rust-fmt: pass"] {
+        assert!(report.contains(step), "{step}\n{report}");
+    }
+    assert!(repo.guardian(&["format"]).status.success(), "as in `check`");
+
+    repo.write("src/untidy.rs", "pub fn one( ) -> u32 { 3 }\n");
+    let format = repo.guardian(&["format"]);
+    let said = stderr(&format);
+    assert_eq!(format.status.code(), Some(1), "{said}");
+    for part in [
+        "1 changed file(s) to format: src/untidy.rs\n",
+        "rustfmt's defaults count, not your own settings",
+    ] {
+        assert!(said.contains(part), "{part}\n{said}");
+    }
 }
 
 /// A package with its own `[lints]` keeps its levels; the others get guardian's. So the same
@@ -1232,7 +1280,7 @@ fn own_lints_win_in_a_workspace() {
     repo.write("own/src/lib.rs", unwrap);
     repo.write("plain/src/lib.rs", unwrap);
     repo.commit();
-    let check = repo.guardian(&["check"]);
+    let check = repo.guardian(&["check", EVERY_LINE]);
     let report = check_report(&repo);
     assert_eq!(check.status.code(), Some(1), "{report}");
     assert!(
@@ -1279,6 +1327,7 @@ fn check_runs_both_languages() {
         "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     );
     repo.write("tools/demo/src/lib.rs", "pub fn one() -> u32 {\n    1\n}\n");
+    repo.write("tools/demo/tests/one.rs", ONE_TEST);
     repo.commit();
     repo.write(
         "tools/demo/src/lib.rs",
@@ -1321,7 +1370,7 @@ fn init_rust_passes_its_own_check() {
         assert!(repo.file(file).exists(), "{file}");
     }
     let hook = std::fs::read_to_string(repo.file(".githooks/pre-commit")).expect("a hook");
-    assert!(hook.contains("cargo fmt --check\n"), "{hook}");
+    assert!(hook.contains("\nguardian format\n"), "{hook}");
     repo.commit();
     let check = repo.guardian(&["check"]);
     let report = check_report(&repo);
@@ -1437,6 +1486,7 @@ fn whole_build_steps_leave_ignored_folders_out() {
         &format!("[package]\nname = \"made\"\n{package}\n[lints.clippy]\nunwrap_used = \"deny\"\n"),
     );
     repo.write("made/src/lib.rs", &careless("made"));
+    repo.write("tests/one.rs", ONE_TEST);
     repo.commit();
     let check = repo.guardian(&["check"]);
     let report = check_report(&repo);
@@ -1565,6 +1615,7 @@ fn clippy_keeps_to_the_workspace_in_its_own_target() {
         .output()
         .expect("cargo is on the PATH, as `has` found");
     assert!(locked.status.success(), "{}", stderr(&locked));
+    repo.write("tests/one.rs", ONE_TEST);
     repo.commit();
     let check = repo.guardian(&["check"]);
     let report = check_report(&repo);
@@ -1575,4 +1626,59 @@ fn clippy_keeps_to_the_workspace_in_its_own_target() {
     );
     assert!(repo.file("target/debug").is_dir(), "{report}");
     assert!(!repo.file(".guardian/rust/target").exists(), "{report}");
+}
+
+/// A Rust project whose tests are all for another target runs none, which is no pass, nor is it
+/// one the next time. With a doctest, or when `guardian.toml` says so, it is.
+#[test]
+fn check_fails_when_no_rust_test_runs() {
+    let repo = Repo::new("rust-no-tests");
+    let source = "//! One.\n#[cfg(all(test, target_arch = \"wasm32\"))]\nmod tests {\n    \
+                  #[test]\n    fn one() {\n        assert_eq!(\"1\".parse(), Ok(1));\n    }\n}\n";
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write("rustfmt.toml", "hard_tabs = false\n");
+    repo.write(
+        "Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    repo.write(
+        "Cargo.lock",
+        "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    );
+    repo.write("src/lib.rs", source);
+    for _ in 0..2 {
+        assert_eq!(repo.guardian(&["check"]).status.code(), Some(1));
+        let report = check_report(&repo);
+        assert!(report.contains("rust-test-dev: none"), "{report}");
+        assert!(report.contains("rust-test: fail: no test ran"), "{report}");
+    }
+    repo.write("guardian.toml", "languages = [\"rust\"]\nno_tests = true\n");
+    let meant = repo.guardian(&["check"]);
+    assert!(meant.status.success(), "{}", check_report(&repo));
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(
+        "src/lib.rs",
+        &format!("//! ```\n//! assert_eq!(\"1\".parse(), Ok(1));\n//! ```\n{source}"),
+    );
+    let documented = repo.guardian(&["check"]);
+    assert!(documented.status.success(), "{}", check_report(&repo));
+}
+
+/// The same for Zig, whose build says nothing of how many tests there were.
+#[test]
+fn check_fails_when_zig_has_no_test() {
+    if Command::new("zig").arg("version").output().is_err() {
+        eprintln!("zig isn't installed; skipping");
+        return;
+    }
+    let repo = Repo::new("zig-no-tests");
+    repo.write("guardian.toml", "languages = [\"zig\"]\n");
+    repo.write(
+        "build.zig",
+        "const std = @import(\"std\");\npub fn build(b: *std.Build) void {\n    \
+         _ = b.step(\"test\", \"Run the tests\");\n}\n",
+    );
+    assert_eq!(repo.guardian(&["check"]).status.code(), Some(1));
+    let report = check_report(&repo);
+    assert!(report.contains("test: fail: no test ran"), "{report}");
 }

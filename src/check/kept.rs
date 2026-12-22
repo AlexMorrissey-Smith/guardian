@@ -204,6 +204,8 @@ fn tools(root: &Path) -> String {
     assert!(root.is_absolute(), "every folder above it is read");
     let mut tools = Fingerprint::new();
     tools.update(env!("CARGO_PKG_VERSION").as_bytes());
+    // Before this, a pass was kept when no test had run.
+    tools.update(b"a pass ran a test");
     tools.update(cargo::compiler_version(root).as_bytes());
     tools.update(root.as_os_str().as_encoded_bytes());
     for name in VARIABLES {

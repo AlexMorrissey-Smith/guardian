@@ -6,6 +6,7 @@
 
 use super::kept::Kept;
 use super::{run_command, step_name};
+use crate::git::{self, ChangedLines};
 use crate::languages::FuzzLeft;
 use crate::languages::rust::cargo::{Build, RELEASE_SAFE, TargetKind};
 use crate::languages::rust::{clippy, nextest};
@@ -13,10 +14,15 @@ use crate::process::{Ended, idle_limit, run_logged};
 use crate::project::Project;
 use crate::registry::{Language, Registry};
 use crate::report::{self, Show, append};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// What a pass of the seeded fuzz tests is kept under.
 const FUZZ_STEP: &str = "fuzz tests";
+/// The files that say how a project is formatted.
+const FORMAT_SETTINGS: [&str; 2] = ["rustfmt.toml", ".rustfmt.toml"];
+/// Makes rustfmt use its defaults and no settings file.
+const DEFAULT_FORMAT: [&str; 3] = ["--", "--config-path", "/dev/null"];
 
 /// The tests, in `dev` and in `release-safe` if the project defines it: `cargo test` with no
 /// target named, which runs the doctests too, and keeps out targets marked `test = false`.
@@ -40,6 +46,16 @@ pub fn tests(
 pub fn tests_again(project: &Project, build: &Build, kept: &Kept, steps: &mut String) -> bool {
     let is_again = true;
     Tests::of(project, build, kept, "", is_again).run(steps)
+}
+
+/// How a step that runs tests ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ran {
+    Failed,
+    /// It passed, now or when its packages were last as they are.
+    Tests,
+    /// It ended well, but there was no test for it to run. The step, as its pass would be kept.
+    Nothing(String),
 }
 
 /// How a build's tests are run.
@@ -80,16 +96,16 @@ impl<'a> Tests<'a> {
         };
         let safe = workspace.has_release_safe.then_some(RELEASE_SAFE);
         let safe = safe.map(|profile| ("rust-test-release-safe", Some(profile)));
-        let mut passed = true;
+        let mut ended = Vec::new();
         for (name, profile) in [Some(("rust-test-dev", None)), safe].into_iter().flatten() {
-            passed &= if has_nextest {
+            ended.push(if has_nextest {
                 self.nextest(name, profile, steps)
             } else {
                 self.cargo_test(name, profile, steps)
-            };
+            });
         }
         if has_nextest {
-            passed &= self.doctests(steps);
+            ended.extend(self.doctests(steps));
         }
         if !workspace.has_release_safe {
             let name = step_name("rust-test-release-safe", self.label);
@@ -99,15 +115,36 @@ impl<'a> Tests<'a> {
             );
         }
         assert!(!steps.is_empty(), "every step says how it went");
-        passed
+        self.is_tested(&ended, steps)
     }
 
-    fn nextest(&self, name: &str, profile: Option<&str>, steps: &mut String) -> bool {
+    /// Whether the steps passed, and one of them ran a test. Tests that all wait for another
+    /// target would otherwise pass for good without one having run. A build other than the main
+    /// one may have none.
+    fn is_tested(&self, ended: &[Ran], steps: &mut String) -> bool {
+        assert!(!ended.is_empty(), "the tests are always a step");
+        if ended.contains(&Ran::Failed) {
+            return false;
+        }
+        let has_tests = ended.contains(&Ran::Tests) || !self.label.is_empty();
+        if !has_tests && !super::may_have_no_tests(self.project, "rust-test", steps) {
+            return false;
+        }
+        for step in ended {
+            if let Ran::Nothing(step) = step {
+                assert!(!step.is_empty(), "every step has a name");
+                self.kept.passed(self.build, step, None);
+            }
+        }
+        true
+    }
+
+    fn nextest(&self, name: &str, profile: Option<&str>, steps: &mut String) -> Ran {
         // What passed under one runner is run again under the other.
         let step = format!("{} nextest", step_name(name, self.label));
         let left = self.kept.left(&step);
         if self.is_kept(name, left.as_deref(), steps) {
-            return true;
+            return Ran::Tests;
         }
         let workspace = &self.build.workspace;
         let mut arguments = vec!["nextest", "run", "--no-tests", "pass", "--no-fail-fast"];
@@ -128,18 +165,18 @@ impl<'a> Tests<'a> {
             .or_else(|| left.as_deref().map(nextest::packages));
         arguments.extend(chosen.iter().flat_map(|chosen| ["-E", chosen]));
         assert!(arguments.contains(&"--no-fail-fast"));
-        let passed = self.step(name, &arguments, steps);
-        if passed && failed.is_some() {
+        let ran = self.step(name, &arguments, steps);
+        if ran == Ran::Tests && failed.is_some() {
             steps.push_str("  some failed beside the other steps, and passed by themselves\n");
         }
-        self.finish(&step, passed, left.as_deref(), steps)
+        self.finish(&step, ran, left.as_deref(), steps)
     }
 
-    fn cargo_test(&self, name: &str, profile: Option<&str>, steps: &mut String) -> bool {
+    fn cargo_test(&self, name: &str, profile: Option<&str>, steps: &mut String) -> Ran {
         let step = step_name(name, self.label);
         let left = self.kept.left(&step);
         if self.is_kept(name, left.as_deref(), steps) {
-            return true;
+            return Ran::Tests;
         }
         let mut arguments = vec!["test", "--no-fail-fast"];
         // Fewer packages can turn on fewer features, so a failure is tried in the whole build.
@@ -148,12 +185,12 @@ impl<'a> Tests<'a> {
         arguments.extend(self.build.workspace.locking());
         arguments.extend(profile.iter().flat_map(|profile| ["--profile", profile]));
         assert!(arguments.contains(&"--no-fail-fast"));
-        let passed = self.step(name, &arguments, steps);
-        self.finish(&step, passed, left.as_deref(), steps)
+        let ran = self.step(name, &arguments, steps);
+        self.finish(&step, ran, left.as_deref(), steps)
     }
 
-    /// The doctests of the packages with a library: the others have none.
-    fn doctests(&self, steps: &mut String) -> bool {
+    /// The doctests of the packages with a library: the others have none. None without one.
+    fn doctests(&self, steps: &mut String) -> Option<Ran> {
         const NAME: &str = "rust-doctest";
         let workspace = &self.build.workspace;
         let packages = workspace.packages.iter();
@@ -165,7 +202,7 @@ impl<'a> Tests<'a> {
             .map(|package| package.name.as_str())
             .collect();
         if libraries.is_empty() {
-            return true;
+            return None;
         }
         let step = step_name(NAME, self.label);
         let left = self.kept.left(&step).map(|mut left| {
@@ -173,14 +210,14 @@ impl<'a> Tests<'a> {
             left
         });
         if self.is_kept(NAME, left.as_deref(), steps) {
-            return true;
+            return Some(Ran::Tests);
         }
         let mut arguments = vec!["test", "--doc", "--no-fail-fast"];
         arguments.extend(self.scope(left.as_deref()));
         arguments.extend(workspace.locking());
         assert!(libraries.len() <= workspace.packages.len());
-        let passed = self.step(NAME, &arguments, steps);
-        self.finish(&step, passed, left.as_deref(), steps)
+        let ran = self.step(NAME, &arguments, steps);
+        Some(self.finish(&step, ran, left.as_deref(), steps))
     }
 
     /// What selects these packages for cargo, or the whole workspace.
@@ -211,16 +248,17 @@ impl<'a> Tests<'a> {
         true
     }
 
-    /// Keeps a pass, and says how much of the workspace it was for.
-    fn finish(
-        &self,
-        step: &str,
-        passed: bool,
-        left: Option<&[String]>,
-        steps: &mut String,
-    ) -> bool {
+    /// Keeps a pass, and says how much of the workspace it was for. With no test in the whole
+    /// of it, whether that is a pass depends on the other steps. When only some packages were
+    /// left, the rest were kept, so a test did run.
+    fn finish(&self, step: &str, ran: Ran, left: Option<&[String]>, steps: &mut String) -> Ran {
         assert!(!step.is_empty(), "every step has a name");
-        if passed {
+        let ran = match ran {
+            Ran::Nothing(_) if left.is_some() => Ran::Tests,
+            Ran::Nothing(_) => return Ran::Nothing(step.to_owned()),
+            Ran::Tests | Ran::Failed => ran,
+        };
+        if ran == Ran::Tests {
             self.kept.passed(self.build, step, left);
         }
         if let Some(left) = left {
@@ -234,25 +272,40 @@ impl<'a> Tests<'a> {
                 ),
             );
         }
-        passed
+        ran
     }
 
     /// A cargo command that runs tests, as a step that passes when it exits with 0. It builds
     /// where the build's place says.
-    fn step(&self, name: &str, arguments: &[&str], steps: &mut String) -> bool {
+    fn step(&self, name: &str, arguments: &[&str], steps: &mut String) -> Ran {
         assert!(matches!(arguments.first(), Some(&("test" | "nextest"))));
         let place = &self.build.place;
         let mut command = self.build.command(place.test_target.as_deref(), arguments);
         assert!(!name.is_empty(), "every step has a name");
-        run_command(
+        let step = step_name(name, self.label);
+        let length_before = steps.len();
+        let passed = run_command(
             Language::Rust,
             &self.project.root,
-            &step_name(name, self.label),
+            &step,
             &format!("cargo {}", arguments.join(" ")),
             &mut command,
             |status| status == Some(0),
             steps,
-        )
+        );
+        if !passed {
+            return Ran::Failed;
+        }
+        let log = super::step_log(&self.project.root, &step);
+        if !nextest::ran_nothing(&std::fs::read_to_string(log).unwrap_or_default()) {
+            return Ran::Tests;
+        }
+        steps.truncate(length_before);
+        append(
+            steps,
+            format_args!("{step}: none (there was no test to run)\n"),
+        );
+        Ran::Nothing(step)
     }
 }
 
@@ -293,12 +346,24 @@ impl<'a> Known<'a> {
     }
 }
 
-/// `cargo fmt --check` as a step. It covers whole packages, so what it says of files in the
-/// folders in `ignore` is left out here, and fails nothing.
-fn format(project: &Project, build: &Build, label: &str, steps: &mut String) -> bool {
+/// `cargo fmt --check` as a step, asked only of what changed, as `zig fmt` is: a project that
+/// never ran it isn't held to it at once. It covers whole packages, so what it says of other
+/// files, and of those in the folders in `ignore`, is left out here.
+pub fn format(
+    project: &Project,
+    build: &Build,
+    changed: &BTreeMap<String, ChangedLines>,
+    label: &str,
+    steps: &mut String,
+) -> bool {
     let mut arguments = vec!["fmt", "--check"];
     if build.workspace.is_workspace {
         arguments.push("--all");
+    }
+    let has_settings = has_format_settings(project);
+    if !has_settings {
+        // rustfmt would take the user's own from their home folder, and each user has others.
+        arguments.extend(DEFAULT_FORMAT);
     }
     let name = step_name("rust-fmt", label);
     let shown = format!("cargo {}", arguments.join(" "));
@@ -309,15 +374,14 @@ fn format(project: &Project, build: &Build, label: &str, steps: &mut String) -> 
         Ended::Exited(status) if status.success() => None,
         Ended::Exited(_) => {
             let output = std::fs::read_to_string(&log).unwrap_or_default();
+            let path_of = |file: &str| project_path(project, build, file);
             match crate::config::ignored(&project.root) {
                 Ok(ignored) => unformatted(&output, |file| {
-                    let path = project_path(project, build, file);
-                    path.is_some_and(|path| crate::config::is_in(&ignored, &path))
+                    path_of(file).is_some_and(|path| {
+                        !changed.contains_key(&path) || crate::config::is_in(&ignored, &path)
+                    })
                 })
-                .map(|kept| {
-                    let text = super::failure_text(Language::Rust, &kept);
-                    format!("{text}    full output: {}\n", log.display())
-                }),
+                .map(|kept| unformatted_text(&kept, path_of, has_settings, &log)),
                 Err(error) => Some(format!("    {error}\n")),
             }
         }
@@ -330,6 +394,64 @@ fn format(project: &Project, build: &Build, label: &str, steps: &mut String) -> 
     steps.push_str(detail);
     eprint!("{detail}");
     failure.is_none()
+}
+
+/// Whether the project says how it is formatted. An error in listing its files is one that the
+/// other steps report.
+fn has_format_settings(project: &Project) -> bool {
+    let files = project.files().unwrap_or_default();
+    let is_settings = |path: &str| {
+        let name = Path::new(path).file_name().and_then(|name| name.to_str());
+        name.is_some_and(|name| FORMAT_SETTINGS.contains(&name))
+    };
+    assert!(is_settings(FORMAT_SETTINGS[0]));
+    // Git may ignore one at the root.
+    let mut at_root = FORMAT_SETTINGS
+        .map(|name| project.root.join(name))
+        .into_iter();
+    files.iter().any(|path| is_settings(path)) || at_root.any(|path| path.is_file())
+}
+
+/// What the step says of `output`, which is only of files that count: which they are and what
+/// fixes them, then the start of the differences.
+fn unformatted_text(
+    output: &str,
+    path_of: impl Fn(&str) -> Option<String>,
+    has_settings: bool,
+    log: &Path,
+) -> String {
+    let files = output.lines().filter_map(unformatted_file);
+    let files: BTreeSet<String> = files
+        .map(|file| path_of(file).unwrap_or_else(|| file.to_owned()))
+        .collect();
+    let mut text = String::new();
+    if files.is_empty() {
+        text = super::failure_text(Language::Rust, output); // It is an error, not a difference.
+    } else {
+        let files: Vec<String> = files.into_iter().collect();
+        let count = files.len();
+        let named = files.join(" ");
+        append(
+            &mut text,
+            format_args!("    {count} changed file(s) to format: {named}\n"),
+        );
+        text.push_str(if has_settings {
+            "    `cargo fmt` fixes layout\n"
+        } else {
+            "    `cargo fmt -- --config-path /dev/null` fixes layout. The project has no \
+             `rustfmt.toml`, so\n    rustfmt's defaults count, not your own settings; with an \
+             empty one, plain `cargo fmt` agrees\n"
+        });
+        for line in output.lines().take(super::FAILURE_LINES_MAX) {
+            append(&mut text, format_args!("    {line}\n"));
+        }
+    }
+    append(
+        &mut text,
+        format_args!("    full output: {}\n", log.display()),
+    );
+    assert!(text.lines().count() > 1, "it says more than where to look");
+    text
 }
 
 /// The project-relative path of a file that a command in the build's place names in full. The
@@ -379,17 +501,26 @@ fn unformatted_file(line: &str) -> Option<&str> {
     number.parse::<u32>().is_ok().then_some(file)
 }
 
-/// `cargo fmt --check`, then Clippy. Clippy's rule findings fail the check wherever they are,
-/// not only on changed lines; its suggestions are listed.
+/// `cargo fmt --check`, then Clippy. At guardian's levels, Clippy's rule findings fail the check
+/// on lines changed since `base`; at the project's own, wherever they are. Its suggestions are
+/// listed.
 pub fn lints(
     registry: &Registry,
     project: &Project,
     build: &Build,
+    base: &str,
     label: &str,
     steps: &mut String,
 ) -> bool {
-    let formatted = format(project, build, label, steps);
     let name = step_name("rust-clippy", label);
+    let changed = match git::changed(&project.root, base, &[".".to_owned()]) {
+        Ok(changed) => changed,
+        Err(reason) => {
+            append(steps, format_args!("{name}: fail: {reason}\n"));
+            return false;
+        }
+    };
+    let formatted = format(project, build, &changed, label, steps);
     let _step = crate::progress::Step::start(&name);
     let log = |number: usize| {
         let suffix = if number == 0 {
@@ -402,7 +533,7 @@ pub fn lints(
             .join(super::STEP_LOGS)
             .join(format!("{}{suffix}.log", super::log_name(&name)))
     };
-    let linted = match clippy::run(registry, project, build, log) {
+    let linted = match clippy::run(registry, project, build, &changed, log) {
         Ok(linted) => linted,
         Err(reason) => {
             append(steps, format_args!("{name}: fail: {reason}\n"));
@@ -412,10 +543,14 @@ pub fn lints(
     };
     let rendered = report::render(registry, &linted.files, Show::Both, None);
     let clean = rendered.rules == 0;
+    let older = match linted.unchanged {
+        0 => String::new(),
+        count => format!("; {count} more on lines that didn't change don't count"),
+    };
     append(
         steps,
         format_args!(
-            "{name}: {} ({} rule violation(s); {})\n",
+            "{name}: {} ({} rule violation(s); {}{older})\n",
             if clean { "pass" } else { "fail" },
             rendered.rules,
             linted.levels

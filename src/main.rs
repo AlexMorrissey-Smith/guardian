@@ -6,6 +6,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
+use guardian::check::format;
 use guardian::registry::{self, Language};
 use guardian::{agents, callgraph, check, fuzz, hook, init, lint, mutate, reduce, scope, triage};
 use std::process::ExitCode;
@@ -29,9 +30,14 @@ usage: guardian <command> [options]
            Record today's rule violations in guardian-baseline.txt.
   check [--base=<ref>] [--all]
            Everything before calling work done: the tests in debug and safe builds, and
-           every rule on lines changed since the last passing check. Rust packages whose
-           files are as they were when their tests passed are left out; --all runs them
-           too. Writes .guardian/check-report.txt.
+           every rule on lines changed since the last passing check, Clippy's at guardian's
+           levels too. What doesn't compile fails it anywhere, and so do Clippy's warnings at
+           a project's own `[lints]`. Rust packages whose files are as they were when their
+           tests passed are left out; --all runs them too. --base chooses the commit to
+           compare with. Writes .guardian/check-report.txt.
+  format [--changed=<ref>]
+           Whether the files changed since <ref> (default HEAD) are laid out as cargo fmt or
+           zig fmt would, as check asks. Changes nothing. The pre-commit hook runs it.
   report [--refresh] [--json]
            Everything guardian knows, ranked as a plan of work: the rules over the whole
            project, fresh, and the last check's steps, findings grouped by cause, and what
@@ -43,11 +49,12 @@ usage: guardian <command> [options]
   mutate [--changed[=<ref>]] [--workers <n>] [--seed <n>] [--shard <n>/<count>]
          [<file or folder>...]
   mutate --merge <results>...
-           Mutation testing: one-token changes the tests should notice. --changed keeps
-           only functions changed since <ref>, in files changed since it. --seed gives
-           the tests the seed a report named, to replay it. --shard 2/8 takes the second
-           of eight shares, one for each machine; --merge then adds the results they left
-           in .guardian/mutants.txt to this project's.
+           Mutation testing: one-token changes the tests should notice, in the files named or
+           the whole project, which can take long. --changed keeps only functions changed
+           since <ref>, in files changed since it. --seed gives the tests the seed a report
+           named, to replay it. --shard 2/8 takes the second of eight shares, one for each
+           machine; --merge then adds the results they left in .guardian/mutants.txt to this
+           project's.
   fuzz [--runs <n>]
            Runs the fuzz tests for <n> inputs each (default 100000).
   reduce <file> <ID|unparsed|crash>
@@ -82,6 +89,7 @@ fn run(arguments: &[String]) -> Result<ExitCode, String> {
         Some((command, rest)) if command == "scope" => scope::command(rest),
         Some((command, rest)) if command == "baseline" => lint::baseline_command(&registry, rest),
         Some((command, rest)) if command == "check" => check::command(&registry, rest),
+        Some((command, rest)) if command == "format" => format::command(rest),
         Some((command, rest)) if command == "report" => triage::command(&registry, rest),
         Some((command, rest)) if command == "callgraph" => callgraph::command(&registry, rest),
         Some((command, rest)) if command == "mutate" => mutate::command(&registry, rest),

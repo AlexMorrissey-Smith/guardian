@@ -109,6 +109,13 @@ pub fn expects_no_build(directory: &Path) -> Result<bool, String> {
     boolean(found.as_ref(), "no_build").map(|wanted| wanted.unwrap_or(false))
 }
 
+/// Whether the project says that it has no tests to run here, as `no_tests = true`: then `check`
+/// doesn't fail for want of one.
+pub fn expects_no_tests(directory: &Path) -> Result<bool, String> {
+    let found = read(directory)?.remove("no_tests");
+    boolean(found.as_ref(), "no_tests").map(|wanted| wanted.unwrap_or(false))
+}
+
 /// Whether cargo-nextest runs Rust's tests, as `nextest = false` under `[check.rust]`. None when
 /// the project doesn't say.
 pub fn wants_nextest(build_root: &Path) -> Result<Option<bool>, String> {
@@ -234,13 +241,16 @@ mod tests {
         let dir = crate::testing::TempDir::new("config-builds");
         let place = dir.path();
         assert_eq!(expects_no_build(place), Ok(false));
+        assert_eq!(expects_no_tests(place), Ok(false));
         assert_eq!(wants_nextest(place), Ok(None));
         assert_eq!(build_bytes_max(place), Ok(None));
         dir.write(
             FILE,
-            "no_build = true\n[check.rust]\nnextest = false\n[builds]\ngigabytes_max = 2\n",
+            "no_build = true\nno_tests = true\n\
+             [check.rust]\nnextest = false\n[builds]\ngigabytes_max = 2\n",
         );
         assert_eq!(expects_no_build(place), Ok(true));
+        assert_eq!(expects_no_tests(place), Ok(true));
         assert_eq!(wants_nextest(place), Ok(Some(false)));
         assert_eq!(build_bytes_max(place), Ok(Some(2 << 30)));
         dir.write(FILE, "no_build = 1\n[builds]\ngigabytes_max = 0\n");

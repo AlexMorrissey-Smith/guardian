@@ -41,6 +41,8 @@ const LINT_CHANGED_STEP: &str = "lint-changed";
 const LINT_SOURCE: &str = "lint";
 /// The steps that run a formatter.
 const FORMAT_STEPS: [&str; 2] = ["zig-fmt", "rust-fmt"];
+/// How the name of the step that runs Clippy starts, for any build.
+const CLIPPY_STEP: &str = "rust-clippy";
 /// A mutant no test noticed.
 const SURVIVOR: &str = "S15";
 /// Hotspots the report lists, and the summary.
@@ -385,6 +387,13 @@ fn pattern(message: &str) -> String {
             out.push('…');
             out.push(character);
             index = end + 1;
+        } else if character.is_ascii_digit() && out.ends_with("(E") {
+            out.push(character); // The compiler's code for an error, such as `(E0554)`.
+            index += 1;
+            while let Some(digit) = characters.get(index).filter(|next| next.is_ascii_digit()) {
+                out.push(*digit);
+                index += 1;
+            }
         } else if character.is_ascii_digit() {
             out.push('#');
             while characters.get(index).is_some_and(char::is_ascii_digit) {
@@ -398,10 +407,23 @@ fn pattern(message: &str) -> String {
     out
 }
 
+/// Whether this is a lint of Clippy's or rustc's that no rule covers (R10): `message (its_name)`.
+/// It asks for a small edit, where the compiler's own errors, `message (E0554)`, mean that
+/// nothing was built.
+fn is_plain_lint(id: &str, source: &str, message: &str) -> bool {
+    let name = message
+        .strip_suffix(')')
+        .and_then(|text| text.rsplit_once('('));
+    let name = name.map_or("", |(_, name)| name);
+    assert!(!name.contains('('), "it was split at the last one");
+    let is_lint = name.starts_with(|first: char| first.is_ascii_lowercase());
+    id == "R10" && source.starts_with(CLIPPY_STEP) && is_lint && !name.contains(' ')
+}
+
 /// What fixing a finding takes: the formatter's layout findings (R11) are automatic, and
 /// the rest of its findings mechanical; otherwise the language's word for the ID, else the
 /// registry entry's.
-fn effort_of(registry: &Registry, id: &str, source: &str, path: &str) -> Effort {
+fn effort_of(registry: &Registry, id: &str, source: &str, found: &Site) -> Effort {
     if FORMAT_STEPS.contains(&source) {
         return if id == "R11" {
             Effort::Auto
@@ -409,18 +431,20 @@ fn effort_of(registry: &Registry, id: &str, source: &str, path: &str) -> Effort 
             Effort::Mechanical
         };
     }
-    let language = languages::detect(path).map(|language| registry.language(language));
+    if is_plain_lint(id, source, &found.message) {
+        return Effort::Mechanical;
+    }
+    let language = languages::detect(&found.path).map(|language| registry.language(language));
     let own = language.and_then(|language| language.effort.get(id).copied());
     let entry = registry.find(id).map(|entry| entry.effort);
     own.or(entry).unwrap_or_default()
 }
 
-/// Groups the fresh lint findings and the last check's into items, in work order. A check
-/// finding at a place and ID the fresh lint also has is the same finding, found twice.
-/// What leaving a finding costs: the registry entry's tier, except that a formatter's lint
-/// guardian maps to no rule (R10) is style.
-fn tier_of(registry: &Registry, id: &str, source: &str) -> Tier {
-    if id == "R10" && FORMAT_STEPS.contains(&source) {
+/// What leaving a finding costs: the registry entry's tier, except that a lint, a formatter's or
+/// Clippy's, that guardian maps to no rule (R10) is style.
+fn tier_of(registry: &Registry, id: &str, source: &str, message: &str) -> Tier {
+    let is_layout = id == "R10" && FORMAT_STEPS.contains(&source);
+    if is_layout || is_plain_lint(id, source, message) {
         return Tier::Style;
     }
     registry
@@ -462,6 +486,8 @@ fn gather<'a>(
 /// The functions surviving mutants are in, by `(path, line, column)`.
 type Functions = HashMap<(String, usize, usize), String>;
 
+/// Groups the fresh lint findings and the last check's into items, in work order. A check
+/// finding at a place and ID the fresh lint also has is the same finding, found twice.
 fn triage(
     registry: &Registry,
     fresh: &[(&'static str, Site)],
@@ -471,7 +497,7 @@ fn triage(
     let (all, failed_steps) = gather(fresh, checked);
     let mut groups: HashMap<(&'static str, String, String, Effort), Vec<Site>> = HashMap::new();
     for (id, source, found) in all {
-        let effort = effort_of(registry, id, &source, &found.path);
+        let effort = effort_of(registry, id, &source, &found);
         // One command fixes every layout finding, so they are one item.
         let function = (id == SURVIVOR)
             .then(|| functions.get(&(found.path.clone(), found.line, found.column)))
@@ -489,9 +515,10 @@ fn triage(
         .into_iter()
         .map(|((id, source, pattern, effort), sites)| {
             let entry = registry.find(id);
+            let message = sites.first().map_or("", |found| found.message.as_str());
             Item {
                 id,
-                tier: tier_of(registry, id, &source),
+                tier: tier_of(registry, id, &source, message),
                 kind: entry.map_or(Kind::Rule, |entry| entry.kind),
                 effort,
                 source,
@@ -514,7 +541,7 @@ fn triage(
 fn failed_item(registry: &Registry, step: &Step) -> Item {
     Item {
         id: "R10",
-        tier: tier_of(registry, "R10", &step.name),
+        tier: tier_of(registry, "R10", &step.name, ""),
         kind: Kind::Rule,
         effort: if FORMAT_STEPS.contains(&step.name.as_str()) {
             Effort::Auto
@@ -665,14 +692,14 @@ fn size(item: &Item) -> String {
     format!("{} in {files} file(s)", item.sites.len())
 }
 
-/// Counts per tier: items and findings.
+/// Counts per tier: items and findings. A step that failed with none is an item alone.
 fn tiers(items: &[Item]) -> Vec<(Tier, usize, usize)> {
     [Tier::Breaks, Tier::Structure, Tier::Style]
         .into_iter()
         .map(|tier| {
             let of_tier = items.iter().filter(|item| item.tier == tier);
             let groups = of_tier.clone().count();
-            let found = of_tier.map(|item| item.sites.len().max(1)).sum();
+            let found = of_tier.map(|item| item.sites.len()).sum();
             (tier, groups, found)
         })
         .collect()
@@ -798,6 +825,14 @@ fn fix(registry: &Registry, item: &Item) -> String {
         && let Some(language) = language
     {
         return format!("run `{}`.", registry.language(language).commands.format);
+    }
+    let message = item
+        .sites
+        .first()
+        .map_or("", |found| found.message.as_str());
+    if is_plain_lint(item.id, &item.source, message) {
+        return "do what the message says; `cargo clippy --fix` can make some of these edits."
+            .to_owned();
     }
     let entry = registry.find(item.id);
     entry.map_or_else(String::new, |entry| entry.hint_for(language).to_owned())
@@ -1173,6 +1208,10 @@ fuzz 100000 runs: pass
             "call to main actor-isolated instance method '…' in a context"
         );
         assert_eq!(
+            pattern("may not be used here (E0554) in 2 places"),
+            "may not be used here (E0554) in # places"
+        );
+        assert_eq!(
             pattern("function is 66 lines; the limit is 60"),
             "function is # lines; the limit is #"
         );
@@ -1261,6 +1300,29 @@ fuzz 100000 runs: pass
         let step = parse_check("rust-fmt: fail\n").steps.remove(0);
         let unformatted = failed_item(&registry, &step);
         assert_eq!(fix(&registry, &unformatted), "run `cargo fmt`.");
+    }
+
+    /// A lint that no rule covers is a small edit; an error of the compiler's breaks the build.
+    #[test]
+    fn plain_lints_are_told_from_compile_errors() {
+        let registry = crate::registry::load().expect("the shipped registry is valid");
+        let text = "rust-clippy: fail (2 rule violation(s); guardian's levels)\n\
+                    src/a.rs:3:1: R10 type does not implement `Debug` (missing_debug)\n\
+                    src/a.rs:1:1: R10 may not be used here (E0554)\n";
+        let checked = parse_check(text);
+        let items = triage(&registry, &[], Some(&checked), &Functions::new());
+        let found: Vec<(Tier, Effort)> = items.iter().map(|i| (i.tier, i.effort)).collect();
+        assert_eq!(
+            found,
+            [
+                (Tier::Breaks, Effort::Design),
+                (Tier::Style, Effort::Mechanical)
+            ]
+        );
+        assert!(items[0].pattern.contains("(E0554)"));
+        assert!(fix(&registry, &items[1]).contains("cargo clippy --fix"));
+        let counted: usize = tiers(&items).iter().map(|(_, _, count)| count).sum();
+        assert_eq!(counted, 2);
     }
 
     /// Random edits of a report never panic the reader, and every finding it keeps has a

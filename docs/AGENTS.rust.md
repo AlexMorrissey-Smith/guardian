@@ -96,17 +96,17 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 ## 4. Tools
 
-| Command                    | What it does                                                                                       |
-| -------------------------- | -------------------------------------------------------------------------------------------------- |
-| `guardian lint [path...]`  | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines |
-| `guardian check`           | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines, call graph, mutants, fuzzing |
-| `guardian mutate [--changed] [file...]` | Mutation testing, in copies of the workspace; `--changed` keeps only changed functions |
-| `guardian fuzz [--runs n]` | The `fuzz_*` tests and cargo-fuzz targets |
-| `guardian report`          | The findings ranked as a plan of work, in `.guardian/report.md`                                    |
-| `guardian baseline`        | Records today's counts in `guardian-baseline.txt`                                                  |
-| `cargo test`               | The project's tests: the fast loop while you work                                                  |
-| `cargo clippy`             | The checks that need types. Run `cargo clippy --all-targets` as you go                             |
-| `cargo +nightly miri test` | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                        |
+| Command                                 | What it does                                                                                                             |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `guardian lint [path...]`               | The rules guardian checks from syntax. `--advice` adds suggestions; `--changed` only changed lines                       |
+| `guardian check`                        | Tests and doctests in `dev` and `release-safe`, `cargo fmt --check`, Clippy, changed lines, call graph, mutants, fuzzing |
+| `guardian mutate [--changed] [file...]` | Mutation testing, in copies of the workspace; `--changed` keeps only changed functions                                   |
+| `guardian fuzz [--runs n]`              | The `fuzz_*` tests and cargo-fuzz targets                                                                                |
+| `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                                                          |
+| `guardian baseline`                     | Records today's counts in `guardian-baseline.txt`                                                                        |
+| `cargo test`                            | The project's tests: the fast loop while you work                                                                        |
+| `cargo clippy`                          | The checks that need types. Run `cargo clippy --all-targets` as you go                                                   |
+| `cargo +nightly miri test`              | Checks `unsafe` code for undefined behaviour. Required with an R9 exception                                              |
 
 - A test MUST pass in a copy of the workspace with no `.git`, where mutants are tried. Seeded fuzz tests read their number of inputs from the environment variable `FUZZ_RUNS`.
 - The edit hook checks each file as you save it. One that can't be parsed yet gets a note, not a block.
@@ -160,8 +160,8 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 **Why:** an assertion turns a hidden bug into a crash where things first went wrong.
 
-- **Each function over 5 lines asserts something that could be false** about its arguments, result or state. Each file averages 2 or more per non-test function.
-- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
+- **Each function over 5 lines of code, without comments and blank lines, asserts something that could be false** about its arguments, result or state. Each file averages 2 or more per non-test function.
+- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, or sums of them, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
 - Assert what must be true and what must never happen. Check important properties twice: before writing a record and after reading it back.
 - No side effects in assertions.
 - **Assertions catch programmer errors; errors handle bad input.** Never assert on data from files, the network, users, the environment or foreign code.
@@ -180,7 +180,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 - Store a value once; don't keep copies or aliases that can drift. Check a value right before you use it.
 
 - Mutable global state is `static mut`, a `static` holding a `Cell`, `RefCell`, `Mutex`, `RwLock`, `OnceLock`, `LazyLock` or atomic, or `thread_local!`.
-- Don't shadow a name with an unrelated value (Clippy: `shadow_unrelated`). Rebinding to refine the same value (`let input = input.trim();`) is fine.
+- Don't shadow a name with an unrelated value (Clippy: `shadow_unrelated`). Rebinding to refine the same value (`let input = input.trim();`) is fine, and so is a name that is never read (`_guard`).
 - Prefer `pub(crate)` to `pub`.
 
 ### R7: Handle every error; validate every parameter

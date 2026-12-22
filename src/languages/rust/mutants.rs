@@ -18,7 +18,7 @@
 //! R3 exception: guardian is a short-lived tool. It allocates what each file and command
 //! needs, and the operating system takes it all back when it exits.
 
-use super::visitor::is_test_code;
+use super::visitor::{is_benchmark, is_test_code};
 use crate::mutate::{Kind, Mutant};
 use proc_macro2::Span;
 use std::collections::BTreeMap;
@@ -235,7 +235,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        let skip = is_test_code(&node.attrs);
+        let skip = is_test_code(&node.attrs) || is_benchmark(&node.attrs);
         self.function(skip, (&node.sig, &node.block), |finder| {
             visit::visit_item_fn(finder, node);
         });
@@ -267,6 +267,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_impl_item_const(&mut self, _: &'ast syn::ImplItemConst) {}
 
     fn visit_expr_const(&mut self, _: &'ast syn::ExprConst) {}
+
+    // An enum's `Dead = 0`: two variants with one number don't compile.
+    fn visit_variant(&mut self, _: &'ast syn::Variant) {}
 
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
         if let Some((original, replaced, kind)) = replacement(&node.op) {
@@ -454,6 +457,8 @@ mod tests {
         assert_eq!(count("impl A { fn f(n: u8) -> u8 { n + 2 } }"), 1);
         assert_eq!(count("impl A { const N: u8 = 1; }"), 0);
         assert_eq!(count("static N: u8 = 1 + 1;"), 0);
+        assert_eq!(count("enum A { Dead = 0, Alive = 1 }"), 0);
+        assert_eq!(count("#[bench] fn f(n: u8) -> u8 { n + 2 }"), 0);
         assert_eq!(count("fn f() -> u8 { const { 1 + 1 } }"), 0);
         assert_eq!(count("const fn f() -> bool { n() }"), 0);
         assert_eq!(count("async fn f() -> bool { n() }"), 0);

@@ -112,6 +112,15 @@ pub fn is_panic(language: Language, name: &str) -> bool {
     }
 }
 
+/// Whether a call to this function starts libtest: what makes it is the `main` that rustc writes
+/// for a test program, which has the project's crate in its name.
+pub fn starts_tests(language: Language, name: &str) -> bool {
+    match language {
+        Language::Zig => false,
+        Language::Rust => shown(language, name).starts_with("test::test_main"),
+    }
+}
+
 /// Whether the standard library starts the program with this function, which calls `main`.
 pub fn is_start(language: Language, name: &str) -> bool {
     match language {
@@ -222,6 +231,14 @@ mod tests {
         );
         assert!(is_test(rust, "_ZN4demo5tests5works17h0123456789abcdefE"));
         assert!(!is_test(rust, "_ZN4demo4even17h0123456789abcdefE"));
+        assert!(starts_tests(
+            rust,
+            "_ZN4test16test_main_static17h0123456789abcdefE"
+        ));
+        assert!(!starts_tests(
+            rust,
+            "_ZN4demo16test_main_static17h0123456789abcdefE"
+        ));
         assert!(is_main(rust, "_ZN4demo4main17h0123456789abcdefE"));
         assert!(!is_main(rust, "_ZN4demo5other4main17h0123456789abcdefE"));
         assert!(is_panic(

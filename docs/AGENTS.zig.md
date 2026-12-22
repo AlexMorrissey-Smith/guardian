@@ -87,7 +87,7 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 | --------------------------------------- | --------------------------------------------------------------------------------------------- |
 | `guardian lint [path...]`               | The rules. `--advice` adds suggestions; `--changed[=ref]` only changed lines                  |
 | `guardian check`                        | Tests in Debug and ReleaseSafe, changed lines, call graph, mutants, fuzzing                   |
-| `guardian callgraph`                    | Recursion across files, stack arrays, and the most stack each entry point can use |
+| `guardian callgraph`                    | Recursion across files, stack arrays, and the most stack each entry point can use             |
 | `guardian mutate [--changed] [file...]` | Mutation testing, in parallel copies of the project; `--changed` keeps only changed functions |
 | `guardian fuzz [--runs n]`              | The fuzz tests, for `n` inputs each (default 100,000)                                         |
 | `guardian report`                       | The findings ranked as a plan of work, in `.guardian/report.md`                               |
@@ -142,8 +142,8 @@ MUST NOT delete an assertion, raise a limit, add an exception to get past a find
 
 **Why:** an assertion turns a hidden bug into a crash where things first went wrong.
 
-- **Each function over 5 lines asserts something that could be false** about its arguments, result or state. Each file averages 2 or more per non-test function.
-- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
+- **Each function over 5 lines of code, without comments and blank lines, asserts something that could be false** about its arguments, result or state. Each file averages 2 or more per non-test function.
+- **No filler:** an assertion that can't fail (an unsigned value `>= 0`, two literals compared, or sums of them, a value assigned on the line above) breaks the rule. A function whose only possible assertions are filler should merge into its caller.
 - Assert what must be true and what must never happen. Check important properties twice: before writing a record and after reading it back.
 - No side effects in assertions.
 - **Assertions catch programmer errors; errors handle bad input.** Never assert on data from files, the network, users, the environment or foreign code.

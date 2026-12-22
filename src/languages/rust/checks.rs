@@ -119,16 +119,16 @@ pub fn check(
     is_test_file: bool,
     settings: &Settings,
 ) -> Vec<crate::finding::Finding> {
-    let mut visitor = Visitor::new(is_test_file, settings.clone());
+    let mut visitor = Visitor::new(file, is_test_file, settings.clone());
     visitor.visit_file(file);
     let seen = visitor.finish();
 
     let mut findings = seen.findings;
     findings.extend(recursion_findings(&seen.calls));
-    findings.extend(assertion_findings(&seen.functions, settings));
     findings.extend(super::errors::error_findings(file));
     findings.extend(super::tested::findings(file, is_test_file));
     let lines: Vec<&str> = source.lines().collect();
+    findings.extend(assertion_findings(&seen.functions, &lines, settings));
     for &place in &seen.unproven_unreachable {
         if !has_proof_comment(&lines, place.line, settings.proof_words_min) {
             let words = settings.proof_words_min;
@@ -273,13 +273,29 @@ fn reaches(calls: &BTreeMap<String, CallSite>, target: &str) -> bool {
     unreachable!("each function is pushed at most once");
 }
 
-/// R5 per file, and S2 per function. Tests and trivial functions don't count.
-fn assertion_findings(functions: &[FunctionSummary], settings: &Settings) -> Vec<Finding> {
+/// Whether a function has more lines than these, without blank lines and comments.
+fn is_longer_than(function: &FunctionSummary, lines: &[&str], limit: u32) -> bool {
+    let size = |number: u32| usize::try_from(number).expect("a u32 fits in usize");
+    let first = size(function.place.line) - 1;
+    let last = lines.len().min(first + size(function.line_count));
+    assert!(first <= last, "a function is in its file");
+    let of_code = lines[first..last].iter().filter(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with("//")
+    });
+    of_code.count() > size(limit)
+}
+
+/// R5 per file, and S2 per function. Tests, benchmarks and trivial functions don't count.
+fn assertion_findings(
+    functions: &[FunctionSummary],
+    lines: &[&str],
+    settings: &Settings,
+) -> Vec<Finding> {
+    let trivial = settings.function_lines_trivial;
     let counted: Vec<&FunctionSummary> = functions
         .iter()
-        .filter(|function| {
-            !function.is_test && function.line_count > settings.function_lines_trivial
-        })
+        .filter(|function| !function.is_test && is_longer_than(function, lines, trivial))
         .collect();
     let mut findings: Vec<Finding> = counted
         .iter()
