@@ -173,7 +173,7 @@ guardian mutate --merge results/1.txt results/2.txt
 
 ### Progress
 
-`guardian check` and `guardian mutate` print each step's name when it starts and its time when it ends. During mutation testing a line at least every 10 seconds gives the mutants done, caught, survived and timed out, the time so far and an estimate of the time left. While it times each test, the line counts them and names the one that has taken longest. Every 30 seconds each other step under way gets a line too: its time, the last line it printed, and, if it has printed nothing for 30 seconds, for how long and what it was at. `.guardian/progress.txt` holds the same, replaced in one step, and each survivor is printed as it is found.
+`guardian check` and `guardian mutate` print each step's name when it starts and its time when it ends. During mutation testing a line at least every 10 seconds gives the mutants done, caught, survived and timed out, the time so far and an estimate of the time left, once there are enough results to tell. While it times each test, the line counts them and names the one that has taken longest. Every 30 seconds each other step under way gets a line too: its time, the last line it printed, and, if it has printed nothing for 30 seconds, for how long and what it was at. `.guardian/progress.txt` holds the same, replaced in one step, and each survivor is printed as it is found.
 
 `guardian check --quick` runs only the tests, the formatter, Clippy and the rules on changed lines. Its report says `result: quick pass`, which isn't a pass: the Stop hook still asks for a whole check, and the next one still covers everything since the last that passed.
 

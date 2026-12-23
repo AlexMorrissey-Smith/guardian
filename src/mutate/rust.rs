@@ -393,6 +393,9 @@ impl Engine<'_> {
         }
         let workers = workers.clamp(1, left.len());
         let mut copies = first;
+        if workers > copies.len() {
+            progress::phase("copying the build for each worker", 0.0);
+        }
         copies.extend(self.copies(1..workers)?);
         self.share_lock_file(&copies)?;
         assert_eq!(copies.len(), workers);
@@ -425,6 +428,7 @@ impl Engine<'_> {
         );
         let work = u32::try_from(jobs.len()).map_or(f64::MAX, f64::from);
         progress::phase("building and testing each mutant", work);
+        progress::at_once(u32::try_from(copies.len()).map_or(0.0, f64::from));
         let next = AtomicUsize::new(0);
         let worker = |copy: &Path| {
             let mut finished: Vec<(usize, Verdict)> = Vec::new();

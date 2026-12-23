@@ -876,14 +876,15 @@ fn an_error_no_mutant_is_to_blame_for_leaves_out_little() {
         "#![deny(let_underscore_drop)]\n\nfn main() {}\n",
     );
     repo.commit();
-    let output = repo.guardian(&["mutate", "."]);
+    let output = repo.guardian(&["mutate", "--workers", "2", "."]);
     let said = stderr(&output);
     assert!(output.status.success(), "{said}");
     for expected in [
         "10 mutant(s) in one build",
         "4 mutant(s) in app/src/table.rs will be built one by one. The first error:\nerror[E0515]",
         "3 mutant(s) in strict will be built one by one. The first error:\nerror: ",
-        " 7 mutant(s) one by one",
+        "elapsed; copying the build for each worker\n",
+        " 7 mutant(s) one by one, 2 worker(s)",
     ] {
         assert!(said.contains(expected), "{expected}\n{said}");
     }
