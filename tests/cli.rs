@@ -31,6 +31,25 @@ fn edit_event(path: &Path) -> serde_json::Value {
     })
 }
 
+/// guardian says which version it is, and what one command does: `mutate`'s two forms, and
+/// nothing of the command after it.
+#[test]
+fn the_version_and_a_commands_help_are_printed() {
+    let repo = Repo::new("help");
+    let version = repo.guardian(&["--version"]);
+    assert!(version.status.success(), "{}", stderr(&version));
+    let expected = format!("guardian {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(stdout(&version), expected);
+    let help = repo.guardian(&["mutate", "--help"]);
+    assert!(help.status.success(), "{}", stderr(&help));
+    let text = stdout(&help);
+    assert!(text.starts_with("  mutate [--changed"), "{text}");
+    assert!(text.contains("\n  mutate --merge <results>...\n"), "{text}");
+    assert!(!text.contains("fuzz [--runs"), "{text}");
+    assert!(!repo.file(".guardian").exists(), "nothing ran");
+    assert_eq!(repo.guardian(&["nothing", "--help"]).status.code(), Some(2));
+}
+
 /// `lint` fails on a rule finding, shows where and how to fix it, and passes once the
 /// baseline records it.
 #[test]
