@@ -15,6 +15,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const FILE: &str = ".guardian/progress.txt";
+/// The status of a run that was stopped before its end.
+const STOPPED: &str = "INCOMPLETE";
 /// How often a line is printed while mutants run.
 const LINE_INTERVAL: Duration = Duration::from_secs(10);
 /// How often each step under way gets a line.
@@ -56,6 +58,8 @@ struct Mutation {
     timed_out: usize,
     no_compile: usize,
     survivors: Vec<String>,
+    /// Those with no result yet.
+    untried: Vec<String>,
     /// The tests or other pieces of this phase that are done, of how many. None when they
     /// aren't counted.
     pieces: Option<(usize, usize)>,
@@ -192,8 +196,12 @@ fn interrupted(signal: i32) -> ! {
         eprintln!("guardian: stopped by signal {signal}; INCOMPLETE");
         if let Some(mutation) = &state.mutation {
             eprintln!("guardian: {}", mutation.line());
+            if !mutation.untried.is_empty() {
+                let count = mutation.untried.len();
+                eprintln!("guardian: {count} mutant(s) not tried; {FILE} lists them");
+            }
         }
-        state.write("INCOMPLETE");
+        state.write(STOPPED);
         if let Some(partial) = &state.partial {
             let text = state.partial_report(partial);
             if let Err(error) = crate::mutate::replace(&partial.path, &text) {
@@ -225,6 +233,11 @@ impl State {
             append(&mut text, format_args!("{}\n", mutation.line()));
             for survivor in &mutation.survivors {
                 append(&mut text, format_args!("survived: {survivor}\n"));
+            }
+            if status == STOPPED {
+                for mutant in &mutation.untried {
+                    append(&mut text, format_args!("not tried: {mutant}\n"));
+                }
             }
         }
         text
@@ -463,8 +476,8 @@ pub fn copies_in(folder: Option<PathBuf>) {
     change(|state| state.copies = folder);
 }
 
-/// Mutation testing starts, with this many mutants.
-pub fn mutation(total: usize) {
+/// Mutation testing starts, with these mutants, as [`result`] names each.
+pub fn mutation(mutants: Vec<String>) {
     let now = Instant::now();
     change(|state| {
         state.last_line = now;
@@ -477,12 +490,13 @@ pub fn mutation(total: usize) {
             worked_after: Duration::ZERO,
             work_known: 0.0,
             later: 0.0,
-            total,
+            total: mutants.len(),
             reused: 0,
             caught: 0,
             timed_out: 0,
             no_compile: 0,
             survivors: Vec::new(),
+            untried: mutants,
             pieces: None,
             under_way: Vec::new(),
         });
@@ -621,6 +635,9 @@ pub fn result(kind: Kind, shown: &str, is_reused: bool) {
             return;
         };
         mutation.reused += usize::from(is_reused);
+        if let Some(at) = mutation.untried.iter().position(|mutant| mutant == shown) {
+            mutation.untried.remove(at);
+        }
         match kind {
             Kind::Caught => mutation.caught += 1,
             Kind::TimedOut => mutation.timed_out += 1,
@@ -651,6 +668,7 @@ mod tests {
             timed_out: 1,
             no_compile: 1,
             survivors: vec!["a.zig:1: `<` -> `<=`".to_owned()],
+            untried: vec!["a.zig:2: `+` -> `-`".to_owned()],
             pieces: None,
             under_way: Vec::new(),
         }
@@ -741,6 +759,15 @@ mod tests {
         assert_eq!(mutation.left(), None, "it took longer than that");
         (mutation.work_done, mutation.worked_after) = (29.0, Duration::from_secs(400));
         assert_eq!(mutation.left(), None, "nothing is left");
+    }
+
+    /// What a stopped run didn't try is listed; one that goes on hasn't left anything out.
+    #[test]
+    fn a_stopped_run_lists_what_it_did_not_try() {
+        let state = state_of(&["mutate"], Some(mutation_of(20)));
+        let line = "not tried: a.zig:2: `+` -> `-`\n";
+        assert!(state.text(STOPPED).contains(line));
+        assert!(!state.text("running").contains("not tried"));
     }
 
     /// A stopped run's report says so, and is never read as a pass.

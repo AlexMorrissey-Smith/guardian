@@ -450,11 +450,11 @@ fn processes_of(folder: &Path) -> Vec<String> {
 
 /// Starts mutation testing and, once there are some results, sends it this signal.
 #[cfg(unix)]
-fn stopped_by(repo: &Repo, signal: &str) -> std::process::ExitStatus {
+fn stopped_by(repo: &Repo, path: &str, signal: &str) -> std::process::ExitStatus {
     const WAITS_MAX: usize = 6_000;
     const WAIT: std::time::Duration = std::time::Duration::from_millis(20);
     let mut child = guardian_command()
-        .args(["mutate", "--workers", "1", "src/base.zig"])
+        .args(["mutate", "--workers", "1", path])
         .current_dir(&repo.path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -485,14 +485,14 @@ fn a_stopped_run_leaves_nothing_and_is_picked_up() {
         return;
     }
     let repo = layered("stopped");
-    let status = stopped_by(&repo, "TERM");
+    let status = stopped_by(&repo, "src/base.zig", "TERM");
     assert_eq!(status.code(), Some(128 + 15));
     assert_eq!(processes_of(&repo.path), [""; 0]);
     assert!(!repo.file(".guardian/mutate").exists(), "copies are left");
     let kept = std::fs::read_to_string(repo.file(".guardian/mutants.txt")).expect("results");
     assert!(kept.lines().count() > 1, "{kept}");
 
-    stopped_by(&repo, "KILL");
+    stopped_by(&repo, "src/base.zig", "KILL");
     let output = repo.guardian(&["mutate", "--workers", "2", "src/base.zig"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(processes_of(&repo.path), [""; 0]);
@@ -802,6 +802,35 @@ fn mutate_tests_rust_functions() {
     let log = std::fs::read_to_string(repo.file("app/.guardian/steps/mutate.log"));
     let log = log.expect("each result is logged");
     assert!(log.lines().all(|line| line.ends_with("(kept)")), "{log}");
+}
+
+/// A run that is stopped says which mutants it didn't try: each has a result or is listed.
+#[cfg(unix)]
+#[test]
+fn a_stopped_rust_run_lists_what_it_did_not_try() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo(
+        "rust-stopped",
+        "pub fn is_large(x: u32) -> bool {\n    x > 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn slow() {\n        \
+         std::thread::sleep(std::time::Duration::from_secs(1));\n        \
+         assert!(super::is_large(11) && !super::is_large(10));\n    }\n}\n",
+    );
+    repo.commit();
+    let status = stopped_by(&repo, "src/lib.rs", "TERM");
+    assert_eq!(status.code(), Some(128 + 15));
+    let log = std::fs::read_to_string(repo.file(".guardian/steps/mutate.log")).expect("a log");
+    let progress = std::fs::read_to_string(repo.file(".guardian/progress.txt"));
+    let progress = progress.expect("it says how far it got");
+    assert!(progress.starts_with("status: INCOMPLETE\n"), "{progress}");
+    let untried = progress
+        .lines()
+        .filter(|line| line.starts_with("not tried: src/lib.rs:"));
+    let untried = untried.count();
+    assert!(untried > 0, "{progress}");
+    assert_eq!(untried + log.lines().count(), 3, "{progress}\n{log}");
 }
 
 /// The compiler names a module that `#[path]` finds in another folder with a `..`. Its mutant

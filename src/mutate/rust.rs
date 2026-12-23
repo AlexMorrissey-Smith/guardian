@@ -66,7 +66,7 @@ pub fn run(request: &Request<'_>) -> Result<Tested, String> {
         leave_out_test_support(build_root, &mut targets)?;
     }
     assert_eq!(packages.len(), request.targets.len());
-    progress::mutation(targets.iter().map(|target| target.mutants.len()).sum());
+    super::announce(&targets);
     let configured = configured_command(LANGUAGE, build_root)?;
     let compiler = cargo::compiler_version(build_root);
     let limits = nextest_limits(&workspace, build_root)?;
