@@ -136,7 +136,7 @@ Findings read `path:line:column: ID message`, followed by one line per ID with i
 The report, the score, accepted mutants and kept results are the same as Zig's. The engine differs:
 
 - **One build for most mutants,** each behind a switch that an environment variable picks. Each test runs alone, and a mutant only in the tests that reach it, up to the first that fails.
-- **The rest, one build each.** A mutant that can't sit behind a switch, or didn't compile there, is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included.
+- **The rest, one build each.** A mutant that can't sit behind a switch, or didn't compile there, is written into a worker's copy of the workspace, where `cargo test -p <its package>` builds it and runs the tests, doctests included. When the shared build fails with an error that no mutant can be blamed for, guardian shows it, and only the mutants of that file go this way, or of its package when the file has none.
 - **nextest's limits are kept.** In a project with a `.config/nextest.toml`, where nextest is installed, `cargo nextest run` takes the place of `cargo test` there, so doctests aren't run. Tests that a `test-group` or `threads-required` in the default profile keeps apart are kept apart in the shared build too, and mutants built by themselves then run their tests one copy at a time.
 - **Workers** are two-thirds of the cores, up to 8, or up to 32 where there are 4 GB of memory for each.
 - **Only its own package's tests** run, not those of packages that use it.

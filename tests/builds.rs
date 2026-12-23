@@ -834,6 +834,69 @@ fn a_module_in_another_folder_keeps_the_shared_build() {
     );
 }
 
+/// An error that no mutant can be blamed for is shown, and costs the shared build only the file
+/// it is in, or the package when that file has no mutant.
+#[test]
+fn an_error_no_mutant_is_to_blame_for_leaves_out_little() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = Repo::new("rust-blameless");
+    repo.write("guardian.toml", "languages = [\"rust\"]\n");
+    repo.write(".gitignore", "target/\n.guardian/\n");
+    repo.write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\", \"strict\"]\nresolver = \"3\"\n",
+    );
+    let tested = |name: &str, body: &str| {
+        format!(
+            "\npub fn {name}(x: u32) -> bool {{\n    {body}\n}}\n\n\
+             #[cfg(test)]\nmod tests {{\n    #[test]\n    fn edges() {{\n        \
+             assert!(super::{name}(10) && !super::{name}(9));\n    }}\n}}\n"
+        )
+    };
+    for name in ["app", "strict"] {
+        let manifest = format!("[package]\nname = \"{name}\"\nedition = \"2024\"\n");
+        repo.write(&format!("{name}/Cargo.toml"), &manifest);
+    }
+    repo.write(
+        "app/src/lib.rs",
+        &format!("pub mod table;\n{}", tested("is_large", "x >= 10")),
+    );
+    // A reference to a constant can be returned, and one to what a switch gives can't.
+    let header = "pub fn header() -> &'static [u8] {\n    &[0, 7]\n}\n";
+    repo.write(
+        "app/src/table.rs",
+        &format!("{header}{}", tested("is_row", "x > 9")),
+    );
+    repo.write("strict/src/lib.rs", &tested("is_wide", "x >= 10"));
+    // The switch's own code breaks this program's rule, in a file with no mutant.
+    repo.write(
+        "strict/src/main.rs",
+        "#![deny(let_underscore_drop)]\n\nfn main() {}\n",
+    );
+    repo.commit();
+    let output = repo.guardian(&["mutate", "."]);
+    let said = stderr(&output);
+    assert!(output.status.success(), "{said}");
+    for expected in [
+        "10 mutant(s) in one build",
+        "4 mutant(s) in app/src/table.rs will be built one by one. The first error:\nerror[E0515]",
+        "3 mutant(s) in strict will be built one by one. The first error:\nerror: ",
+        " 7 mutant(s) one by one",
+    ] {
+        assert!(said.contains(expected), "{expected}\n{said}");
+    }
+    let report = stdout(&output);
+    for expected in [
+        "mutate app/src/lib.rs: 3 of 3 caught",
+        "mutate app/src/table.rs: 3 of 4 caught",
+        "mutate strict/src/lib.rs: 3 of 3 caught",
+    ] {
+        assert!(report.contains(expected), "{expected}\n{report}");
+    }
+}
+
 /// Of what changed, a module that only tests compile isn't mutated: that would test the tests.
 #[test]
 fn mutate_leaves_out_rust_test_support() {
