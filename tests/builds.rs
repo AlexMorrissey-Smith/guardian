@@ -804,6 +804,36 @@ fn mutate_tests_rust_functions() {
     assert!(log.lines().all(|line| line.ends_with("(kept)")), "{log}");
 }
 
+/// The compiler names a module that `#[path]` finds in another folder with a `..`. Its mutant
+/// that doesn't compile is still found by that name, so only that one leaves the shared build.
+#[test]
+fn a_module_in_another_folder_keeps_the_shared_build() {
+    if !has("cargo") {
+        return;
+    }
+    let repo = cargo_repo("rust-path", "pub mod a;\n");
+    repo.write("src/a/mod.rs", "#[path = \"../b/mod.rs\"]\npub mod b;\n");
+    repo.write(
+        "src/b/mod.rs",
+        "pub fn joined(a: &str) -> String {\n    a.to_owned() + \"!\"\n}\n\n\
+         pub fn is_large(x: u32) -> bool {\n    x > 10\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn works() {\n        \
+         assert_eq!(super::joined(\"a\"), \"a!\");\n        \
+         assert!(super::is_large(11) && !super::is_large(10));\n    }\n}\n",
+    );
+    repo.commit();
+    let output = repo.guardian(&["mutate", "src/b/mod.rs"]);
+    let said = stderr(&output);
+    assert!(output.status.success(), "{said}");
+    assert!(said.contains("4 mutant(s) in one build"), "{said}");
+    assert!(said.contains(" 1 mutant(s) one by one"), "{said}");
+    let report = stdout(&output);
+    assert!(
+        report.contains("mutate src/b/mod.rs: 3 of 3 caught"),
+        "{report}"
+    );
+}
+
 /// Of what changed, a module that only tests compile isn't mutated: that would test the tests.
 #[test]
 fn mutate_leaves_out_rust_test_support() {

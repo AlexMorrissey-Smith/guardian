@@ -31,7 +31,7 @@ use crate::languages::rust::mutants;
 use crate::mutate::{Outcome, Recorder, Target, Verdict, remove_directory, run_timed};
 use crate::progress;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -688,8 +688,7 @@ fn read_message(
                 .iter()
                 .filter(|span| span["is_primary"].as_bool() == Some(true));
             for span in primary {
-                let file = Path::new(span["file_name"].as_str().unwrap_or_default());
-                let file = crate::read::inside(file, copy).to_path_buf();
+                let file = named_file(span["file_name"].as_str().unwrap_or_default(), copy);
                 let at = span["byte_start"]
                     .as_u64()
                     .and_then(|at| usize::try_from(at).ok());
@@ -703,6 +702,21 @@ fn read_message(
             .iter()
             .all(|binary| !binary.path.as_os_str().is_empty())
     );
+}
+
+/// The file that the compiler names, from the copy's root. After `#[path = "../b.rs"]` the name
+/// still has the `..` in it: that is looked up on the disk, as the folder before it can be a
+/// link.
+fn named_file(name: &str, copy: &Path) -> PathBuf {
+    let named = Path::new(name);
+    let mut parts = named.components();
+    if parts.any(|part| part == Component::ParentDir)
+        && let (Ok(file), Ok(root)) = (copy.join(named).canonicalize(), copy.canonicalize())
+    {
+        assert!(file.is_absolute(), "a file that is there has a full path");
+        return crate::read::inside(&file, &root).to_path_buf();
+    }
+    crate::read::inside(named, copy).to_path_buf()
 }
 
 /// The package's name in a package id: `path+file:///…/app#name@0.1.0`, or `…/app#0.1.0`
@@ -794,6 +808,21 @@ mod tests {
         assert_eq!(binaries.len(), 1);
         assert_eq!(binaries[0].package, "app");
         assert_eq!(errors, [(PathBuf::from("src/lib.rs"), 40)]);
+    }
+
+    /// A module that `#[path]` finds beside its parent's folder is named with a `..`, and is
+    /// still the file that was written; a file that isn't there keeps its name.
+    #[test]
+    fn a_file_named_through_its_parent_is_found() {
+        let dir = crate::testing::TempDir::new("combined-path");
+        dir.write("src/a/mod.rs", "");
+        dir.write("src/b/mod.rs", "");
+        let named = |name: &str| named_file(name, dir.path());
+        assert_eq!(named("src/a/../b/mod.rs"), Path::new("src/b/mod.rs"));
+        let whole = dir.path().join("src/a/../b/mod.rs");
+        assert_eq!(named(&whole.to_string_lossy()), Path::new("src/b/mod.rs"));
+        assert_eq!(named("src/b/mod.rs"), Path::new("src/b/mod.rs"));
+        assert_eq!(named("../gone.rs"), Path::new("../gone.rs"));
     }
 
     /// Every piece of work is done once, and the results come back in order.
