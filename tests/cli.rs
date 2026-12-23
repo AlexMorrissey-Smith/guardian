@@ -31,6 +31,24 @@ fn edit_event(path: &Path) -> serde_json::Value {
     })
 }
 
+/// What guardian keeps in `.guardian/` stays out of git, also where the project doesn't ignore it.
+#[test]
+fn guardians_folder_is_no_change() {
+    for command in ["check", "report"] {
+        let repo = Repo::new("own-folder");
+        repo.write("guardian.toml", "languages = [\"zig\"]\n");
+        repo.write("src/a.zig", "const a = 1;\n");
+        repo.commit();
+        let ran = repo.guardian(&[command]);
+        assert!(repo.file(".guardian").is_dir(), "{}", stderr(&ran));
+        let mut git = std::process::Command::new("git");
+        git.args(["status", "--porcelain"]).current_dir(&repo.path);
+        let status = git.output().expect("git runs");
+        assert!(status.status.success(), "{}", stderr(&status));
+        assert_eq!(stdout(&status), "", "after `{command}`");
+    }
+}
+
 /// guardian says which version it is, and what one command does: `mutate`'s two forms, and
 /// nothing of the command after it.
 #[test]

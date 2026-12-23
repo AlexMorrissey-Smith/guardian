@@ -733,6 +733,7 @@ fn lock(build_root: &Path) -> Result<Option<std::fs::File>, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(failed)?;
     }
+    git::ignore_own_folder(build_root);
     let file = std::fs::File::create(&path).map_err(failed)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),

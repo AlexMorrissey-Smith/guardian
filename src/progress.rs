@@ -119,6 +119,7 @@ impl Watch {
     /// Starts watching: signals are caught from here on, and what a killed run left is stopped.
     pub fn begin(root: &Path) -> Result<Watch, String> {
         let run = crate::process::Run::begin(root)?;
+        crate::git::ignore_own_folder(root);
         let now = Instant::now();
         *state() = Some(State {
             root: Some(root.to_path_buf()),
